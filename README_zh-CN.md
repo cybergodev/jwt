@@ -74,12 +74,9 @@ func main() {
     fmt.Println("令牌:", token)
 
     // 验证令牌
-    parsedClaims, valid, err := processor.Validate(token)
+    parsedClaims, err := processor.Parse(token)
     if err != nil {
         log.Fatal(err)
-    }
-    if !valid {
-        log.Fatal("令牌无效")
     }
     fmt.Printf("用户: %s, 角色: %s\n", parsedClaims.Username, parsedClaims.Role)
 
@@ -152,8 +149,8 @@ func main() {
     }
 
     // 验证令牌
-    parsedClaims, valid, err := processor.Validate(accessToken)
-    if err != nil || !valid {
+    parsedClaims, err := processor.Parse(accessToken)
+    if err != nil {
         log.Fatal("令牌无效")
     }
     fmt.Printf("用户: %s\n", parsedClaims.Username)
@@ -228,30 +225,32 @@ func main() {
     fmt.Println("RSA 令牌:", token[:50]+"...")
 
     // 验证令牌
-    parsedClaims, valid, err := processor.Validate(token)
-    if err != nil || !valid {
+    parsedClaims, err := processor.Parse(token)
+    if err != nil {
         log.Fatal("令牌无效")
     }
     fmt.Printf("用户: %s\n", parsedClaims.Username)
 }
 ```
 
-使用 ECDSA 时，替换密钥生成和方法：
+使用 ECDSA 时，替换密钥生成部分和方法（ES256 使用 P-256 曲线；ES384/ES512 使用 P-384/P-521）：
 
 ```go
-import "crypto/ecdsa"
-import "crypto/elliptic"
-
-privateKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-cfg.SigningKey = privateKey
+privateKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+if err != nil {
+    log.Fatal(err)
+}
+cfg.SigningKey = privateKey // *ecdsa.PrivateKey
 cfg.SigningMethod = jwt.SigningMethodES256
 ```
+
+并在 import 中加入 `"crypto/ecdsa"` 和 `"crypto/elliptic"`。
 
 > **VerificationKey**：对于仅验证的服务，可将 `cfg.VerificationKey` 设置为公钥。设置后，验证使用 `VerificationKey` 而非从 `SigningKey` 派生公钥。完整示例参见 [非对称签名示例](examples/asymmetric/main.go)。
 
 ### 自定义声明类型
 
-使用自定义声明类型以获得更强的类型安全性：
+适用于需要自定义声明类型的应用：
 
 ```go
 package main
@@ -309,9 +308,10 @@ func main() {
     fmt.Println("令牌:", token[:50]+"...")
 
     // 使用自定义声明验证令牌
+    // （失败时声明结构体会被重置为零值——不残留未验证数据）
     parsedClaims := &MyClaims{}
-    result, valid, err := processor.ValidateInto(token, parsedClaims)
-    if err != nil || !valid {
+    result, err := processor.ParseInto(token, parsedClaims)
+    if err != nil {
         log.Fatal("令牌无效")
     }
     fmt.Printf("用户ID: %s, 团队ID: %s\n", result.(*MyClaims).UserID, result.(*MyClaims).TeamID)
@@ -337,6 +337,8 @@ cfg.RefreshTokenTTL = 7 * 24 * time.Hour
 cfg.Issuer = "my-app"
 cfg.ExpectedAudience = "my-api"                              // 可选：拒绝不匹配 aud 的令牌
 cfg.RequireExpiration = true                                 // 可选：拒绝缺少 exp 的令牌（默认 false）
+cfg.RejectRefreshAsAccess = true                             // 可选：拒绝传给 Parse 的刷新令牌（默认 false）
+cfg.RejectTypMismatch = true                                 // 可选：拒绝 typ 头存在但不是 "JWT" 的令牌（默认 false）
 cfg.RotateRefreshTokens = true                               // 可选：一次性刷新令牌；签发新令牌前撤销旧令牌（默认 false）
 cfg.ClockSkew = 30 * time.Second                             // 可选：exp/nbf 时钟漂移容忍（默认 0）
 
@@ -353,6 +355,9 @@ cfg.EnableRateLimit = true
 cfg.RateLimitRate = 100            // 每个窗口最大请求数（默认：100）
 cfg.RateLimitWindow = time.Minute  // 每用户速率限制窗口（默认：1 * time.Minute）
 cfg.RateLimiter = nil              // 可选：自定义 RateLimitProvider 实现
+cfg.EnableGlobalRateLimit = false  // 处理器级全局限流桶（默认：false）
+cfg.GlobalRateLimitRate = 1000     // 默认：RateLimitRate 的 10 倍
+cfg.GlobalRateLimitWindow = time.Minute
 
 // === 时钟提供器（可选，用于测试）===
 cfg.Clock = jwt.FixedClock{T: time.Now()}  // 默认使用 SystemClock
@@ -363,6 +368,18 @@ if err != nil {
 }
 defer processor.Close()
 ```
+
+### 生产环境安全清单
+
+`DefaultConfig()` 以向后兼容为先，而非安全加固。部署前请检查以下可选开关：
+
+| 配置项 | 默认值 | 建议值 | 原因 |
+|--------|--------|--------|------|
+| `RequireExpiration` | `false` | `true` | 缺少 `exp` 的令牌永不过期（RFC 8725 §3.1） |
+| `RejectRefreshAsAccess` | `false` | `true` | 否则 7 天有效期的刷新令牌可通过 `Parse` 当作访问凭据使用 |
+| `RejectTypMismatch` | `false` | `true`（单一格式应用） | 拒绝 typ 头存在但不是 `JWT` 的令牌（RFC 8725 §3.11）；无 typ 头的令牌仍被接受 |
+| `EnableRateLimit` | `false` | `true` | 每主体限流的 key 依次取 Subject → UserID → Username |
+| `EnableGlobalRateLimit` | `false` | `true` | 处理器级兜底桶，防主体轮换绕过；同时覆盖无限流 key 的自定义 claims 类型 |
 
 ### 支持的签名方法
 
@@ -407,7 +424,9 @@ claims := jwt.Claims{
 }
 ```
 
-> **Extra 字段限制**：`Extra` map 中的值仅支持 `string` 和 `[]string` 类型。嵌套 map 和其他类型在验证时会被拒绝。每个 map 最多 50 个键。
+> **Extra 字段限制**：`Extra` map 中的值支持 JSON 标量（`nil`、`bool`、`int`、`int64`、`float64`）、`string`、`[]string`，以及由这些标量组成的扁平 `[]any` 数组——与令牌解码产出的类型形状一致，解析后的声明可通过 `Create` 重新签发。嵌套 map 和嵌套数组在验证时会被拒绝。每个 map 最多 50 个键。
+
+> **日志记录提示**：字符串声明值可合法包含制表符、换行符与回车符（其余控制字符在创建时即被拒绝）。将声明值写入日志前需先转义——`Username` 或 `Role` 中的换行符会在下游伪造日志行。
 
 ### 注册声明（标准 JWT）
 
@@ -420,6 +439,7 @@ claims := jwt.Claims{
 | `NotBefore` | `nbf` | 生效时间 |
 | `IssuedAt` | `iat` | 颁发时间 |
 | `ID` | `jti` | 唯一令牌 ID |
+| `TokenType` | `token_type` | `"access"` 或 `"refresh"`；由 `Create`/`CreateRefresh` 写入，刷新路径会检查 |
 
 ## HTTP 服务器集成
 
@@ -428,11 +448,16 @@ claims := jwt.Claims{
 ```go
 func JWTMiddleware(processor *jwt.Processor) gin.HandlerFunc {
     return func(c *gin.Context) {
-        token := c.GetHeader("Authorization")
-        token = strings.TrimPrefix(token, "Bearer ")
+        authHeader := c.GetHeader("Authorization")
+        token := strings.TrimPrefix(authHeader, "Bearer ")
+        if token == authHeader {
+            c.JSON(401, gin.H{"error": "无效的授权格式"})
+            c.Abort()
+            return
+        }
 
-        claims, valid, err := processor.Validate(token)
-        if err != nil || !valid {
+        claims, err := processor.Parse(token)
+        if err != nil {
             c.JSON(401, gin.H{"error": "无效令牌"})
             c.Abort()
             return
@@ -473,8 +498,8 @@ func protectedHandler(processor *jwt.Processor) http.HandlerFunc {
         authHeader := r.Header.Get("Authorization")
         tokenString := strings.TrimPrefix(authHeader, "Bearer ")
 
-        claims, valid, err := processor.Validate(tokenString)
-        if err != nil || !valid {
+        claims, err := processor.Parse(tokenString)
+        if err != nil {
             http.Error(w, "无效令牌", http.StatusUnauthorized)
             return
         }
@@ -491,15 +516,16 @@ func protectedHandler(processor *jwt.Processor) http.HandlerFunc {
 ## 安全特性
 
 ### 输入验证
-- **密钥要求**：最少 32 字节，带熵验证
+- **密钥要求**：HS256/HS384/HS512 分别最少 32/48/64 字节（RFC 7518 §3.0.2），带熵验证
 - **声明验证**：字符串长度限制、数组大小限制、控制字符过滤
 - **模式检测**：阻止可疑模式（XSS、SQL 注入、路径遍历）
-- **大小限制**：每个字符串字段最多 256 字节，每个数组 100 项，Extra 最多 50 个键
+- **大小限制**：每个字符串字段最多 256 字节，每个数组 100 项（创建时），Extra 最多 50 个键
+- **解析加固**：拒绝重复的 `alg` 头字段；声明数组在解码时最多 1000 个元素；`ParseInto`/`RefreshInto` 失败时调用方声明结构体会被重置为零值，不残留未验证数据
 
 ### 令牌安全
 - **算法验证**：严格的签名方法验证（防止算法混淆攻击）
 - **令牌撤销**：支持可配置清理的黑名单
-- **过期强制**：自动验证 `exp`、`nbf` 和 `iat` 声明
+- **过期强制**：自动验证 `exp` 和 `nbf` 声明
 - **颁发者/受众验证**：可选的颁发者和受众声明验证
 
 ### 运营安全
@@ -513,7 +539,7 @@ func protectedHandler(processor *jwt.Processor) http.HandlerFunc {
 ### 错误检查模式
 
 ```go
-claims, valid, err := processor.Validate(token)
+claims, err := processor.Parse(token)
 if err != nil {
     switch {
     case errors.Is(err, jwt.ErrTokenExpired):
@@ -530,6 +556,10 @@ if err != nil {
         // 令牌颁发者不匹配
     case errors.Is(err, jwt.ErrTokenInvalidAudience):
         // 令牌受众不匹配
+    case errors.Is(err, jwt.ErrExpirationRequired):
+        // 启用 RequireExpiration 但令牌缺少 exp 声明
+    case errors.Is(err, jwt.ErrTokenTypeMismatch):
+        // 刷新令牌被当作访问令牌使用（RejectRefreshAsAccess），或反之
     case errors.Is(err, jwt.ErrInvalidClaims):
         // 声明验证失败
     default:
@@ -537,9 +567,6 @@ if err != nil {
     }
 }
 ```
-
-> **提示：** 对于 `Validate` 和 `ValidateInto`，返回的 `valid` 布尔值始终等价于
-> `err == nil` —— 二者检查其一即可。
 
 ### 可用错误
 
@@ -559,11 +586,14 @@ if err != nil {
 | `ErrTokenMissingID` | 令牌缺少 jti 声明 |
 | `ErrTokenTypeMismatch` | 刷新操作收到错误类型的令牌 |
 | `ErrRefreshRotationFailed` | 启用旋转但撤销旧刷新令牌失败 |
+| `ErrBlacklistTTLCapped` | 令牌已加入黑名单,但其剩余有效期超过条目 TTL 上限(30 天)或没有 exp;条目已写入,条目过期后该令牌将重新变为可接受 |
 | `ErrExpirationRequired` | 设置 `RequireExpiration` 但令牌缺少 exp |
+| `ErrTypHeaderMismatch` | 设置 `RejectTypMismatch` 时,令牌 typ 头存在但不是 `JWT`(缺少 typ 头的令牌仍被接受) |
 | `ErrInvalidClaims` | 声明验证失败 |
 | `ErrRateLimitExceeded` | 超过速率限制 |
 | `ErrBlacklistNotConfigured` | 黑名单未配置 |
 | `ErrProcessorClosed` | 处理器已关闭 |
+| `ErrProcessorNotInitialized` | Processor 为零值构造而未经 `New` 初始化 |
 | `ErrStoreClosed` | 存储已关闭 |
 
 ### 结构化错误类型
@@ -583,12 +613,14 @@ if errors.As(err, &verr) {
 ### 创建处理器
 
 ```go
-// 最简 - 使用默认配置
+// 最简 — 从 DefaultConfig() 开始
 cfg := jwt.DefaultConfig()
 cfg.SecretKey = "Kx9#mP2$vL8@nQ5!wR7&tY3^uI6*oE4%aS1+dF0-gH9~"
 processor, err := jwt.New(cfg)
+```
 
-// 完整配置
+```go
+// 完整配置 — 只覆盖需要的字段
 cfg := jwt.DefaultConfig()
 cfg.SecretKey = "Kx9#mP2$vL8@nQ5!wR7&tY3^uI6*oE4%aS1+dF0-gH9~"
 cfg.Issuer = "my-app"
@@ -601,14 +633,15 @@ processor, err := jwt.New(cfg)
 | 方法 | 描述 |
 |------|------|
 | `Create(claims CustomClaims) (string, error)` | 创建访问令牌 |
-| `Validate(token string) (Claims, bool, error)` | 验证令牌并返回内置 Claims |
+| `Parse(token string) (Claims, error)` | 验证令牌并返回内置 Claims |
 | `CreateRefresh(claims CustomClaims) (string, error)` | 创建刷新令牌 |
 | `Refresh(refreshToken string) (string, error)` | 刷新访问令牌 |
-| `ValidateInto(token string, claims CustomClaims) (CustomClaims, bool, error)` | 使用自定义声明类型验证 |
+| `ParseInto(token string, claims CustomClaims) (CustomClaims, error)` | 使用自定义声明类型验证 |
 | `RefreshInto(refreshToken string, claims CustomClaims) (string, error)` | 使用自定义声明类型刷新 |
 | `Revoke(token string) error` | 添加令牌到黑名单 |
 | `IsRevoked(token string) (bool, error)` | 检查令牌是否已撤销 |
-| `ParseUnverified(token string, claims any) error` | 解析令牌但不验证签名 |
+| `BlacklistStats() BlacklistStats` | 黑名单大小/容量/活跃撤销被逐出计数的快照（内置存储；未上报统计的自定义存储返回零值） |
+| `ParseUnverified(token string, claims any) error` | 解析令牌但不验证签名——声明未经校验，仅用于检查/日志 |
 | `Close() error` | 释放资源 |
 | `IsClosed() bool` | 检查处理器是否已关闭 |
 
@@ -633,6 +666,8 @@ type RateLimitKeyer interface {
 }
 ```
 
+内置 `*Claims` 无需实现该接口:其限流 key 依次取 Subject → UserID → Username,因此仅含 Username 的声明同样受限流约束。
+
 ### 可扩展接口
 
 | 接口 | 用途 |
@@ -655,7 +690,8 @@ func (s *RedisStore) Add(tokenID string, expiresAt time.Time) error {
 }
 
 func (s *RedisStore) Contains(tokenID string) (bool, error) {
-    return s.client.Exists(ctx, "blacklist:"+tokenID).Result()
+    n, err := s.client.Exists(context.Background(), "blacklist:"+tokenID).Result()
+    return n > 0, err
 }
 
 func (s *RedisStore) Close() error {

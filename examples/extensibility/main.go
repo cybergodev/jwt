@@ -1,10 +1,11 @@
 // Package main demonstrates extensibility features not shown in the other
 // examples:
-//   - Audience validation (ExpectedAudience)
+//   - Issuer/audience validation (Config.Issuer, ExpectedAudience)
 //   - Clock injection (FixedClock) and clock-skew tolerance, for
-//     deterministic, sleep-free testing of expiry behavior
+//     deterministic, sleep-free testing of nbf/expiry behavior
 //   - Custom BlacklistStore backend (e.g. Redis)
 //   - Consumer-side narrow interfaces for dependency injection
+//   - Custom RateLimitProvider injection (Config.RateLimiter)
 //
 // Run with: go run ./examples/extensibility
 package main
@@ -25,12 +26,12 @@ func main() {
 
 	const secretKey = "Kx9#mP2$vL8@nQ5!wR7&tY3^uI6*oE4%aS1+dF0-gH9~jK2#bN5$cM8@xZ7&vB4!"
 
-	// Example 1: Audience validation
-	audienceExample(secretKey)
+	// Example 1: Issuer and audience validation
+	issuerAudienceExample(secretKey)
 
 	fmt.Println()
 
-	// Example 2: Clock injection and ClockSkew
+	// Example 2: Clock injection, nbf, and ClockSkew
 	clockExample(secretKey)
 
 	fmt.Println()
@@ -43,17 +44,24 @@ func main() {
 	// Example 4: Consumer-side interfaces
 	narrowInterfaceExample(secretKey)
 
+	fmt.Println()
+
+	// Example 5: Custom rate limiter
+	customRateLimiterExample(secretKey)
+
 	fmt.Println("\nExtensibility example complete!")
 }
 
-// audienceExample shows issuer/audience (iss/aud) enforcement.
-// Tokens whose aud claim does not contain ExpectedAudience are rejected.
-func audienceExample(secretKey string) {
-	fmt.Println("Example 1: Audience Validation")
-	fmt.Println("------------------------------")
+// issuerAudienceExample shows issuer (iss) and audience (aud) enforcement.
+// Parse rejects a token whose iss differs from Config.Issuer, or whose aud
+// claim does not contain Config.ExpectedAudience.
+func issuerAudienceExample(secretKey string) {
+	fmt.Println("Example 1: Issuer and Audience Validation")
+	fmt.Println("-----------------------------------------")
 
 	cfg := jwt.DefaultConfig()
 	cfg.SecretKey = secretKey
+	cfg.Issuer = "auth-service"          // reject tokens from other issuers
 	cfg.ExpectedAudience = "billing-api" // reject tokens without this audience
 	p, err := jwt.New(cfg)
 	if err != nil {
@@ -61,41 +69,47 @@ func audienceExample(secretKey string) {
 	}
 	defer func() { _ = p.Close() }() // best-effort cleanup
 
-	// Audience is a registered claim; set it via the embedded RegisteredClaims.
-	// (Promoted fields cannot be named directly in a composite literal.)
-	matchingClaims := jwt.Claims{
-		UserID: "user-billing",
-		RegisteredClaims: jwt.RegisteredClaims{
-			Audience: jwt.StringOrSlice{"billing-api"},
-		},
+	// iss/aud are registered claims; set them via the embedded
+	// RegisteredClaims. (Promoted fields cannot be named directly in a
+	// composite literal.)
+	claimsFor := func(issuer, audience string) *jwt.Claims {
+		return &jwt.Claims{
+			UserID: "user-billing",
+			RegisteredClaims: jwt.RegisteredClaims{
+				Issuer:   issuer,
+				Audience: jwt.StringOrSlice{audience},
+			},
+		}
 	}
-	token, err := p.Create(&matchingClaims)
+
+	token, err := p.Create(claimsFor("auth-service", "billing-api"))
 	if err != nil {
 		log.Fatalf("Failed to create token: %v", err)
 	}
 	_, err = p.Parse(token)
-	fmt.Printf("Token for billing-api: valid=%v\n", err == nil)
+	fmt.Printf("Matching iss and aud:        valid=%v\n", err == nil)
 
-	// A token issued for a different audience is rejected by Parse.
-	mismatchClaims := jwt.Claims{
-		UserID: "user-admin",
-		RegisteredClaims: jwt.RegisteredClaims{
-			Audience: jwt.StringOrSlice{"admin-api"},
-		},
-	}
-	mismatchToken, err := p.Create(&mismatchClaims)
+	wrongIssuer, err := p.Create(claimsFor("other-service", "billing-api"))
 	if err != nil {
-		log.Fatalf("Failed to create mismatch token: %v", err)
+		log.Fatalf("Failed to create token: %v", err)
 	}
-	_, err = p.Parse(mismatchToken)
-	fmt.Printf("Token for admin-api:   valid=%v (audience mismatch=%v)\n",
+	_, err = p.Parse(wrongIssuer)
+	fmt.Printf("Wrong issuer:                valid=%v (issuer mismatch=%v)\n",
+		err == nil, errors.Is(err, jwt.ErrTokenInvalidIssuer))
+
+	wrongAudience, err := p.Create(claimsFor("auth-service", "admin-api"))
+	if err != nil {
+		log.Fatalf("Failed to create token: %v", err)
+	}
+	_, err = p.Parse(wrongAudience)
+	fmt.Printf("Wrong audience:              valid=%v (audience mismatch=%v)\n",
 		err == nil, errors.Is(err, jwt.ErrTokenInvalidAudience))
 }
 
 // clockExample shows FixedClock-based time injection. By pointing the issuer
-// and validator at different fixed instants with the same key, token expiry
-// can be exercised deterministically without time.Sleep — then ClockSkew
-// shows how a validator tolerates that drift.
+// and validator at different fixed instants with the same key, the nbf gate
+// and token expiry can be exercised deterministically without time.Sleep —
+// then ClockSkew shows how a validator tolerates that drift.
 func clockExample(secretKey string) {
 	fmt.Println("Example 2: Clock Injection and ClockSkew")
 	fmt.Println("----------------------------------------")
@@ -113,10 +127,29 @@ func clockExample(secretKey string) {
 	}
 	defer func() { _ = issuer.Close() }() // best-effort cleanup
 
-	token, err := issuer.Create(&jwt.Claims{UserID: "clock-user"})
+	// NotBefore activates the token 30 seconds after issue. Create fills
+	// only iat/exp/iss/jti when zero; a caller-set nbf is preserved.
+	claims := jwt.Claims{UserID: "clock-user"}
+	claims.NotBefore = jwt.NewNumericDate(now.Add(30 * time.Second))
+	token, err := issuer.Create(&claims)
 	if err != nil {
 		log.Fatalf("Failed to create token: %v", err)
 	}
+
+	// Same key, validator clock at issue time — before the token's nbf —
+	// so the token is rejected with ErrTokenNotValidYet.
+	earlyCfg := jwt.DefaultConfig()
+	earlyCfg.SecretKey = secretKey
+	earlyCfg.Clock = jwt.FixedClock{T: now}
+	early, err := jwt.New(earlyCfg)
+	if err != nil {
+		log.Fatalf("Failed to create early validator: %v", err)
+	}
+	defer func() { _ = early.Close() }() // best-effort cleanup
+
+	_, err = early.Parse(token)
+	fmt.Printf("Clock at issue time: valid=%v (not-yet-valid=%v)\n",
+		err == nil, errors.Is(err, jwt.ErrTokenNotValidYet))
 
 	// Same key, but the validator's clock is 2 minutes later -> token expired.
 	strictCfg := jwt.DefaultConfig()
@@ -268,4 +301,67 @@ func issueAndEcho(issuer tokenIssuer, userID string) {
 		log.Fatalf("Failed to parse token: %v", err)
 	}
 	fmt.Printf("Issued and verified through narrow interface - User: %s\n", claims.UserID)
+}
+
+// tokenLimiter is a minimal RateLimitProvider: a fixed budget of maxRequests
+// token creations per key, with no refill window. Production implementations
+// would typically back this with Redis or a database; for a ready-made token
+// bucket, inject jwt.NewRateLimiter(rate, window) instead. It must be safe
+// for concurrent use.
+type tokenLimiter struct {
+	mu          sync.Mutex
+	counts      map[string]int // limit key -> creations used
+	maxRequests int
+}
+
+// Allow consumes one unit of the key's budget.
+func (l *tokenLimiter) Allow(key string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.counts[key] >= l.maxRequests {
+		return false
+	}
+	l.counts[key]++
+	return true
+}
+
+// Reset restores the full budget for one key.
+func (l *tokenLimiter) Reset(key string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	delete(l.counts, key)
+}
+
+// Close releases resources. Processor.Close calls it, so do not share one
+// limiter instance across processors that may outlive each other.
+func (l *tokenLimiter) Close() {}
+
+// customRateLimiterExample injects a custom RateLimitProvider via
+// Config.RateLimiter. An injected limiter takes effect without
+// EnableRateLimit. The limit key is the token's Subject, falling back to
+// *jwt.Claims.UserID, then *jwt.Claims.Username, or the RateLimitKeyer
+// interface for custom claims types (see examples/custom-claims).
+func customRateLimiterExample(secretKey string) {
+	fmt.Println("Example 5: Custom Rate Limiter")
+	fmt.Println("------------------------------")
+
+	cfg := jwt.DefaultConfig()
+	cfg.SecretKey = secretKey
+	cfg.RateLimiter = &tokenLimiter{counts: make(map[string]int), maxRequests: 2}
+	p, err := jwt.New(cfg)
+	if err != nil {
+		log.Fatalf("Failed to create processor: %v", err)
+	}
+	defer func() { _ = p.Close() }() // best-effort cleanup
+
+	for i := 1; i <= 3; i++ {
+		_, err := p.Create(&jwt.Claims{UserID: "limited-user", Username: "limited"})
+		fmt.Printf("Create #%d: allowed=%v (rate limited=%v)\n",
+			i, err == nil, errors.Is(err, jwt.ErrRateLimitExceeded))
+	}
+
+	// Reset restores the budget for one key.
+	cfg.RateLimiter.Reset("limited-user")
+	_, err = p.Create(&jwt.Claims{UserID: "limited-user", Username: "limited"})
+	fmt.Printf("Create after Reset: allowed=%v\n", err == nil)
 }

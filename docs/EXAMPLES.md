@@ -11,6 +11,7 @@ Real-world integration examples with popular Go frameworks and patterns.
 - [gRPC Integration](#grpc-integration)
 - [GraphQL Integration](#graphql-integration)
 - [WebSocket Authentication](#websocket-authentication)
+- [Complete Web Server Example](#complete-web-server-example)
 
 ---
 
@@ -80,7 +81,7 @@ func (h *Handler) login(w http.ResponseWriter, r *http.Request) {
         return
     }
 
-    // Create claims
+    // Create claims (getUserID/getUserRole are placeholders — implement your own lookup)
     claims := &jwt.Claims{
         UserID:   getUserID(creds.Username),
         Username: creds.Username,
@@ -145,8 +146,8 @@ func (h *Handler) authMiddleware(next http.HandlerFunc) http.HandlerFunc {
             return
         }
 
-        claims, valid, err := h.processor.Validate(token)
-        if err != nil || !valid {
+        claims, err := h.processor.Parse(token)
+        if err != nil {
             http.Error(w, "Invalid token", http.StatusUnauthorized)
             return
         }
@@ -191,9 +192,7 @@ func (h *Handler) logout(w http.ResponseWriter, r *http.Request) {
 package main
 
 import (
-    "log"
     "strings"
-    "time"
 
     "github.com/gin-gonic/gin"
     "github.com/cybergodev/jwt"
@@ -245,8 +244,8 @@ func JWTMiddleware(processor *jwt.Processor) gin.HandlerFunc {
             return
         }
 
-        claims, valid, err := processor.Validate(token)
-        if err != nil || !valid {
+        claims, err := processor.Parse(token)
+        if err != nil {
             c.JSON(401, gin.H{"error": "Invalid token"})
             c.Abort()
             return
@@ -289,7 +288,8 @@ func loginHandler(processor *jwt.Processor) gin.HandlerFunc {
             return
         }
 
-        // Verify credentials
+        // verifyCredentials/getUserID/getUserRole are placeholders —
+        // implement your own user lookup and password check.
         if !verifyCredentials(req.Username, req.Password) {
             c.JSON(401, gin.H{"error": "Invalid credentials"})
             return
@@ -335,6 +335,11 @@ func logoutHandler(processor *jwt.Processor) gin.HandlerFunc {
         c.Status(204)
     }
 }
+
+func listUsersHandler(c *gin.Context) {
+    // Replace with your own user-listing logic.
+    c.JSON(200, gin.H{"users": []string{}})
+}
 ```
 
 ---
@@ -345,9 +350,7 @@ func logoutHandler(processor *jwt.Processor) gin.HandlerFunc {
 package main
 
 import (
-    "log"
     "strings"
-    "time"
 
     "github.com/labstack/echo/v4"
     "github.com/labstack/echo/v4/middleware"
@@ -390,8 +393,8 @@ func JWTMiddleware(processor *jwt.Processor) echo.MiddlewareFunc {
                 return echo.NewHTTPError(401, "Invalid authorization format")
             }
 
-            claims, valid, err := processor.Validate(token)
-            if err != nil || !valid {
+            claims, err := processor.Parse(token)
+            if err != nil {
                 return echo.NewHTTPError(401, "Invalid token")
             }
 
@@ -412,6 +415,8 @@ func loginHandler(processor *jwt.Processor) echo.HandlerFunc {
             return echo.NewHTTPError(400, "Invalid request")
         }
 
+        // verifyCredentials/getUserID are placeholders — implement your own
+        // user lookup and password check.
         if !verifyCredentials(req.Username, req.Password) {
             return echo.NewHTTPError(401, "Invalid credentials")
         }
@@ -438,6 +443,41 @@ func profileHandler(c echo.Context) error {
         "user_id":  claims.UserID,
         "username": claims.Username,
     })
+}
+
+func refreshHandler(processor *jwt.Processor) echo.HandlerFunc {
+    return func(c echo.Context) error {
+        var req struct {
+            RefreshToken string `json:"refresh_token"`
+        }
+
+        if err := c.Bind(&req); err != nil {
+            return echo.NewHTTPError(400, "Invalid request")
+        }
+
+        newAccessToken, err := processor.Refresh(req.RefreshToken)
+        if err != nil {
+            return echo.NewHTTPError(401, "Invalid refresh token")
+        }
+
+        return c.JSON(200, map[string]interface{}{
+            "access_token": newAccessToken,
+            "token_type":   "Bearer",
+        })
+    }
+}
+
+func logoutHandler(processor *jwt.Processor) echo.HandlerFunc {
+    return func(c echo.Context) error {
+        authHeader := c.Request().Header.Get("Authorization")
+        token := strings.TrimPrefix(authHeader, "Bearer ")
+
+        if err := processor.Revoke(token); err != nil {
+            return echo.NewHTTPError(500, "Failed to logout")
+        }
+
+        return c.NoContent(204)
+    }
 }
 ```
 
@@ -504,8 +544,8 @@ func AuthMiddleware(processor *jwt.Processor) func(http.Handler) http.Handler {
                 return
             }
 
-            claims, valid, err := processor.Validate(token)
-            if err != nil || !valid {
+            claims, err := processor.Parse(token)
+            if err != nil {
                 http.Error(w, "Invalid token", http.StatusUnauthorized)
                 return
             }
@@ -522,6 +562,88 @@ func profileHandler(w http.ResponseWriter, r *http.Request) {
         "user_id":  claims.UserID,
         "username": claims.Username,
     })
+}
+
+func loginHandler(processor *jwt.Processor) http.HandlerFunc {
+    return func(w http.ResponseWriter, r *http.Request) {
+        var req struct {
+            Username string `json:"username"`
+            Password string `json:"password"`
+        }
+
+        if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+            http.Error(w, "Invalid request", http.StatusBadRequest)
+            return
+        }
+
+        // verifyCredentials/getUserID are placeholders — implement your own
+        // user lookup and password check.
+        if !verifyCredentials(req.Username, req.Password) {
+            http.Error(w, "Invalid credentials", http.StatusUnauthorized)
+            return
+        }
+
+        claims := &jwt.Claims{
+            UserID:   getUserID(req.Username),
+            Username: req.Username,
+        }
+
+        accessToken, err := processor.Create(claims)
+        if err != nil {
+            http.Error(w, "Failed to create token", http.StatusInternalServerError)
+            return
+        }
+
+        refreshToken, err := processor.CreateRefresh(claims)
+        if err != nil {
+            http.Error(w, "Failed to create refresh token", http.StatusInternalServerError)
+            return
+        }
+
+        json.NewEncoder(w).Encode(map[string]string{
+            "access_token":  accessToken,
+            "refresh_token": refreshToken,
+            "token_type":    "Bearer",
+        })
+    }
+}
+
+func refreshHandler(processor *jwt.Processor) http.HandlerFunc {
+    return func(w http.ResponseWriter, r *http.Request) {
+        var req struct {
+            RefreshToken string `json:"refresh_token"`
+        }
+
+        if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+            http.Error(w, "Invalid request", http.StatusBadRequest)
+            return
+        }
+
+        newAccessToken, err := processor.Refresh(req.RefreshToken)
+        if err != nil {
+            http.Error(w, "Invalid refresh token", http.StatusUnauthorized)
+            return
+        }
+
+        json.NewEncoder(w).Encode(map[string]string{
+            "access_token": newAccessToken,
+            "token_type":   "Bearer",
+        })
+    }
+}
+
+func logoutHandler(processor *jwt.Processor) http.HandlerFunc {
+    return func(w http.ResponseWriter, r *http.Request) {
+        authHeader := r.Header.Get("Authorization")
+        token := strings.TrimPrefix(authHeader, "Bearer ")
+
+        if err := processor.Revoke(token); err != nil {
+            http.Error(w, "Failed to logout", http.StatusInternalServerError)
+            return
+        }
+
+        w.WriteHeader(http.StatusNoContent)
+    }
 }
 ```
 
@@ -542,6 +664,8 @@ import (
     "google.golang.org/grpc/codes"
     "google.golang.org/grpc/metadata"
     "google.golang.org/grpc/status"
+
+    pb "example.com/app/proto" // protoc-generated stubs — adjust to your module
     "github.com/cybergodev/jwt"
 )
 
@@ -590,8 +714,8 @@ func AuthInterceptor(processor *jwt.Processor) grpc.UnaryServerInterceptor {
         }
 
         token := strings.TrimPrefix(values[0], "Bearer ")
-        claims, valid, err := processor.Validate(token)
-        if err != nil || !valid {
+        claims, err := processor.Parse(token)
+        if err != nil {
             return nil, status.Error(codes.Unauthenticated, "Invalid token")
         }
 
@@ -694,8 +818,8 @@ func AuthMiddleware(processor *jwt.Processor, next http.Handler) http.Handler {
         authHeader := r.Header.Get("Authorization")
         if authHeader != "" {
             token := strings.TrimPrefix(authHeader, "Bearer ")
-            claims, valid, _ := processor.Validate(token)
-            if valid {
+            claims, err := processor.Parse(token)
+            if err == nil {
                 ctx := context.WithValue(r.Context(), claimsKey, claims)
                 r = r.WithContext(ctx)
             }
@@ -715,8 +839,6 @@ package main
 import (
     "log"
     "net/http"
-    "strings"
-    "time"
 
     "github.com/gorilla/websocket"
     "github.com/cybergodev/jwt"
@@ -754,8 +876,8 @@ func wsHandler(processor *jwt.Processor) http.HandlerFunc {
             return
         }
 
-        claims, valid, err := processor.Validate(token)
-        if err != nil || !valid {
+        claims, err := processor.Parse(token)
+        if err != nil {
             http.Error(w, "Invalid token", http.StatusUnauthorized)
             return
         }
@@ -812,6 +934,6 @@ See [examples/web-server](../examples/web-server) for a complete working example
 go run ./examples/web-server
 ```
 
-The full example inventory — quickstart, processor, custom-claims, asymmetric, web-server, advanced, security, extensibility — is listed in [examples/README.md](../examples/README.md).
+The full example inventory — quickstart, processor, custom-claims, asymmetric, advanced, security, extensibility, web-server — lives in the [examples/](../examples) directory, one self-contained `main` package per folder (`go run ./examples/<name>`).
 
 ---

@@ -11,33 +11,29 @@ import (
 // The default implementation is Processor.
 //
 // This is a wide, aggregate interface — the library's historical facade
-// contract, kept for API compatibility. Depending on all twelve methods
+// contract, kept for API compatibility. Depending on all eleven methods
 // couples a consumer to every operation, so where a narrower contract
 // suffices, define a smaller interface in the consuming package with only
 // the methods you actually call; *Processor satisfies it automatically.
-// For example, if you only need Create and Validate:
+// For example, if you only need Create and Parse:
 //
 //	type TokenCreator interface {
 //	    Create(claims jwt.CustomClaims) (string, error)
-//	    Validate(tokenString string) (jwt.Claims, bool, error)
+//	    Parse(tokenString string) (jwt.Claims, error)
 //	}
-//
-// The interface deliberately still carries Validate/ValidateInto although
-// those are deprecated on *Processor in favor of Parse/ParseInto: adding or
-// swapping methods here would break third-party implementations.
 //
 // Methods are organized into three groups:
 //   - Token Operations: Create, CreateRefresh (both accept CustomClaims)
-//   - Validation & Refresh: Validate, ValidateInto, Refresh, RefreshInto
+//   - Validation & Refresh: Parse, ParseInto, Refresh, RefreshInto
 //   - Common: Revoke, IsRevoked, ParseUnverified, Close, IsClosed
 type TokenManager interface {
 	// Create creates a new JWT access token with the given claims.
 	// Accepts any type implementing CustomClaims, including *Claims.
 	Create(claims CustomClaims) (string, error)
 
-	// Validate validates a JWT access token and returns the parsed Claims.
-	// Returns a value copy of the claims, whether the token is valid, and any error.
-	Validate(tokenString string) (Claims, bool, error)
+	// Parse validates a JWT access token and returns the parsed Claims.
+	// Returns a value copy of the claims and any error (nil error = valid).
+	Parse(tokenString string) (Claims, error)
 
 	// CreateRefresh creates a refresh token with the given claims.
 	// Accepts any type implementing CustomClaims, including *Claims.
@@ -46,8 +42,8 @@ type TokenManager interface {
 	// Refresh refreshes an existing refresh token and returns a new access token.
 	Refresh(refreshTokenString string) (string, error)
 
-	// ValidateInto validates a token and populates the provided custom claims.
-	ValidateInto(tokenString string, claims CustomClaims) (CustomClaims, bool, error)
+	// ParseInto validates a token and populates the provided custom claims.
+	ParseInto(tokenString string, claims CustomClaims) (CustomClaims, error)
 
 	// RefreshInto refreshes a custom-claims refresh token into a new access token.
 	RefreshInto(refreshTokenString string, claims CustomClaims) (string, error)

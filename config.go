@@ -10,13 +10,17 @@ import (
 	"github.com/cybergodev/jwt/internal"
 )
 
-// Rate limiting sanity bounds. RateLimiter.AllowN additionally guards its
-// refill arithmetic against overflow, so exceeding these bounds is a
-// fail-fast UX concern rather than a safety one (direct NewRateLimiter users
-// are covered by the AllowN guard alone).
+// Config sanity bounds. Validate rejects values beyond them up front as a
+// fail-fast UX guard; RateLimiter.AllowN additionally guards its refill
+// arithmetic against overflow, so exceeding maxRateLimitRate is a UX concern
+// rather than a safety one (direct NewRateLimiter users are covered by the
+// AllowN guard alone).
 const (
 	maxRateLimitRate   = 1_000_000
 	maxRateLimitWindow = 30 * 24 * time.Hour
+	// maxClockSkew bounds the exp/nbf leeway: a leeway beyond this would
+	// effectively disable expiration checking for tokens expiring within it.
+	maxClockSkew = time.Hour
 )
 
 // Config is the unified configuration for JWT Processor.
@@ -31,7 +35,14 @@ type Config struct {
 	// Signing configuration (choose one). Fields not applicable to the chosen
 	// SigningMethod are silently ignored: SecretKey applies only to HMAC
 	// methods, SigningKey/VerificationKey only to asymmetric methods.
-	SecretKey       string        // For HMAC algorithms (minimum 32 bytes)
+	SecretKey string // For HMAC algorithms (minimum 32/48/64 bytes for HS256/HS384/HS512, RFC 7518 §3.0.2)
+	// SecretKeyBytes is the HMAC signing key as bytes — same length and
+	// entropy requirements as SecretKey. When set it is the sole key source:
+	// Validate rejects configurations that set both fields. Prefer it when the
+	// key is available as bytes — the Processor copies the key at New and
+	// zeroes its copy on Close, and the caller can zero the original slice
+	// right afterwards, which a string-based key never allows.
+	SecretKeyBytes  []byte
 	SigningKey      any           // For asymmetric algorithms (*rsa.PrivateKey or *ecdsa.PrivateKey)
 	VerificationKey any           // Optional: public key for verification only (*rsa.PublicKey or *ecdsa.PublicKey)
 	SigningMethod   SigningMethod // HS256, HS384, HS512, RS256, RS384, RS512, PS256, PS384, PS512, ES256, ES384, ES512
@@ -50,19 +61,27 @@ type Config struct {
 	// contain this value during validation.
 	ExpectedAudience string `yaml:"expected_audience" json:"expected_audience"`
 	// RequireExpiration, when true, rejects tokens that lack an exp claim during
-	// validation (Validate/ValidateInto/Refresh/RefreshInto) with ErrExpirationRequired.
+	// validation (Parse/ParseInto/Refresh/RefreshInto) with ErrExpirationRequired.
 	// Tokens issued by this processor always carry exp (derived from the TTL), so
 	// this primarily governs tokens from other issuers or tokens missing exp —
 	// without it, such a token never expires (RFC 7519 makes exp optional).
 	// Default: false (historical behavior).
 	RequireExpiration bool `yaml:"require_expiration" json:"require_expiration"`
-	// RejectRefreshAsAccess, when true, makes Validate and ValidateInto reject
+	// RejectRefreshAsAccess, when true, makes Parse and ParseInto reject
 	// tokens whose token_type is "refresh", mirroring Refresh's rejection of
 	// access tokens. Without it, a long-lived refresh token (RefreshTokenTTL,
-	// default 7d) passes Validate for its full lifetime and can serve as an
+	// default 7d) passes Parse for its full lifetime and can serve as an
 	// access credential. Refresh and RefreshInto are never affected.
 	// Default: false (historical behavior).
 	RejectRefreshAsAccess bool `yaml:"reject_refresh_as_access" json:"reject_refresh_as_access"`
+	// RejectTypMismatch, when true, makes Parse, ParseInto, Refresh, and
+	// RefreshInto reject tokens whose typ header parameter is present but not
+	// exactly "JWT" (RFC 8725 §3.11 type-confusion guard for applications
+	// handling multiple JOSE token formats). Tokens without a typ header are
+	// accepted — many external issuers omit it; tokens created by this
+	// library always carry typ:"JWT". Revoke, IsRevoked, and ParseUnverified
+	// are never affected. Default: false (historical behavior).
+	RejectTypMismatch bool `yaml:"reject_typ_mismatch" json:"reject_typ_mismatch"`
 	// RotateRefreshTokens, when true, gives refresh tokens one-time-use
 	// semantics: Refresh and RefreshInto revoke the supplied refresh token
 	// (by its jti) before minting the new access token, so an accepted
@@ -72,6 +91,11 @@ type Config struct {
 	// fails — e.g. the rate limit trips — the old token is already revoked
 	// and the subject must re-authenticate. A refresh token without a jti
 	// cannot be revoked and is rejected with ErrTokenMissingID.
+	//
+	// Coverage note: the revocation entry TTL is capped at 30 days, so a
+	// refresh token with a longer remaining validity becomes acceptable
+	// again once the entry expires; rotation still succeeds (see
+	// ErrBlacklistTTLCapped).
 	//
 	// Concurrency: rotation narrows but does not eliminate the replay window
 	// across racing requests — two concurrent Refresh calls can both pass
@@ -85,7 +109,9 @@ type Config struct {
 	// tolerate clock drift between the token issuer and this validator. A token
 	// is accepted up to ClockSkew after its exp, and from ClockSkew before its
 	// nbf. Zero (the default) applies no leeway and reproduces the historical
-	// strict timing checks; negative values are rejected by Validate.
+	// strict timing checks; Validate rejects negative values and values above
+	// maxClockSkew (one hour) — a leeway that large would effectively disable
+	// expiration checking.
 	ClockSkew time.Duration `yaml:"clock_skew" json:"clock_skew"`
 
 	// Blacklist configuration (embedded)
@@ -103,11 +129,29 @@ type Config struct {
 	RateLimitWindow time.Duration `yaml:"rate_limit_window" json:"rate_limit_window"`
 	// RateLimiter optionally supplies a custom rate limiter. When nil and
 	// EnableRateLimit is true, a built-in limiter is built from the fields above.
+	// Config.Clock applies only to that built-in limiter; a custom RateLimiter
+	// owns its own time source.
 	// Ownership note: Processor.Close closes this limiter; do not share one
 	// limiter instance across processors that may outlive each other — after
 	// one processor closes it, Allow returns false and the others' token
 	// creation fails with ErrRateLimitExceeded.
 	RateLimiter RateLimitProvider `yaml:"-" json:"-"`
+	// EnableGlobalRateLimit adds a processor-wide token bucket over ALL token
+	// operations (Create/CreateRefresh/Refresh) on top of the per-subject
+	// limit, backstopping the subject-keyed limiter against subjects rotating
+	// faster than keys can be tracked. The global limiter is always built-in —
+	// an injected RateLimiter keeps owning only the subject dimension — and is
+	// scoped to this process; multi-instance deployments need an edge limit of
+	// their own. Zero GlobalRateLimitRate defaults to 10x the effective subject
+	// rate (a backstop, not the primary constraint); zero GlobalRateLimitWindow
+	// defaults to the effective subject window.
+	EnableGlobalRateLimit bool `yaml:"enable_global_rate_limit" json:"enable_global_rate_limit"`
+	// GlobalRateLimitRate is the maximum number of token operations allowed
+	// per GlobalRateLimitWindow across all subjects (see EnableGlobalRateLimit).
+	GlobalRateLimitRate int `yaml:"global_rate_limit_rate" json:"global_rate_limit_rate"`
+	// GlobalRateLimitWindow is the duration over which GlobalRateLimitRate is
+	// measured.
+	GlobalRateLimitWindow time.Duration `yaml:"global_rate_limit_window" json:"global_rate_limit_window"`
 
 	// Clock provider for time operations (optional, defaults to SystemClock)
 	Clock ClockProvider `yaml:"-" json:"-"`
@@ -115,6 +159,11 @@ type Config struct {
 
 // DefaultConfig returns a Config with sensible defaults.
 // The caller must set SecretKey (for HMAC) or SigningKey (for asymmetric) before use.
+//
+// Production baseline: the security hardening flags (RequireExpiration,
+// RejectRefreshAsAccess, RejectTypMismatch, and the rate-limit switches) all
+// default to false for backward compatibility — see the "Production Security
+// Checklist" section of the README before deploying.
 func DefaultConfig() Config {
 	return Config{
 		AccessTokenTTL:  15 * time.Minute,
@@ -149,6 +198,23 @@ func normalizeConfig(c Config) Config {
 	}
 	if c.RateLimitWindow == 0 && c.EnableRateLimit {
 		c.RateLimitWindow = defaults.RateLimitWindow
+	}
+	if c.EnableGlobalRateLimit {
+		if c.GlobalRateLimitRate == 0 {
+			// 10x the effective subject rate keeps the global cap a backstop
+			// rather than the primary constraint.
+			base := c.RateLimitRate
+			if base == 0 {
+				base = defaults.RateLimitRate
+			}
+			c.GlobalRateLimitRate = base * 10
+		}
+		if c.GlobalRateLimitWindow == 0 {
+			c.GlobalRateLimitWindow = c.RateLimitWindow
+			if c.GlobalRateLimitWindow == 0 {
+				c.GlobalRateLimitWindow = defaults.RateLimitWindow
+			}
+		}
 	}
 	// Blacklist: apply per-field defaults when using built-in store
 	if c.Blacklist.Store == nil {
@@ -207,6 +273,9 @@ func (c *Config) Validate() error {
 	if c.ClockSkew < 0 {
 		return fmt.Errorf("%w: clock skew must not be negative", ErrInvalidConfig)
 	}
+	if c.ClockSkew > maxClockSkew {
+		return fmt.Errorf("%w: clock skew must not exceed %s", ErrInvalidConfig, maxClockSkew)
+	}
 
 	// Rate limiting: reject absurd parameters up front. AllowN additionally
 	// guards its refill arithmetic against overflow, so these bounds exist to
@@ -222,6 +291,17 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("%w: RateLimitWindow must not exceed %s", ErrInvalidConfig, maxRateLimitWindow)
 		}
 	}
+	if c.EnableGlobalRateLimit {
+		if c.GlobalRateLimitRate < 0 || c.GlobalRateLimitWindow < 0 {
+			return fmt.Errorf("%w: global rate limit parameters must not be negative", ErrInvalidConfig)
+		}
+		if c.GlobalRateLimitRate > maxRateLimitRate {
+			return fmt.Errorf("%w: GlobalRateLimitRate must not exceed %d", ErrInvalidConfig, maxRateLimitRate)
+		}
+		if c.GlobalRateLimitWindow > maxRateLimitWindow {
+			return fmt.Errorf("%w: GlobalRateLimitWindow must not exceed %s", ErrInvalidConfig, maxRateLimitWindow)
+		}
+	}
 
 	// Validate blacklist configuration
 	if err := c.Blacklist.validate(); err != nil {
@@ -231,18 +311,46 @@ func (c *Config) Validate() error {
 	return nil
 }
 
+// hmacMinKeyLength returns the minimum HMAC secret length for the method per
+// RFC 7518 §3.0.2, which requires the key to be at least as long as the hash
+// output: HS256 32 bytes, HS384 48 bytes, HS512 64 bytes.
+func hmacMinKeyLength(method SigningMethod) int {
+	switch method {
+	case SigningMethodHS384:
+		return 48
+	case SigningMethodHS512:
+		return 64
+	default:
+		return 32
+	}
+}
+
 // validateSigningKey validates the signing key based on the signing method.
 // Precondition: Validate has already confirmed the method is recognized, so
 // exactly one of the two branches below matches.
 func (c *Config) validateSigningKey() error {
 	switch {
 	case c.SigningMethod.isHMAC():
-		// HMAC requires SecretKey
-		keyLen := len(c.SecretKey)
-		if keyLen < 32 {
-			return fmt.Errorf("%w: minimum 32 bytes required, got %d", ErrInvalidSecretKey, keyLen)
+		// Exactly one key source: SecretKey (string) or SecretKeyBytes. A
+		// dual-set config is rejected rather than silently preferring one,
+		// which could mask a stale or wrong key.
+		if len(c.SecretKey) > 0 && c.SecretKeyBytes != nil {
+			return fmt.Errorf("%w: set exactly one of SecretKey / SecretKeyBytes", ErrInvalidConfig)
 		}
-		if internal.IsWeakKey([]byte(c.SecretKey)) {
+		key := c.SecretKeyBytes
+		keyLen := len(key)
+		if key == nil {
+			keyLen = len(c.SecretKey)
+		}
+		// HMAC keys are sized per RFC 7518 §3.0.2 (hash output).
+		minLen := hmacMinKeyLength(c.SigningMethod)
+		if keyLen < minLen {
+			return fmt.Errorf("%w: minimum %d bytes required for %s, got %d", ErrInvalidSecretKey, minLen, c.SigningMethod, keyLen)
+		}
+		if key == nil {
+			key = []byte(c.SecretKey)
+		}
+		if internal.IsWeakKey(key) {
 			return fmt.Errorf("%w: key must have sufficient entropy and complexity", ErrInvalidSecretKey)
 		}
 	case c.SigningMethod.isAsymmetric():
@@ -253,6 +361,25 @@ func (c *Config) validateSigningKey() error {
 		if err := validateVerificationKey(c.SigningMethod, c.VerificationKey); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+// checkRSAKeyShape validates the RSA key invariants shared by the signing-key
+// and verification-key validators: non-nil pointer, non-nil modulus, and the
+// 2048-bit minimum. what names the key's role in error messages ("key" for the
+// signing key, "VerificationKey" for the optional verification key),
+// reproducing both paths' existing error texts.
+func checkRSAKeyShape(k *rsa.PublicKey, what string) error {
+	if k == nil {
+		return fmt.Errorf("%w: RSA %s cannot be nil", ErrInvalidSecretKey, what)
+	}
+	if k.N == nil {
+		// A type-correct but empty key (nil modulus) would panic in BitLen().
+		return fmt.Errorf("%w: RSA %s has nil modulus", ErrInvalidSecretKey, what)
+	}
+	if k.N.BitLen() < 2048 {
+		return fmt.Errorf("%w: RSA %s must be at least 2048 bits, got %d", ErrInvalidSecretKey, what, k.N.BitLen())
 	}
 	return nil
 }
@@ -271,14 +398,12 @@ func validateAsymmetricSigningKey(method SigningMethod, key any) error {
 			return fmt.Errorf("%w: RSA method requires *rsa.PrivateKey, got %T", ErrInvalidSecretKey, key)
 		}
 		if rsaKey == nil {
+			// Typed-nil private key: the shape check would dereference it for
+			// the embedded public part.
 			return fmt.Errorf("%w: RSA key cannot be nil", ErrInvalidSecretKey)
 		}
-		if rsaKey.N == nil {
-			// A type-correct but empty key (nil modulus) would panic in BitLen().
-			return fmt.Errorf("%w: RSA key has nil modulus", ErrInvalidSecretKey)
-		}
-		if rsaKey.N.BitLen() < 2048 {
-			return fmt.Errorf("%w: RSA key must be at least 2048 bits, got %d", ErrInvalidSecretKey, rsaKey.N.BitLen())
+		if err := checkRSAKeyShape(&rsaKey.PublicKey, "key"); err != nil {
+			return err
 		}
 	case SigningMethodES256, SigningMethodES384, SigningMethodES512:
 		ecdsaKey, ok := key.(*ecdsa.PrivateKey)
@@ -332,14 +457,8 @@ func validateVerificationKey(method SigningMethod, key any) error {
 		if !ok {
 			return fmt.Errorf("%w: VerificationKey must be *rsa.PublicKey for RSA, got %T", ErrInvalidSecretKey, key)
 		}
-		if rsaKey == nil {
-			return fmt.Errorf("%w: RSA VerificationKey cannot be nil", ErrInvalidSecretKey)
-		}
-		if rsaKey.N == nil {
-			return fmt.Errorf("%w: RSA VerificationKey has nil modulus", ErrInvalidSecretKey)
-		}
-		if rsaKey.N.BitLen() < 2048 {
-			return fmt.Errorf("%w: RSA VerificationKey must be at least 2048 bits, got %d", ErrInvalidSecretKey, rsaKey.N.BitLen())
+		if err := checkRSAKeyShape(rsaKey, "VerificationKey"); err != nil {
+			return err
 		}
 	case SigningMethodES256, SigningMethodES384, SigningMethodES512:
 		ecdsaKey, ok := key.(*ecdsa.PublicKey)
@@ -351,6 +470,12 @@ func validateVerificationKey(method SigningMethod, key any) error {
 		}
 		if ecdsaKey.Curve == nil {
 			return fmt.Errorf("%w: ECDSA VerificationKey has nil curve", ErrInvalidSecretKey)
+		}
+		// Curve-method match mirrors the signing-key rule (validateECDSACurve):
+		// without it, an ES256 processor with a P-384 verification key passes
+		// New and fails every signature verification at request time.
+		if err := validateECDSACurve(method, ecdsaKey.Curve); err != nil {
+			return fmt.Errorf("verification key: %w", err)
 		}
 	}
 	return nil

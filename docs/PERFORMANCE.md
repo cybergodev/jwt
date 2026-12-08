@@ -15,42 +15,45 @@ This guide covers performance characteristics, optimization techniques, and benc
 
 ## Performance Characteristics
 
-### Benchmark Results (Go 1.25, Intel Ultra 9 185H)
+### Benchmark Results (Go 1.27, Intel Ultra 9 185H)
 
 Representative figures (laptop CPUs vary ~15-20% run-to-run from thermal
 throttling; allocations are deterministic). HMAC-SHA256 (HS256), minimal claims.
+Measured via interleaved paired benchmark runs to cancel thermal drift.
 
 | Operation | Time | Memory | Allocations |
 |-----------|------|--------|-------------|
-| Token Creation | ~1.1µs | ~401 B | 2 allocs |
-| Token Validation | ~2.8µs | ~241 B | 8 allocs |
-| Create + Validate | ~4.1µs | ~645 B | 10 allocs |
-| Concurrent Creation | ~660ns | ~408 B | 2 allocs |
-| Concurrent Validation | ~505ns | ~242 B | 8 allocs |
-| Blacklist Validation | ~2.7µs | ~241 B | 8 allocs |
+| Token Creation | ~0.9µs | ~417 B | 2 allocs |
+| Token Validation | ~1.3µs | ~96 B | 1 alloc |
+| Create + Validate | ~2.2µs | ~513 B | 3 allocs |
+| Concurrent Creation | ~390ns | ~423 B | 2 allocs |
+| Concurrent Validation | ~290ns | ~97 B | 1 alloc |
+| Blacklist Validation | ~1.3µs | ~96 B | 1 alloc |
+| Mixed Concurrent (create/validate/revoke) | ~410ns | ~271 B | 1 alloc |
 
 ### Throughput
 
 | Scenario | Operations/sec |
 |----------|----------------|
-| Single-threaded token creation | ~880,000 |
-| Single-threaded validation | ~360,000 |
-| Concurrent mixed operations (22 cores) | ~1,000,000+ |
+| Single-threaded token creation | ~1,100,000 |
+| Single-threaded validation | ~750,000 |
+| Concurrent mixed operations (22 logical CPUs) | ~2,400,000+ |
 
 ### Algorithm Comparison
 
 | Algorithm | Create + Validate | Notes |
 |-----------|-------------------|-------|
-| HS256 | ~3.8µs | Fastest, recommended for HMAC |
-| HS384 | ~4.9µs | More secure, slightly slower |
-| HS512 | ~5.0µs | Most secure HMAC option |
-| RS256 | ~0.9ms | Asymmetric; RSA-2048 signing dominates the cost |
-| ES256 | ~110µs | Asymmetric, much faster than RSA |
+| HS256 | ~2.2µs | Fastest, recommended for HMAC |
+| HS384 | ~4.1µs | More secure, slightly slower |
+| HS512 | ~4.0µs | Most secure HMAC option |
+| RS256 | ~0.95ms | Asymmetric; RSA-2048 signing dominates the cost |
+| ES256 | ~100µs | Asymmetric, much faster than RSA |
 
 > HS figures come from `BenchmarkDifferentSigningMethods`, which covers the
 > HMAC family only. RS256/ES256 figures come from an equivalent Create +
 > Validate benchmark (2048-bit RSA / P-256 key) — asymmetric algorithms are
-> not part of `BenchmarkDifferentSigningMethods`.
+> not part of `BenchmarkDifferentSigningMethods`, and no benchmark producing
+> these two figures is included in this repository.
 
 ---
 
@@ -83,7 +86,6 @@ go test -race -bench=. -benchmem ./...
 |-----------|-------------|
 | `BenchmarkTokenCreation` | Token creation performance |
 | `BenchmarkTokenValidation` | Token validation performance |
-| `BenchmarkTokenCreationAndValidation` | Combined operation |
 | `BenchmarkBlacklistOperations` | Token revocation |
 | `BenchmarkBlacklistValidation` | Validation with blacklist check |
 | `BenchmarkConcurrentTokenCreation` | Parallel token creation |
@@ -91,7 +93,6 @@ go test -race -bench=. -benchmem ./...
 | `BenchmarkDifferentSigningMethods` | Algorithm comparison (HS256/HS384/HS512 only) |
 | `BenchmarkLargeClaimsToken` | Performance with large claims |
 | `BenchmarkHighConcurrencyMixed` | Mixed concurrent operations |
-| `BenchmarkMemoryUsage` | Memory allocation profiling |
 | `BenchmarkProcessorCreation` | Processor initialization overhead |
 
 ### Custom Benchmarks
@@ -114,7 +115,7 @@ func BenchmarkMyUseCase(b *testing.B) {
 
     for i := 0; i < b.N; i++ {
         token, _ := processor.Create(claims)
-        _, _, _ = processor.Validate(token)
+        _, _ = processor.Parse(token)
     }
 }
 ```
@@ -128,18 +129,20 @@ func BenchmarkMyUseCase(b *testing.B) {
 The library uses `sync.Pool` for frequently allocated objects:
 
 - **Signing buffers**: Reused for token signing operations (`signingBufPool`, `encoderBufPool`)
+- **Claims encoding buffers**: Claims JSON written via `Claims.AppendJSON` before base64 encoding (`claimsBufPool`)
 - **Claims objects**: Pooled to reduce GC pressure (`claimsPool`)
 - **Parse buffers**: Reused for token parsing (`parseBufPool`, `decodeBufPool`)
 - **Core structs**: Pooled for parsed token objects (`corePool`)
 - **Hash.Hash instances**: Pooled for HMAC, RSA, and ECDSA operations (per-method hash pools)
 - **ECDSA big.Int/sig buffers**: Pooled for signature encoding/decoding (`bigIntPool`, `sigPool`)
+- **CSPRNG chunk**: Token IDs (jti) are carved from a shared 4 KiB random chunk, refilled from `crypto/rand` about once per 256 tokens (see [Create-Path Syscall Amortization](#create-path-syscall-amortization))
 
 ### Memory Allocation Breakdown
 
 | Component | Allocation Source |
 |-----------|-------------------|
 | Header encoding | Precomputed base64 constants (zero allocation for standard headers) |
-| Claims marshaling | Appended into the pooled signing buffer via `Claims.AppendJSON` (pooled `json.Encoder` fallback for other claims types) |
+| Claims marshaling | Appended into a pooled claims buffer (`claimsBufPool`) via `Claims.AppendJSON` (pooled `json.Encoder` fallback for other claims types) |
 | Base64 encoding | Encoded in place into the pooled signing buffer |
 | Signature computation | Pooled HMAC hashers (built once per key, reused) |
 | Token string | A single string allocation for the final token |
@@ -160,7 +163,7 @@ optimizations:
    ~2.3x faster in isolation.
 2. **Insecure-algorithm fast path**: `isInsecureAlgorithm` short-circuits on the
    read-only method registry (`globalMethods`), so the common case — a valid
-   standard algorithm — returns in one O(1) lookup instead of an 11-entry
+   standard algorithm — returns in one O(1) lookup instead of a 10-entry
    case-insensitive scan on every validation.
 3. **Specialized claims decoder** (`claims_json.go`): a strict, allocation-light
    JSON scanner fills the known `Claims` fields directly, replacing
@@ -168,12 +171,27 @@ optimizations:
    scanner cannot fully verify — escaped strings, unusual numbers, trailing
    garbage, ... — falls back to `encoding/json`, which owns the authoritative
    decoded values and error messages (pinned by differential tests and fuzzing).
+   Decoded strings pack into one shared slab, leaving **one allocation per
+   validated token** (the slab itself; 11 → 1 allocs/op over the life of these
+   optimizations).
+4. **Allocation-free header walk**: the `alg` header is extracted by a
+   structure-aware scanner that validates values by bounds without
+   materializing them, so parsing a standard escape-free header allocates
+   nothing (validation 3 → 1 allocs/op; −13% validation latency).
+5. **SIMD injection screening** (create path): the extra-map newline check and
+   per-byte claim screening use `strings.IndexByte` and a merged flag table,
+   replacing `strings.ContainsAny`'s rune-by-rune UTF-8 decode.
 
-Items 1–2 cut `BenchmarkTokenValidation` ~11% (interleaved A/B, both orderings)
-when they landed, with no change in allocations. Item 3 later removed the
-payload's `encoding/json` decode entirely, dropping validation allocations
-from 11 to 8 per operation. The remaining validate CPU is the claims scanner,
-the header decode, and the SHA-256 HMAC.
+### Create-Path Syscall Amortization
+
+Token IDs (jti) are carved from a shared 4 KiB CSPRNG chunk instead of paying
+one `crypto/rand` syscall per token (one syscall per ~256 tokens instead).
+Profiling showed the per-call syscall dominating concurrent creation — each
+call's entersyscall/exitsyscall scheduler work plus GC coordination — and
+removing it cut `BenchmarkConcurrentTokenCreation` ~34% (interleaved paired
+A/B) with sequential creation −15%. Uniqueness strength is unchanged: the
+bytes are plain `crypto/rand` output, and the fast path is lock-free (two
+atomic loads + one atomic add).
 
 ---
 
@@ -211,9 +229,9 @@ cfg.SecretKey = "Kx9#mP2$vL8@nQ5!wR7&tY3^uI6*oE4%aS1+dF0-gH9~"
 cfg.EnableRateLimit = false
 
 // Minimize blacklist if not using revocation
-// Note: EnableAutoCleanup is always true for the built-in store
-// (enforced by normalizeConfig to prevent unbounded growth).
-// To fully disable auto-cleanup, provide a custom BlacklistStore.
+// Note: the built-in store always runs auto-cleanup (enforced by
+// normalizeConfig to prevent unbounded growth); a custom BlacklistStore
+// manages its own expiry instead.
 cfg.Blacklist.MaxSize = 1000 // Keep minimum; MaxSize must be > 0
 
 processor, _ := jwt.New(cfg)
@@ -270,8 +288,8 @@ func validateTokens(processor *jwt.Processor, tokens []string) []jwt.Claims {
         wg.Add(1)
         go func(idx int, t string) {
             defer wg.Done()
-            claims, valid, _ := processor.Validate(t)
-            if valid {
+            claims, err := processor.Parse(t)
+            if err == nil {
                 results[idx] = claims
             }
         }(i, token)
@@ -480,7 +498,7 @@ claims := &jwt.Claims{
 ```go
 // BAD
 func handler(w http.ResponseWriter, r *http.Request) {
-    claims, _, _ := processor.Validate(token)
+    claims, _ := processor.Parse(token)
     db.Query("SELECT * FROM users") // Database in hot path
 }
 ```

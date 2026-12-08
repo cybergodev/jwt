@@ -53,9 +53,9 @@ Main configuration struct for the Processor.
 ```go
 type Config struct {
     // Signing configuration (choose one)
-    SecretKey       string        // For HMAC algorithms (minimum 32 bytes)
+    SecretKey       string        // For HMAC algorithms (minimum 32/48/64 bytes for HS256/HS384/HS512)
     SigningKey      any           // For asymmetric algorithms (*rsa.PrivateKey or *ecdsa.PrivateKey)
-    VerificationKey any           // Optional: public key for verification only (*rsa.PublicKey or *ecdsa.PublicKey)
+    VerificationKey any           // Optional: public key for verification only (*rsa.PublicKey or *ecdsa.PublicKey); ECDSA key's curve must match the method (ErrInvalidSecretKey)
     SigningMethod   SigningMethod // HS256, HS384, HS512, RS256, RS384, RS512, PS256, PS384, PS512, ES256, ES384, ES512
 
     // Token configuration
@@ -64,9 +64,10 @@ type Config struct {
     Issuer            string        // Default: "jwt-service" (supports YAML/JSON: issuer)
     ExpectedAudience  string        // Optional: reject tokens without matching aud claim (supports YAML/JSON: expected_audience)
     RequireExpiration bool          // Optional: reject tokens missing exp with ErrExpirationRequired (Default: false; supports YAML/JSON: require_expiration)
-    RejectRefreshAsAccess bool      // Optional: Validate/ValidateInto reject token_type "refresh" tokens with ErrTokenTypeMismatch; Refresh/RefreshInto are unaffected (Default: false; supports YAML/JSON: reject_refresh_as_access)
+    RejectRefreshAsAccess bool      // Optional: Parse/ParseInto reject token_type "refresh" tokens with ErrTokenTypeMismatch; Refresh/RefreshInto are unaffected (Default: false; supports YAML/JSON: reject_refresh_as_access)
+    RejectTypMismatch bool           // Optional: Parse/ParseInto/Refresh/RefreshInto reject tokens whose typ header is present but not exactly "JWT" with ErrTypHeaderMismatch; typ-less tokens stay accepted; Revoke/IsRevoked/ParseUnverified are unaffected (Default: false; supports YAML/JSON: reject_typ_mismatch)
     RotateRefreshTokens bool        // Optional: one-time-use refresh — Refresh/RefreshInto revoke the old jti before minting, fail-closed (Default: false; supports YAML/JSON: rotate_refresh_tokens)
-    ClockSkew        time.Duration  // Optional: leeway for exp/nbf to tolerate issuer/validator clock drift (Default: 0; supports YAML/JSON: clock_skew)
+    ClockSkew        time.Duration  // Optional: leeway for exp/nbf to tolerate issuer/validator clock drift; rejected if negative or above 1 hour (Default: 0; supports YAML/JSON: clock_skew)
 
     // Blacklist configuration (embedded)
     Blacklist BlacklistConfig // Supports YAML/JSON: blacklist
@@ -76,6 +77,9 @@ type Config struct {
     RateLimitRate   int               // Default: 100 (supports YAML/JSON: rate_limit_rate)
     RateLimitWindow time.Duration     // Default: 1 minute (supports YAML/JSON: rate_limit_window)
     RateLimiter     RateLimitProvider // Optional: custom rate limiter (not serialized)
+    EnableGlobalRateLimit bool          // Default: false (supports YAML/JSON: enable_global_rate_limit)
+    GlobalRateLimitRate   int           // Default: 10x RateLimitRate (supports YAML/JSON: global_rate_limit_rate)
+    GlobalRateLimitWindow time.Duration // Default: RateLimitWindow (supports YAML/JSON: global_rate_limit_window)
 
     // Clock provider for time operations (optional, defaults to SystemClock)
     Clock ClockProvider // Optional: inject custom clock for testing (not serialized)
@@ -110,7 +114,7 @@ Configuration for the token blacklist.
 type BlacklistConfig struct {
     CleanupInterval   time.Duration  // Cleanup interval (default: 5 minutes; built-in store only)
     MaxSize           int            // Maximum entries (default: 100000; built-in store only)
-    EnableAutoCleanup bool           // Enable automatic cleanup (default: true; forced true for the built-in store, so setting it false only takes effect with a custom Store)
+    EnableAutoCleanup bool           // Enable automatic cleanup (default: true; effectively advisory — the built-in store always cleans up expired entries regardless of this flag, and a custom Store manages its own expiry)
     Store             BlacklistStore // Optional: custom store; when set, CleanupInterval, MaxSize, and EnableAutoCleanup are ignored
 }
 ```
@@ -194,7 +198,6 @@ Uses `RefreshTokenTTL` for expiration instead of `AccessTokenTTL`.
 #### Parse
 
 Verifies a token and returns the claims; a nil error means the token is valid.
-This is the error-only counterpart of `Validate` — the redundant bool is dropped.
 
 ```go
 func (p *Processor) Parse(tokenString string) (Claims, error)
@@ -222,48 +225,10 @@ if err != nil {
 fmt.Println(claims.Username)
 ```
 
-#### Validate (deprecated)
-
-Deprecated in favor of [`Parse`](#parse) — the `bool` result is always equivalent
-to `err == nil`. ; behavior is unchanged (it delegates to `Parse`).
-
-```go
-// Deprecated: use Parse instead.
-func (p *Processor) Validate(tokenString string) (Claims, bool, error)
-```
-
-**Parameters:**
-- `tokenString` - JWT token string
-
-**Returns:**
-- `Claims` - Parsed claims (value copy)
-- `bool` - `true` if the token is valid. **Always equivalent to `err == nil`**: on any validation failure `valid` is `false` *and* `err` is non-nil; on success `valid` is `true` *and* `err` is `nil`. The two never disagree, so checking `err != nil` alone is sufficient. The same invariant holds for `ValidateInto`.
-- `error` - Error if validation fails
-
-**Example:**
-```go
-// valid is always equivalent to (err == nil), so it can be discarded and
-// the error checked alone. (See the Returns note above.)
-claims, _, err := processor.Validate(token)
-if err != nil {
-    switch {
-    case errors.Is(err, jwt.ErrTokenExpired):
-        // Handle expired token
-    case errors.Is(err, jwt.ErrTokenRevoked):
-        // Handle revoked token
-    default:
-        // Handle other errors
-    }
-    return
-}
-// Token is valid (err == nil guarantees it), use claims
-fmt.Println(claims.Username)
-```
-
 #### ParseInto
 
 Verifies a token and populates the provided custom claims; a nil error means
-the token is valid. This is the error-only counterpart of `ValidateInto`.
+the token is valid.
 
 ```go
 func (p *Processor) ParseInto(tokenString string, claims CustomClaims) (CustomClaims, error)
@@ -271,7 +236,7 @@ func (p *Processor) ParseInto(tokenString string, claims CustomClaims) (CustomCl
 
 **Parameters:**
 - `tokenString` - JWT token string
-- `claims` - Must be a pointer to a type implementing `CustomClaims`. Populated in place.
+- `claims` - Must be a pointer to a type implementing `CustomClaims`. Populated in place. On error the struct is reset to its zero value, so no unverified token data survives.
 
 **Returns:**
 - `CustomClaims` - The same claims pointer on success
@@ -285,36 +250,6 @@ if err != nil {
     log.Fatal(err)
 }
 fmt.Println(result.(*MyClaims).TeamID)
-```
-
-#### ValidateInto (deprecated)
-
-Deprecated in favor of [`ParseInto`](#parseinto) — the `bool` result is always
-equivalent to `err == nil`. behavior is unchanged (it
-delegates to `ParseInto`).
-
-```go
-// Deprecated: use ParseInto instead.
-func (p *Processor) ValidateInto(tokenString string, claims CustomClaims) (CustomClaims, bool, error)
-```
-
-**Parameters:**
-- `tokenString` - JWT token string
-- `claims` - Must be a pointer to a type implementing `CustomClaims`. Populated in place.
-
-**Returns:**
-- `CustomClaims` - The same claims pointer on success
-- `bool` - True if token is valid
-- `error` - Error if validation fails
-
-**Example:**
-```go
-parsedClaims := &MyClaims{}
-result, valid, err := processor.ValidateInto(token, parsedClaims)
-if valid {
-    myClaims := result.(*MyClaims)
-    fmt.Println(myClaims.TeamID)
-}
 ```
 
 #### ParseUnverified
@@ -395,6 +330,25 @@ Checks if a token has been revoked.
 
 ```go
 func (p *Processor) IsRevoked(tokenString string) (bool, error)
+```
+
+#### BlacklistStats
+
+Returns a point-in-time snapshot of the built-in blacklist store's saturation
+state. `Size` approaching `MaxSize` means the next saturation will evict
+still-active revocations; a growing `ActiveEvictions` means it already
+happened. The zero value is returned when the processor is closed, the
+blacklist is not configured, or a custom `BlacklistStore` without stats
+reporting is in use.
+
+```go
+type BlacklistStats struct {
+    Size            int   // current entries in the store
+    MaxSize         int   // configured capacity
+    ActiveEvictions int64 // cumulative still-active revocations dropped
+}
+
+func (p *Processor) BlacklistStats() BlacklistStats
 ```
 
 ### Lifecycle
@@ -519,6 +473,9 @@ type CustomClaims interface {
 ### RateLimitKeyer Interface
 
 Optional interface for custom claims types to provide a rate limit key.
+Custom types without a Subject that do not implement it skip the per-subject
+limiter (the global limiter, if enabled, still applies). The built-in
+`*Claims` resolves its key as Subject → UserID → Username instead.
 
 ```go
 type RateLimitKeyer interface {
@@ -548,14 +505,20 @@ var (
     ErrTokenRevoked       = errors.New("token revoked")
     ErrTokenMissingID     = errors.New("token missing ID")
     ErrTokenTypeMismatch  = errors.New("token type mismatch")
+    ErrRefreshRotationFailed = errors.New("refresh rotation failed")
     ErrExpirationRequired = errors.New("token missing expiration claim")
+    ErrTypHeaderMismatch  = errors.New("token typ header does not match JWT")
     ErrTokenExpired       = errors.New("token expired")
     ErrTokenNotValidYet   = errors.New("token not valid yet")
     ErrTokenInvalidIssuer   = errors.New("token invalid issuer")
     ErrTokenInvalidAudience = errors.New("token invalid audience")
 
+    // Blacklist errors
+    ErrBlacklistTTLCapped = errors.New("blacklist entry ttl capped; token outlives its revocation")
+
     // Claims errors
-    ErrInvalidClaims = errors.New("invalid claims")
+    ErrInvalidClaims       = errors.New("invalid claims")
+    ErrClaimsArrayTooLarge = errors.New("claims array exceeds decoded element limit")
 
     // Rate limiting errors
     ErrRateLimitExceeded = errors.New("rate limit exceeded")
@@ -564,15 +527,16 @@ var (
     ErrBlacklistNotConfigured = errors.New("blacklist not configured")
 
     // Lifecycle errors
-    ErrProcessorClosed = errors.New("processor closed")
-    ErrStoreClosed     = errors.New("blacklist store is closed")
+    ErrProcessorClosed         = errors.New("processor closed")
+    ErrProcessorNotInitialized = errors.New("processor not initialized; create it with New")
+    ErrStoreClosed             = errors.New("blacklist store is closed")
 )
 ```
 
 ### Error Handling Pattern
 
 ```go
-claims, valid, err := processor.Validate(token)
+claims, err := processor.Parse(token)
 if err != nil {
     switch {
     case errors.Is(err, jwt.ErrTokenExpired):
@@ -624,12 +588,12 @@ only the methods you call — `*Processor` satisfies it automatically.
 type TokenManager interface {
     // Token operations (accept CustomClaims — use &Claims{} for built-in)
     Create(claims CustomClaims) (string, error)
-    Validate(tokenString string) (Claims, bool, error)
+    Parse(tokenString string) (Claims, error)
     CreateRefresh(claims CustomClaims) (string, error)
     Refresh(refreshTokenString string) (string, error)
 
     // Custom claims target operations
-    ValidateInto(tokenString string, claims CustomClaims) (CustomClaims, bool, error)
+    ParseInto(tokenString string, claims CustomClaims) (CustomClaims, error)
     RefreshInto(refreshTokenString string, claims CustomClaims) (string, error)
 
     // Common operations
@@ -641,9 +605,9 @@ type TokenManager interface {
 }
 ```
 
-> The interface deliberately still carries `Validate`/`ValidateInto` although
-> those are deprecated on `*Processor` in favor of `Parse`/`ParseInto`:
-> swapping methods here would break third-party implementations. 
+> **Breaking change:** the former `Validate`/`ValidateInto` methods have been
+> removed; use `Parse`/`ParseInto` (identical behavior, the redundant `bool`
+> is dropped).
 
 ### RateLimitProvider
 
@@ -723,11 +687,17 @@ The following limits are enforced internally (not exported):
 | Limit | Value | Description |
 |-------|-------|-------------|
 | String field max length | 256 | Maximum length for string fields |
-| Array max size | 100 | Maximum elements in arrays |
+| Array max size | 100 | Maximum elements in arrays (creation) |
+| Array decode cap | 1000 | Maximum elements per claims array field at decode time (`aud`/`permissions`/`scopes`/`extra`; pre-verification DoS guard) |
 | Extra claims max fields | 50 | Maximum keys in Extra map |
 | Token max size | 131072 | Maximum token size in bytes |
 | Segment max length | 87384 | Maximum base64 segment size (internal: `maxSegmentLength`) |
 | Decoded payload max size | 65536 | Maximum decoded segment size (internal: `maxDecodedSize`) |
+
+Additional parse-time hardening: a header declaring the top-level `alg` key
+more than once is rejected (`duplicate alg header parameter` wrapped in
+`ErrInvalidToken`), and HMAC secret keys must be at least as long as the
+method's hash output (32/48/64 bytes for HS256/HS384/HS512, RFC 7518 §3.0.2).
 
 ---
 

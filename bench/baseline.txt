@@ -1,0 +1,71 @@
+goos: windows
+goarch: amd64
+pkg: github.com/cybergodev/jwt
+cpu: Intel(R) Core(TM) Ultra 9 185H
+BenchmarkTokenCreation-22                	  993895	      1090 ns/op	     401 B/op	       2 allocs/op
+BenchmarkTokenCreation-22                	 1000000	      1086 ns/op	     401 B/op	       2 allocs/op
+BenchmarkTokenCreation-22                	 1000000	      1097 ns/op	     401 B/op	       2 allocs/op
+BenchmarkTokenCreation-22                	 1000000	      1038 ns/op	     401 B/op	       2 allocs/op
+BenchmarkTokenCreation-22                	 1000000	      1086 ns/op	     401 B/op	       2 allocs/op
+BenchmarkTokenCreation-22                	 1000000	      1079 ns/op	     401 B/op	       2 allocs/op
+BenchmarkTokenValidation-22              	  884498	      1445 ns/op	     104 B/op	       3 allocs/op
+BenchmarkTokenValidation-22              	  955436	      1468 ns/op	     104 B/op	       3 allocs/op
+BenchmarkTokenValidation-22              	  879114	      1443 ns/op	     104 B/op	       3 allocs/op
+BenchmarkTokenValidation-22              	  800522	      1494 ns/op	     104 B/op	       3 allocs/op
+BenchmarkTokenValidation-22              	  802099	      1478 ns/op	     104 B/op	       3 allocs/op
+BenchmarkTokenValidation-22              	  859278	      1519 ns/op	     104 B/op	       3 allocs/op
+BenchmarkBlacklistOperations-22          	  643824	      2288 ns/op	     329 B/op	       3 allocs/op
+BenchmarkBlacklistOperations-22          	  798312	      2248 ns/op	     320 B/op	       3 allocs/op
+BenchmarkBlacklistOperations-22          	  846088	      2230 ns/op	     325 B/op	       3 allocs/op
+BenchmarkBlacklistOperations-22          	  796040	      2193 ns/op	     324 B/op	       3 allocs/op
+BenchmarkBlacklistOperations-22          	  855486	      2238 ns/op	     323 B/op	       3 allocs/op
+BenchmarkBlacklistOperations-22          	  659648	      2283 ns/op	     325 B/op	       3 allocs/op
+BenchmarkBlacklistValidation-22          	  866644	      1474 ns/op	     104 B/op	       3 allocs/op
+BenchmarkBlacklistValidation-22          	  857816	      1506 ns/op	     104 B/op	       3 allocs/op
+BenchmarkBlacklistValidation-22          	  812947	      1476 ns/op	     104 B/op	       3 allocs/op
+BenchmarkBlacklistValidation-22          	  875509	      1451 ns/op	     104 B/op	       3 allocs/op
+BenchmarkBlacklistValidation-22          	  853339	      1385 ns/op	     104 B/op	       3 allocs/op
+BenchmarkBlacklistValidation-22          	  811386	      1702 ns/op	     104 B/op	       3 allocs/op
+BenchmarkConcurrentTokenCreation-22      	 2009234	       565.3 ns/op	     408 B/op	       2 allocs/op
+BenchmarkConcurrentTokenCreation-22      	 2400058	       559.7 ns/op	     408 B/op	       2 allocs/op
+BenchmarkConcurrentTokenCreation-22      	 1936328	       570.7 ns/op	     408 B/op	       2 allocs/op
+BenchmarkConcurrentTokenCreation-22      	 2220537	       576.7 ns/op	     408 B/op	       2 allocs/op
+BenchmarkConcurrentTokenCreation-22      	 2272935	       500.9 ns/op	     407 B/op	       2 allocs/op
+BenchmarkConcurrentTokenCreation-22      	 2923440	       453.8 ns/op	     406 B/op	       2 allocs/op
+BenchmarkConcurrentTokenValidation-22    	 5286736	       255.2 ns/op	     105 B/op	       3 allocs/op
+BenchmarkConcurrentTokenValidation-22    	 4926288	       246.1 ns/op	     105 B/op	       3 allocs/op
+BenchmarkConcurrentTokenValidation-22    	 3589809	       295.6 ns/op	     105 B/op	       3 allocs/op
+BenchmarkConcurrentTokenValidation-22    	 4259378	       273.3 ns/op	     105 B/op	       3 allocs/op
+BenchmarkConcurrentTokenValidation-22    	 4169426	       315.0 ns/op	     105 B/op	       3 allocs/op
+BenchmarkConcurrentTokenValidation-22    	 4363862	       262.5 ns/op	     105 B/op	       3 allocs/op
+BenchmarkLargeClaimsToken-22             	  111852	     10690 ns/op	    3306 B/op	      23 allocs/op
+BenchmarkLargeClaimsToken-22             	   94416	     10768 ns/op	    3305 B/op	      23 allocs/op
+BenchmarkLargeClaimsToken-22             	  135932	      9829 ns/op	    3305 B/op	      23 allocs/op
+BenchmarkLargeClaimsToken-22             	  123699	      9986 ns/op	    3305 B/op	      23 allocs/op
+BenchmarkLargeClaimsToken-22             	  121701	      9653 ns/op	    3304 B/op	      23 allocs/op
+BenchmarkLargeClaimsToken-22             	  130858	      9413 ns/op	    3305 B/op	      23 allocs/op
+BenchmarkProcessorCreation-22            	  198525	      7421 ns/op	    6475 B/op	      17 allocs/op
+BenchmarkProcessorCreation-22            	  209072	      7767 ns/op	    6475 B/op	      17 allocs/op
+BenchmarkProcessorCreation-22            	  218204	      7154 ns/op	    6475 B/op	      17 allocs/op
+BenchmarkProcessorCreation-22            	  119443	      8515 ns/op	    6475 B/op	      17 allocs/op
+BenchmarkProcessorCreation-22            	  145513	      7925 ns/op	    6475 B/op	      17 allocs/op
+BenchmarkProcessorCreation-22            	  201402	      7564 ns/op	    6475 B/op	      17 allocs/op
+BenchmarkHighConcurrencyMixed-22         	 1619877	       793.6 ns/op	     267 B/op	       2 allocs/op
+BenchmarkHighConcurrencyMixed-22         	 1537285	       772.1 ns/op	     267 B/op	       2 allocs/op
+BenchmarkHighConcurrencyMixed-22         	 1532313	       816.0 ns/op	     267 B/op	       2 allocs/op
+BenchmarkHighConcurrencyMixed-22         	 1422547	       798.5 ns/op	     267 B/op	       2 allocs/op
+BenchmarkHighConcurrencyMixed-22         	 1447824	       860.3 ns/op	     267 B/op	       2 allocs/op
+BenchmarkHighConcurrencyMixed-22         	 1505689	       867.2 ns/op	     267 B/op	       2 allocs/op
+PASS
+ok  	github.com/cybergodev/jwt	84.946s
+?   	github.com/cybergodev/jwt/dev_test	[no test files]
+?   	github.com/cybergodev/jwt/examples/advanced	[no test files]
+?   	github.com/cybergodev/jwt/examples/asymmetric	[no test files]
+?   	github.com/cybergodev/jwt/examples/custom-claims	[no test files]
+?   	github.com/cybergodev/jwt/examples/extensibility	[no test files]
+?   	github.com/cybergodev/jwt/examples/processor	[no test files]
+?   	github.com/cybergodev/jwt/examples/quickstart	[no test files]
+?   	github.com/cybergodev/jwt/examples/security	[no test files]
+?   	github.com/cybergodev/jwt/examples/web-server	[no test files]
+PASS
+ok  	github.com/cybergodev/jwt/internal	0.359s

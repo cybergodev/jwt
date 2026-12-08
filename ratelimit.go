@@ -5,22 +5,24 @@ import (
 	"math/bits"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
-// RateLimiter provides rate limiting for JWT operations using token bucket algorithm.
-// All methods are nil-receiver safe: Allow/AllowN on a nil limiter deny the
-// request (fail-closed), Reset and Close are no-ops. A typed-nil *RateLimiter
-// injected through Config.RateLimiter is therefore rejected per request rather
-// than panicking inside the Processor.
-type RateLimiter struct {
-	mu         sync.Mutex
-	buckets    map[string]*bucket
-	maxRate    int
-	window     time.Duration
-	maxBuckets int
-	closed     bool
-	nowFunc    func() time.Time
+// defaultMaxKeys is the key capacity used when RateLimiter.MaxKeys is unset.
+const defaultMaxKeys = 10000
+
+// rlShards is the number of independent lock/map shards (same rationale as
+// the blacklist store's sharding): AllowN serializes per shard instead of
+// globally, dividing mutex contention by rlShards under parallel traffic.
+const rlShards = 16
+
+// rlShard is one shard's bucket map behind its own mutex. Every bucket
+// operation locks exactly one shard; the capacity-critical cold path
+// additionally holds globalMu.
+type rlShard struct {
+	mu      sync.Mutex
+	buckets map[string]*bucket
 }
 
 type bucket struct {
@@ -28,8 +30,57 @@ type bucket struct {
 	lastRefill int64
 }
 
+// RateLimiter provides rate limiting for JWT operations using token bucket algorithm.
+// All methods are nil-receiver safe: Allow/AllowN on a nil limiter deny the
+// request (fail-closed), Reset and Close are no-ops. A typed-nil *RateLimiter
+// injected through Config.RateLimiter is therefore rejected per request rather
+// than panicking inside the Processor.
+//
+// Locking model: each shard's mutex serves the per-key bucket work; globalMu
+// serializes only the capacity-critical section (at-capacity inserts, the
+// global eviction scans, Reset, Close). Readers and writers of a shard are
+// mutually exclusive — a token bucket is read-modify-write — so sharding, not
+// reader/writer splitting, is the concurrency lever here.
+type RateLimiter struct {
+	shards [rlShards]rlShard
+	// size is the total bucket count across shards. Cold inserts below
+	// capacity and all globalMu-section mutations maintain it; Stats-style
+	// readers get a single-load snapshot. Concurrent below-capacity inserts
+	// on different shards can transiently overshoot MaxKeys by the number of
+	// in-flight cold inserts; the next at-capacity insert runs the eviction
+	// section and brings the count back under the bound (sequential behavior
+	// — what the tests pin — is exact).
+	size atomic.Int32
+	// globalMu serializes the capacity-critical cold path; see size.
+	globalMu sync.Mutex
+	maxRate  int
+	window   time.Duration
+	// MaxKeys caps the number of keys tracked (defaultMaxKeys when zero).
+	// When full, stale buckets are evicted first, then the oldest ~10% are
+	// dropped in batches. Set it immediately after NewRateLimiter and before
+	// first use; later writes would race concurrent reads of the field.
+	MaxKeys int
+	closed  atomic.Bool
+	nowFunc func() time.Time
+	// evictScratch is evictOldestLocked's sort-entry slice, reused across
+	// eviction batches so a limiter at capacity does not allocate (and drop)
+	// up to maxBuckets entries per batch. Grown lazily under globalMu; cleared
+	// on Close.
+	evictScratch []evictEntry
+}
+
+// evictEntry is one row of evictOldestLocked's sort scratch.
+type evictEntry struct {
+	key string
+	ts  int64
+}
+
 // NewRateLimiter creates a new rate limiter with the specified rate and window.
 // If maxRate <= 0, defaults to 100. If window <= 0, defaults to 1 minute.
+//
+// The limiter tracks at most defaultMaxKeys keys (override via the MaxKeys
+// field right after construction); when full, stale buckets are evicted
+// first, then the oldest ~10% are dropped in batches.
 //
 // Most callers do not need this constructor: to rate-limit token creation,
 // set Config.EnableRateLimit (with Config.RateLimitRate and
@@ -45,13 +96,37 @@ func NewRateLimiter(maxRate int, window time.Duration) *RateLimiter {
 		window = time.Minute
 	}
 
-	return &RateLimiter{
-		buckets:    make(map[string]*bucket, 16),
-		maxRate:    maxRate,
-		window:     window,
-		maxBuckets: 10000,
-		nowFunc:    time.Now,
+	rl := &RateLimiter{
+		maxRate: maxRate,
+		window:  window,
+		nowFunc: time.Now,
 	}
+	hint := max(defaultMaxKeys/rlShards, 8)
+	for i := range rl.shards {
+		rl.shards[i].buckets = make(map[string]*bucket, hint)
+	}
+	return rl
+}
+
+// rlShardIndex maps a key to its shard via FNV-1a. Not cryptographic —
+// distribution across shards is all that is needed.
+func rlShardIndex(key string) int {
+	h := uint32(2166136261)
+	for i := 0; i < len(key); i++ {
+		h ^= uint32(key[i])
+		h *= 16777619
+	}
+	return int(h % rlShards)
+}
+
+// maxKeys returns the effective key capacity: MaxKeys when set, else the
+// built-in default. Called under globalMu and in the lock-free below-capacity
+// pre-check (the field is documented write-before-first-use).
+func (rl *RateLimiter) maxKeys() int {
+	if rl.MaxKeys > 0 {
+		return rl.MaxKeys
+	}
+	return defaultMaxKeys
 }
 
 // Allow checks if a single request is allowed for the given key.
@@ -82,34 +157,87 @@ func (rl *RateLimiter) AllowN(key string, n int) bool {
 		return false
 	}
 
-	rl.mu.Lock()
-	defer rl.mu.Unlock()
+	nowNano := rl.nowFunc().UnixNano()
+	sh := &rl.shards[rlShardIndex(key)]
 
-	if rl.closed {
+	// Hot path: an existing bucket refills and consumes under the shard lock
+	// alone — no global lock, no capacity arithmetic.
+	sh.mu.Lock()
+	if b, exists := sh.buckets[key]; exists {
+		if rl.closed.Load() {
+			sh.mu.Unlock()
+			return false
+		}
+		allowed := rl.takeFromBucket(b, n, nowNano)
+		sh.mu.Unlock()
+		return allowed
+	}
+	sh.mu.Unlock()
+
+	if rl.closed.Load() {
 		return false
 	}
 
-	nowNano := rl.nowFunc().UnixNano()
-	b, exists := rl.buckets[key]
-
-	if !exists {
-		if len(rl.buckets) >= rl.maxBuckets {
-			rl.evictExpiredUnsafe(nowNano)
-			if len(rl.buckets) >= rl.maxBuckets {
-				// Batch-evict the oldest ~10% (at least 1) so the full map is not
-				// scanned on every insert while at capacity. Mirrors the blacklist
-				// store's eviction strategy and amortizes the O(n) scan across
-				// many inserts rather than paying it per insert.
-				rl.evictOldestUnsafe(max(rl.maxBuckets/10, 1))
-			}
+	// Cold path below capacity: insert under the shard lock alone. Concurrent
+	// boundary inserts on different shards can transiently overshoot MaxKeys
+	// by the number of in-flight cold inserts; the next at-capacity insert
+	// runs the eviction section and restores the bound.
+	if int(rl.size.Load()) < rl.maxKeys() {
+		sh.mu.Lock()
+		if b, exists := sh.buckets[key]; exists {
+			allowed := rl.takeFromBucket(b, n, nowNano)
+			sh.mu.Unlock()
+			return allowed
 		}
-		rl.buckets[key] = &bucket{
-			tokens:     rl.maxRate - n,
-			lastRefill: nowNano,
+		if rl.closed.Load() {
+			sh.mu.Unlock()
+			return false
 		}
+		sh.buckets[key] = &bucket{tokens: rl.maxRate - n, lastRefill: nowNano}
+		rl.size.Add(1)
+		sh.mu.Unlock()
 		return true
 	}
 
+	// At capacity: the globalMu section evicts stale buckets, then the oldest
+	// batch, then inserts — always making room (never rejecting). The eviction
+	// scans take the shard locks themselves, so they MUST run before this
+	// caller takes its own shard lock (taking sh.mu first would self-deadlock
+	// when the scan reaches this shard).
+	rl.globalMu.Lock()
+	defer rl.globalMu.Unlock()
+	if rl.closed.Load() {
+		return false
+	}
+	if int(rl.size.Load()) >= rl.maxKeys() {
+		rl.evictExpiredLocked(nowNano)
+		if int(rl.size.Load()) >= rl.maxKeys() {
+			// Batch-evict the oldest ~10% (at least 1) so the full store is
+			// not scanned on every insert while at capacity. Mirrors the
+			// blacklist store's eviction strategy and amortizes the O(n)
+			// scan across many inserts rather than paying it per insert.
+			rl.evictOldestLocked(max(rl.maxKeys()/10, 1))
+		}
+	}
+	sh.mu.Lock()
+	if b, exists := sh.buckets[key]; exists {
+		// Another caller created this bucket while this one waited — treat
+		// the insert as a hot-path consumption.
+		allowed := rl.takeFromBucket(b, n, nowNano)
+		sh.mu.Unlock()
+		return allowed
+	}
+	sh.buckets[key] = &bucket{tokens: rl.maxRate - n, lastRefill: nowNano}
+	rl.size.Add(1)
+	sh.mu.Unlock()
+	return true
+}
+
+// takeFromBucket applies the token-bucket refill arithmetic and consumes n
+// tokens, reporting whether the bucket had enough. Called with the bucket's
+// shard lock held. The arithmetic is the single source of refill semantics
+// for all three AllowN paths (hot, cold-below-capacity, cold-at-capacity).
+func (rl *RateLimiter) takeFromBucket(b *bucket, n int, nowNano int64) bool {
 	elapsed := nowNano - b.lastRefill
 	windowNano := int64(rl.window)
 
@@ -162,9 +290,19 @@ func (rl *RateLimiter) Reset(key string) {
 		return
 	}
 
-	rl.mu.Lock()
-	defer rl.mu.Unlock()
-	delete(rl.buckets, key)
+	rl.globalMu.Lock()
+	defer rl.globalMu.Unlock()
+	if rl.closed.Load() {
+		return
+	}
+
+	sh := &rl.shards[rlShardIndex(key)]
+	sh.mu.Lock()
+	if _, exists := sh.buckets[key]; exists {
+		delete(sh.buckets, key)
+		rl.size.Add(-1)
+	}
+	sh.mu.Unlock()
 }
 
 // Close closes the rate limiter and releases all resources.
@@ -173,54 +311,94 @@ func (rl *RateLimiter) Close() {
 	if rl == nil {
 		return
 	}
-	rl.mu.Lock()
-	defer rl.mu.Unlock()
-
-	if rl.closed {
+	if rl.closed.Swap(true) {
 		return
 	}
 
-	rl.closed = true
-	clear(rl.buckets)
-	rl.buckets = nil
+	rl.globalMu.Lock()
+	defer rl.globalMu.Unlock()
+	for i := range rl.shards {
+		sh := &rl.shards[i]
+		sh.mu.Lock()
+		clear(sh.buckets)
+		sh.buckets = nil
+		sh.mu.Unlock()
+	}
+	rl.size.Store(0)
+	rl.evictScratch = nil
 }
 
-// evictExpiredUnsafe removes all buckets whose last activity is older than
-// 2x the window duration, indicating they are stale and unlikely to be used again.
-func (rl *RateLimiter) evictExpiredUnsafe(nowNano int64) {
+// evictExpiredLocked removes all buckets whose last activity is older than
+// 2x the window duration, indicating they are stale and unlikely to be used
+// again. Called under globalMu; each shard's lock guards its structural
+// scan/deletes against concurrent shard users (below-capacity cold inserts do
+// not hold globalMu).
+func (rl *RateLimiter) evictExpiredLocked(nowNano int64) {
 	staleThreshold := nowNano - int64(rl.window)*2
-	for key, b := range rl.buckets {
-		if b.lastRefill < staleThreshold {
-			delete(rl.buckets, key)
+	removed := 0
+	for i := range rl.shards {
+		sh := &rl.shards[i]
+		sh.mu.Lock()
+		for key, b := range sh.buckets {
+			if b.lastRefill < staleThreshold {
+				delete(sh.buckets, key)
+				removed++
+			}
 		}
+		sh.mu.Unlock()
+	}
+	if removed > 0 {
+		rl.size.Add(-int32(removed))
 	}
 }
 
-// evictOldestUnsafe removes the count buckets with the oldest lastRefill in a
+// evictOldestLocked removes the count buckets with the oldest lastRefill in a
 // single pass. Evicting a batch (rather than one at a time) amortizes the O(n)
-// scan: at capacity this makes room for ~10% of maxBuckets inserts before the
+// scan: at capacity this makes room for ~10% of maxKeys inserts before the
 // next scan, turning per-insert eviction from O(n) into amortized O(log n).
-func (rl *RateLimiter) evictOldestUnsafe(count int) {
-	bucketsLen := len(rl.buckets)
-	if bucketsLen == 0 || count <= 0 {
+// Called under globalMu; unlike the blacklist store's eviction, the snapshot
+// here MUST take the shard locks — below-capacity cold inserts mutate shard
+// maps without holding globalMu.
+func (rl *RateLimiter) evictOldestLocked(count int) {
+	bucketsTotal := int(rl.size.Load())
+	if bucketsTotal == 0 || count <= 0 {
 		return
 	}
-	if count > bucketsLen {
-		count = bucketsLen
+	if count > bucketsTotal {
+		count = bucketsTotal
 	}
 
-	type entry struct {
-		key string
-		ts  int64
+	// Reuse the scratch slice across batches: a limiter at capacity would
+	// otherwise allocate up to maxKeys entries per eviction. Guarded by
+	// globalMu, so sequential reuse is safe; grown once, it persists for the
+	// next batch.
+	entries := rl.evictScratch[:0]
+	if cap(entries) < bucketsTotal {
+		entries = make([]evictEntry, 0, bucketsTotal)
 	}
-	entries := make([]entry, 0, bucketsLen)
-	for key, b := range rl.buckets {
-		entries = append(entries, entry{key, b.lastRefill})
+	for i := range rl.shards {
+		sh := &rl.shards[i]
+		sh.mu.Lock()
+		for key, b := range sh.buckets {
+			entries = append(entries, evictEntry{key, b.lastRefill})
+		}
+		sh.mu.Unlock()
 	}
-	slices.SortFunc(entries, func(a, b entry) int {
+	rl.evictScratch = entries
+
+	slices.SortFunc(entries, func(a, b evictEntry) int {
 		return cmp.Compare(a.ts, b.ts)
 	})
-	for i := 0; i < count; i++ {
-		delete(rl.buckets, entries[i].key)
+	for i := 0; i < count && i < len(entries); i++ {
+		e := entries[i]
+		sh := &rl.shards[rlShardIndex(e.key)]
+		sh.mu.Lock()
+		// The victim cannot have been re-created meanwhile: a below-capacity
+		// cold insert of the same key sees the still-present bucket and takes
+		// the hot path instead, so the delete always lands on the snapshotted
+		// entry.
+		delete(sh.buckets, e.key)
+		rl.size.Add(-1)
+		sh.mu.Unlock()
 	}
 }

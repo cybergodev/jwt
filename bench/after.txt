@@ -1,0 +1,60 @@
+goos: windows
+goarch: amd64
+pkg: github.com/cybergodev/jwt
+cpu: Intel(R) Core(TM) Ultra 9 185H
+BenchmarkTokenCreation-22                	 1221446	       986.8 ns/op	     401 B/op	       2 allocs/op
+BenchmarkTokenCreation-22                	 1226209	       975.9 ns/op	     401 B/op	       2 allocs/op
+BenchmarkTokenCreation-22                	 1227344	       972.1 ns/op	     401 B/op	       2 allocs/op
+BenchmarkTokenCreation-22                	 1249161	       972.7 ns/op	     401 B/op	       2 allocs/op
+BenchmarkTokenCreation-22                	 1222128	       977.2 ns/op	     401 B/op	       2 allocs/op
+BenchmarkTokenCreation-22                	 1241126	       960.3 ns/op	     401 B/op	       2 allocs/op
+BenchmarkTokenValidation-22              	  988011	      1242 ns/op	      96 B/op	       1 allocs/op
+BenchmarkTokenValidation-22              	  924982	      1262 ns/op	      96 B/op	       1 allocs/op
+BenchmarkTokenValidation-22              	 1000000	      1341 ns/op	      96 B/op	       1 allocs/op
+BenchmarkTokenValidation-22              	  947508	      1300 ns/op	      96 B/op	       1 allocs/op
+BenchmarkTokenValidation-22              	  841809	      1328 ns/op	      96 B/op	       1 allocs/op
+BenchmarkTokenValidation-22              	  946065	      1272 ns/op	      96 B/op	       1 allocs/op
+BenchmarkBlacklistOperations-22          	  840753	      2053 ns/op	     315 B/op	       1 allocs/op
+BenchmarkBlacklistOperations-22          	  880972	      1978 ns/op	     315 B/op	       1 allocs/op
+BenchmarkBlacklistOperations-22          	  941102	      1958 ns/op	     312 B/op	       1 allocs/op
+BenchmarkBlacklistOperations-22          	  925461	      1970 ns/op	     313 B/op	       1 allocs/op
+BenchmarkBlacklistOperations-22          	  943202	      2080 ns/op	     316 B/op	       1 allocs/op
+BenchmarkBlacklistOperations-22          	  965958	      1972 ns/op	     310 B/op	       1 allocs/op
+BenchmarkBlacklistValidation-22          	  947746	      1284 ns/op	      96 B/op	       1 allocs/op
+BenchmarkBlacklistValidation-22          	  951292	      1287 ns/op	      96 B/op	       1 allocs/op
+BenchmarkBlacklistValidation-22          	 1000000	      1281 ns/op	      96 B/op	       1 allocs/op
+BenchmarkBlacklistValidation-22          	  956342	      1348 ns/op	      96 B/op	       1 allocs/op
+BenchmarkBlacklistValidation-22          	  954501	      1436 ns/op	      96 B/op	       1 allocs/op
+BenchmarkBlacklistValidation-22          	  868004	      1456 ns/op	      96 B/op	       1 allocs/op
+BenchmarkConcurrentTokenCreation-22      	 2477646	       505.8 ns/op	     408 B/op	       2 allocs/op
+BenchmarkConcurrentTokenCreation-22      	 2443308	       495.5 ns/op	     408 B/op	       2 allocs/op
+BenchmarkConcurrentTokenCreation-22      	 2363434	       457.6 ns/op	     408 B/op	       2 allocs/op
+BenchmarkConcurrentTokenCreation-22      	 2691178	       482.1 ns/op	     408 B/op	       2 allocs/op
+BenchmarkConcurrentTokenCreation-22      	 2565958	       472.3 ns/op	     409 B/op	       2 allocs/op
+BenchmarkConcurrentTokenCreation-22      	 2427025	       497.2 ns/op	     408 B/op	       2 allocs/op
+BenchmarkConcurrentTokenValidation-22    	 6035676	       223.0 ns/op	      97 B/op	       1 allocs/op
+BenchmarkConcurrentTokenValidation-22    	 5820840	       208.0 ns/op	      97 B/op	       1 allocs/op
+BenchmarkConcurrentTokenValidation-22    	 5828643	       211.8 ns/op	      97 B/op	       1 allocs/op
+BenchmarkConcurrentTokenValidation-22    	 5742876	       209.1 ns/op	      97 B/op	       1 allocs/op
+BenchmarkConcurrentTokenValidation-22    	 5603928	       211.4 ns/op	      97 B/op	       1 allocs/op
+BenchmarkConcurrentTokenValidation-22    	 5695443	       232.0 ns/op	      97 B/op	       1 allocs/op
+BenchmarkLargeClaimsToken-22             	  137750	     10758 ns/op	    3296 B/op	      21 allocs/op
+BenchmarkLargeClaimsToken-22             	  119973	     10784 ns/op	    3294 B/op	      21 allocs/op
+BenchmarkLargeClaimsToken-22             	  107716	     10720 ns/op	    3297 B/op	      21 allocs/op
+BenchmarkLargeClaimsToken-22             	  115923	     10480 ns/op	    3295 B/op	      21 allocs/op
+BenchmarkLargeClaimsToken-22             	  112785	     10665 ns/op	    3295 B/op	      21 allocs/op
+BenchmarkLargeClaimsToken-22             	  123369	     10423 ns/op	    3297 B/op	      21 allocs/op
+BenchmarkProcessorCreation-22            	  209020	      7101 ns/op	    6475 B/op	      17 allocs/op
+BenchmarkProcessorCreation-22            	  166188	      7399 ns/op	    6475 B/op	      17 allocs/op
+BenchmarkProcessorCreation-22            	  162481	      7257 ns/op	    6475 B/op	      17 allocs/op
+BenchmarkProcessorCreation-22            	  217645	      6952 ns/op	    6475 B/op	      17 allocs/op
+BenchmarkProcessorCreation-22            	  220790	      7837 ns/op	    6476 B/op	      17 allocs/op
+BenchmarkProcessorCreation-22            	  182203	      6328 ns/op	    6476 B/op	      17 allocs/op
+BenchmarkHighConcurrencyMixed-22         	 1762090	       726.5 ns/op	     262 B/op	       1 allocs/op
+BenchmarkHighConcurrencyMixed-22         	 1720557	       671.6 ns/op	     262 B/op	       1 allocs/op
+BenchmarkHighConcurrencyMixed-22         	 1838744	       700.0 ns/op	     262 B/op	       1 allocs/op
+BenchmarkHighConcurrencyMixed-22         	 1781178	       657.6 ns/op	     262 B/op	       1 allocs/op
+BenchmarkHighConcurrencyMixed-22         	 1634377	       714.9 ns/op	     262 B/op	       1 allocs/op
+BenchmarkHighConcurrencyMixed-22         	 1800610	       673.6 ns/op	     262 B/op	       1 allocs/op
+PASS
+ok  	github.com/cybergodev/jwt	85.637s

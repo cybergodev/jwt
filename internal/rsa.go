@@ -28,19 +28,6 @@ func (r *rsaMethodBase) Hash() crypto.Hash {
 	return r.HashFunc
 }
 
-// beginHash borrows a pooled hasher, feeds it signingString, and returns the
-// hasher together with the digest. The digest aliases the pooled sum buffer,
-// so the caller MUST keep the hasher out of the pool (typically via
-// `defer r.hashPool.Put(hb)`) until it is done reading the digest — returning
-// it earlier would let another goroutine mutate the aliased bytes.
-func (r *rsaMethodBase) beginHash(signingString string) (*hasherBuf, []byte) {
-	hb := r.hashPool.Get().(*hasherBuf)
-	hb.Reset()
-	hb.Write(stringToBytes(signingString))
-	// hb.sum is heap-resident (pooled entry), so Sum does not escape a stack buffer.
-	return hb, hb.Sum(hb.sum[:0])
-}
-
 // resolveRSASignKey extracts the *rsa.PrivateKey required for signing.
 // family names the algorithm family in error messages ("RSA" / "RSA-PSS").
 // Nil pointers and nil moduli are rejected up front: an empty key struct
@@ -149,7 +136,7 @@ func (r *rsaSigningMethod) SignTo(dst []byte, signingString string, key any) (in
 		return 0, fmt.Errorf("hash function %v not available", r.HashFunc)
 	}
 
-	hb, hashed := r.beginHash(signingString)
+	hb, hashed := beginHash(&r.hashPool, signingString)
 	defer r.hashPool.Put(hb)
 
 	signature, err := rsa.SignPKCS1v15(rand.Reader, rsaKey, r.HashFunc, hashed)
@@ -189,7 +176,7 @@ func (r *rsaSigningMethod) Verify(signingString string, signature string, key an
 		return err
 	}
 
-	hb, hashed := r.beginHash(signingString)
+	hb, hashed := beginHash(&r.hashPool, signingString)
 	defer r.hashPool.Put(hb)
 
 	if rsa.VerifyPKCS1v15(rsaKey, r.HashFunc, hashed, sigBytes) != nil {
@@ -220,7 +207,7 @@ func (r *rsaPSSSigningMethod) SignTo(dst []byte, signingString string, key any) 
 		return 0, fmt.Errorf("hash function %v not available", r.HashFunc)
 	}
 
-	hb, hashed := r.beginHash(signingString)
+	hb, hashed := beginHash(&r.hashPool, signingString)
 	defer r.hashPool.Put(hb)
 
 	signature, err := rsa.SignPSS(rand.Reader, rsaKey, r.HashFunc, hashed, &r.opts)
@@ -260,7 +247,7 @@ func (r *rsaPSSSigningMethod) Verify(signingString string, signature string, key
 		return err
 	}
 
-	hb, hashed := r.beginHash(signingString)
+	hb, hashed := beginHash(&r.hashPool, signingString)
 	defer r.hashPool.Put(hb)
 
 	if rsa.VerifyPSS(rsaKey, r.HashFunc, hashed, sigBytes, &r.opts) != nil {

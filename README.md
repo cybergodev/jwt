@@ -74,12 +74,9 @@ func main() {
     fmt.Println("Token:", token)
 
     // Validate token
-    parsedClaims, valid, err := processor.Validate(token)
+    parsedClaims, err := processor.Parse(token)
     if err != nil {
         log.Fatal(err)
-    }
-    if !valid {
-        log.Fatal("Token is invalid")
     }
     fmt.Printf("User: %s, Role: %s\n", parsedClaims.Username, parsedClaims.Role)
 
@@ -152,8 +149,8 @@ func main() {
     }
 
     // Validate token
-    parsedClaims, valid, err := processor.Validate(accessToken)
-    if err != nil || !valid {
+    parsedClaims, err := processor.Parse(accessToken)
+    if err != nil {
         log.Fatal("Invalid token")
     }
     fmt.Printf("User: %s\n", parsedClaims.Username)
@@ -228,24 +225,27 @@ func main() {
     fmt.Println("RSA Token:", token[:50]+"...")
 
     // Validate token
-    parsedClaims, valid, err := processor.Validate(token)
-    if err != nil || !valid {
+    parsedClaims, err := processor.Parse(token)
+    if err != nil {
         log.Fatal("Invalid token")
     }
     fmt.Printf("User: %s\n", parsedClaims.Username)
 }
 ```
 
-For ECDSA, replace the key generation and method:
+For ECDSA, replace the key generation lines and method (ES256 uses the P-256
+curve; ES384/ES512 use P-384/P-521):
 
 ```go
-import "crypto/ecdsa"
-import "crypto/elliptic"
-
-privateKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-cfg.SigningKey = privateKey
+privateKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+if err != nil {
+    log.Fatal(err)
+}
+cfg.SigningKey = privateKey // *ecdsa.PrivateKey
 cfg.SigningMethod = jwt.SigningMethodES256
 ```
+
+Add `"crypto/ecdsa"` and `"crypto/elliptic"` to the imports.
 
 > **VerificationKey**: For verification-only services, set `cfg.VerificationKey` to the public key. When set, verification uses `VerificationKey` instead of deriving the public key from `SigningKey`. See [Asymmetric Example](examples/asymmetric/main.go) for a complete demonstration.
 
@@ -308,9 +308,10 @@ func main() {
     fmt.Println("Token:", token[:50]+"...")
 
     // Validate token with custom claims
+    // (on error the claims struct is reset to zero — no unverified data survives)
     parsedClaims := &MyClaims{}
-    result, valid, err := processor.ValidateInto(token, parsedClaims)
-    if err != nil || !valid {
+    result, err := processor.ParseInto(token, parsedClaims)
+    if err != nil {
         log.Fatal("Invalid token")
     }
     fmt.Printf("UserID: %s, TeamID: %s\n", result.(*MyClaims).UserID, result.(*MyClaims).TeamID)
@@ -326,6 +327,7 @@ cfg := jwt.DefaultConfig()
 
 // === Signing configuration (choose one) ===
 cfg.SecretKey = "Kx9#mP2$vL8@nQ5!wR7&tY3^uI6*oE4%aS1+dF0-gH9~"  // For HMAC algorithms
+// cfg.SecretKeyBytes = keyBytes                              // []byte alternative — set exactly one; lets the caller zero the original after New
 cfg.SigningKey = privateKey                                  // For RSA/ECDSA (*rsa.PrivateKey or *ecdsa.PrivateKey)
 cfg.VerificationKey = publicKey                              // Optional: public key for verification only
 cfg.SigningMethod = jwt.SigningMethodHS256                   // See table below
@@ -336,6 +338,8 @@ cfg.RefreshTokenTTL = 7 * 24 * time.Hour
 cfg.Issuer = "my-app"
 cfg.ExpectedAudience = "my-api"                              // Optional: reject tokens without matching aud
 cfg.RequireExpiration = true                                 // Optional: reject tokens missing exp (default false)
+cfg.RejectRefreshAsAccess = true                             // Optional: reject refresh tokens passed to Parse (default false)
+cfg.RejectTypMismatch = true                                 // Optional: reject tokens whose typ header is present but not "JWT" (default false)
 cfg.RotateRefreshTokens = true                               // Optional: one-time-use refresh; revoke old token before minting (default false)
 cfg.ClockSkew = 30 * time.Second                             // Optional: leeway for exp/nbf vs clock drift (default 0)
 
@@ -349,9 +353,12 @@ cfg.Blacklist = jwt.BlacklistConfig{
 
 // === Rate limiting ===
 cfg.EnableRateLimit = true
-cfg.RateLimitRate = 100            // Max requests per window (Default: 100)
+cfg.RateLimitRate = 100            // Max requests per subject per window (Default: 100)
 cfg.RateLimitWindow = time.Minute  // Per-user rate limit window (Default: 1 * time.Minute)
 cfg.RateLimiter = nil              // Optional: custom RateLimitProvider implementation
+cfg.EnableGlobalRateLimit = false  // Processor-wide bucket over all operations (Default: false)
+cfg.GlobalRateLimitRate = 1000     // Default: 10x RateLimitRate
+cfg.GlobalRateLimitWindow = time.Minute
 
 // === Clock provider (optional, for testing) ===
 cfg.Clock = jwt.FixedClock{T: time.Now()}  // Defaults to SystemClock
@@ -362,6 +369,19 @@ if err != nil {
 }
 defer processor.Close()
 ```
+
+### Production Security Checklist
+
+`DefaultConfig()` optimizes for backward compatibility, not hardening. Before
+deploying, review these opt-in flags:
+
+| Setting | Default | Recommended | Why |
+|---------|---------|-------------|-----|
+| `RequireExpiration` | `false` | `true` | Tokens without `exp` never expire (RFC 8725 §3.1) |
+| `RejectRefreshAsAccess` | `false` | `true` | A 7-day refresh token otherwise works as an access credential via `Parse` |
+| `RejectTypMismatch` | `false` | `true` (single-format apps) | Rejects tokens whose `typ` header is present but not `JWT` (RFC 8725 §3.11); typ-less tokens stay accepted |
+| `EnableRateLimit` | `false` | `true` | Per-subject limiting keys on Subject → UserID → Username |
+| `EnableGlobalRateLimit` | `false` | `true` | Processor-wide backstop for subject rotation; also covers custom claims types that resolve no rate-limit key |
 
 ### Supported Signing Methods
 
@@ -406,7 +426,9 @@ claims := jwt.Claims{
 }
 ```
 
-> **Extra field restrictions**: Values in the `Extra` map support `string` and `[]string` types only. Nested maps and other types are rejected during validation. Maximum 50 keys per map.
+> **Extra field restrictions**: Values in the `Extra` map support the JSON scalars (`nil`, `bool`, `int`, `int64`, `float64`), `string`, `[]string`, and flat `[]any` arrays of those scalars — the same shapes token decoding produces, so parsed claims round-trip through `Create`. Nested maps and nested arrays are rejected during validation. Maximum 50 keys per map.
+
+> **Logging note**: string claim values may legitimately contain tab, newline, and carriage return (every other control character is rejected at creation). Escape claim values before writing them to logs — a newline inside `Username` or `Role` forges log lines downstream.
 
 ### Registered Claims (Standard JWT)
 
@@ -419,6 +441,7 @@ claims := jwt.Claims{
 | `NotBefore` | `nbf` | Not valid before |
 | `IssuedAt` | `iat` | Issued at time |
 | `ID` | `jti` | Unique token ID |
+| `TokenType` | `token_type` | `"access"` or `"refresh"`; set by `Create`/`CreateRefresh`, checked by the refresh paths |
 
 ## HTTP Server Integration
 
@@ -427,11 +450,16 @@ claims := jwt.Claims{
 ```go
 func JWTMiddleware(processor *jwt.Processor) gin.HandlerFunc {
     return func(c *gin.Context) {
-        token := c.GetHeader("Authorization")
-        token = strings.TrimPrefix(token, "Bearer ")
+        authHeader := c.GetHeader("Authorization")
+        token := strings.TrimPrefix(authHeader, "Bearer ")
+        if token == authHeader {
+            c.JSON(401, gin.H{"error": "Invalid authorization format"})
+            c.Abort()
+            return
+        }
 
-        claims, valid, err := processor.Validate(token)
-        if err != nil || !valid {
+        claims, err := processor.Parse(token)
+        if err != nil {
             c.JSON(401, gin.H{"error": "Invalid token"})
             c.Abort()
             return
@@ -472,8 +500,8 @@ func protectedHandler(processor *jwt.Processor) http.HandlerFunc {
         authHeader := r.Header.Get("Authorization")
         tokenString := strings.TrimPrefix(authHeader, "Bearer ")
 
-        claims, valid, err := processor.Validate(tokenString)
-        if err != nil || !valid {
+        claims, err := processor.Parse(tokenString)
+        if err != nil {
             http.Error(w, "Invalid token", http.StatusUnauthorized)
             return
         }
@@ -490,15 +518,16 @@ func protectedHandler(processor *jwt.Processor) http.HandlerFunc {
 ## Security Features
 
 ### Input Validation
-- **Secret Key Requirements**: Minimum 32 bytes with entropy validation
+- **Secret Key Requirements**: Minimum 32/48/64 bytes for HS256/HS384/HS512 (RFC 7518 §3.0.2) with entropy validation
 - **Claims Validation**: String length limits, array size limits, control character filtering
 - **Pattern Detection**: Blocks suspicious patterns (XSS, SQL injection, path traversal)
-- **Size Limits**: Maximum 256 bytes per string field, 100 items per array, 50 keys in Extra
+- **Size Limits**: Maximum 256 bytes per string field, 100 items per array (creation), 50 keys in Extra
+- **Parse Hardening**: Duplicate `alg` header keys rejected; claims arrays capped at 1000 elements at decode time; a failed `ParseInto`/`RefreshInto` resets the claims struct to zero so no unverified token data survives
 
 ### Token Security
 - **Algorithm Verification**: Strict signing method validation (prevents algorithm confusion attacks)
 - **Token Revocation**: Blacklist support with configurable cleanup
-- **Expiration Enforcement**: Automatic validation of `exp`, `nbf`, and `iat` claims
+- **Expiration Enforcement**: Automatic validation of `exp` and `nbf` claims
 - **Issuer/Audience Validation**: Optional issuer and audience claim verification
 
 ### Operational Security
@@ -512,7 +541,7 @@ func protectedHandler(processor *jwt.Processor) http.HandlerFunc {
 ### Error Checking Pattern
 
 ```go
-claims, valid, err := processor.Validate(token)
+claims, err := processor.Parse(token)
 if err != nil {
     switch {
     case errors.Is(err, jwt.ErrTokenExpired):
@@ -529,6 +558,10 @@ if err != nil {
         // Token issuer does not match
     case errors.Is(err, jwt.ErrTokenInvalidAudience):
         // Token audience does not match
+    case errors.Is(err, jwt.ErrExpirationRequired):
+        // Token has no exp claim while RequireExpiration is enabled
+    case errors.Is(err, jwt.ErrTokenTypeMismatch):
+        // Refresh token used as access token (RejectRefreshAsAccess), or access token used for refresh
     case errors.Is(err, jwt.ErrInvalidClaims):
         // Claims validation failed
     default:
@@ -536,9 +569,6 @@ if err != nil {
     }
 }
 ```
-
-> **Note:** For `Validate` and `ValidateInto`, the returned `valid` boolean is always equivalent to
-> `err == nil` — checking either is sufficient.
 
 ### Available Errors
 
@@ -558,11 +588,14 @@ if err != nil {
 | `ErrTokenMissingID` | Token missing jti claim |
 | `ErrTokenTypeMismatch` | Refresh received a token of the wrong type |
 | `ErrRefreshRotationFailed` | Rotation enabled and revoking the old refresh token failed |
+| `ErrBlacklistTTLCapped` | Token blacklisted, but its remaining validity exceeds the entry TTL cap (30d) or it has no exp; the entry was written and the token becomes acceptable again once the entry expires |
 | `ErrExpirationRequired` | Token missing exp while `RequireExpiration` set |
+| `ErrTypHeaderMismatch` | Token `typ` header is present but not `JWT` while `RejectTypMismatch` set (typ-less tokens stay accepted) |
 | `ErrInvalidClaims` | Claims validation failed |
 | `ErrRateLimitExceeded` | Rate limit exceeded |
 | `ErrBlacklistNotConfigured` | Blacklist operation without configuration |
 | `ErrProcessorClosed` | Processor has been closed |
+| `ErrProcessorNotInitialized` | Processor constructed as a zero value instead of via `New` |
 | `ErrStoreClosed` | Store has been closed |
 
 ### Structured Error Types
@@ -582,12 +615,14 @@ if errors.As(err, &verr) {
 ### Creating a Processor
 
 ```go
-// Minimal - with default config
+// Minimal — start from DefaultConfig()
 cfg := jwt.DefaultConfig()
 cfg.SecretKey = "Kx9#mP2$vL8@nQ5!wR7&tY3^uI6*oE4%aS1+dF0-gH9~"
 processor, err := jwt.New(cfg)
+```
 
-// Full configuration
+```go
+// Full configuration — override what you need
 cfg := jwt.DefaultConfig()
 cfg.SecretKey = "Kx9#mP2$vL8@nQ5!wR7&tY3^uI6*oE4%aS1+dF0-gH9~"
 cfg.Issuer = "my-app"
@@ -600,14 +635,15 @@ processor, err := jwt.New(cfg)
 | Method | Description |
 |--------|-------------|
 | `Create(claims CustomClaims) (string, error)` | Create access token |
-| `Validate(token string) (Claims, bool, error)` | Validate token and return built-in Claims |
+| `Parse(token string) (Claims, error)` | Validate token and return built-in Claims |
 | `CreateRefresh(claims CustomClaims) (string, error)` | Create refresh token |
 | `Refresh(refreshToken string) (string, error)` | Refresh access token |
-| `ValidateInto(token string, claims CustomClaims) (CustomClaims, bool, error)` | Validate with custom claims type |
+| `ParseInto(token string, claims CustomClaims) (CustomClaims, error)` | Validate with custom claims type |
 | `RefreshInto(refreshToken string, claims CustomClaims) (string, error)` | Refresh with custom claims type |
 | `Revoke(token string) error` | Add token to blacklist |
 | `IsRevoked(token string) (bool, error)` | Check if token is revoked |
-| `ParseUnverified(token string, claims any) error` | Parse token without verification |
+| `BlacklistStats() BlacklistStats` | Snapshot of blacklist size/capacity/dropped-active count (built-in store; zero for custom stores without stats) |
+| `ParseUnverified(token string, claims any) error` | Parse without signature verification — claims are NOT validated; inspection/logging only |
 | `Close() error` | Release resources |
 | `IsClosed() bool` | Check if processor is closed |
 
@@ -632,6 +668,8 @@ type RateLimitKeyer interface {
 }
 ```
 
+The built-in `*Claims` needs no keyer: its key resolves Subject → UserID → Username, so username-only claims are rate limited too.
+
 ### Extensibility Interfaces
 
 | Interface | Purpose |
@@ -654,7 +692,8 @@ func (s *RedisStore) Add(tokenID string, expiresAt time.Time) error {
 }
 
 func (s *RedisStore) Contains(tokenID string) (bool, error) {
-    return s.client.Exists(ctx, "blacklist:"+tokenID).Result()
+    n, err := s.client.Exists(context.Background(), "blacklist:"+tokenID).Result()
+    return n > 0, err
 }
 
 func (s *RedisStore) Close() error {

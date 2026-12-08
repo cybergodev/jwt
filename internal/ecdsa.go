@@ -64,13 +64,8 @@ func (e *ecdsaSigningMethod) SignTo(dst []byte, signingString string, key any) (
 		return 0, fmt.Errorf("hash function %v not available", e.HashFunc)
 	}
 
-	hb := e.hashPool.Get().(*hasherBuf)
+	hb, hashed := beginHash(&e.hashPool, signingString)
 	defer e.hashPool.Put(hb)
-	hb.Reset()
-	hb.Write(stringToBytes(signingString))
-
-	// hb.sum is heap-resident (pooled entry), so Sum does not escape a stack buffer.
-	hashed := hb.Sum(hb.sum[:0])
 
 	sigR, sigS, err := ecdsa.Sign(rand.Reader, ecdsaKey, hashed)
 	if err != nil {
@@ -169,13 +164,8 @@ func (e *ecdsaSigningMethod) Verify(signingString string, signature string, key 
 	r.SetBytes(sigBytes[:keyBytes])
 	s.SetBytes(sigBytes[keyBytes:])
 
-	hb := e.hashPool.Get().(*hasherBuf)
+	hb, hashed := beginHash(&e.hashPool, signingString)
 	defer e.hashPool.Put(hb)
-	hb.Reset()
-	hb.Write(stringToBytes(signingString))
-
-	// hb.sum is heap-resident (pooled entry), so Sum does not escape a stack buffer.
-	hashed := hb.Sum(hb.sum[:0])
 
 	valid := ecdsa.Verify(ecdsaKey, hashed, r, s)
 	if !valid {

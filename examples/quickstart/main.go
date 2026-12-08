@@ -45,8 +45,7 @@ func main() {
 	fmt.Printf("\nAccess Token: %s...\n\n", token[:50])
 
 	// Step 5: Parse the token (verifies signature and registered claims).
-	// Parse replaces the deprecated Validate: a nil error means the token
-	// is valid, so there is no separate boolean to check.
+	// A nil error means the token is valid; there is no separate boolean.
 	parsed, err := processor.Parse(token)
 	if err != nil {
 		log.Fatalf("Token validation failed: %v", err)
@@ -68,6 +67,9 @@ func main() {
 	fmt.Println("\nNext steps:")
 	fmt.Println("  - examples/processor      - full configuration surface")
 	fmt.Println("  - examples/custom-claims  - custom claim types")
+	fmt.Println("  - examples/asymmetric     - RSA / RSA-PSS / ECDSA signing")
 	fmt.Println("  - examples/security       - error handling and rotation")
+	fmt.Println("  - examples/advanced       - rate limiting and blacklisting")
+	fmt.Println("  - examples/extensibility  - clock injection and pluggable backends")
 	fmt.Println("  - examples/web-server     - production web server example")
 }

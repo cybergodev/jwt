@@ -1,6 +1,7 @@
 package jwt
 
 import (
+	"encoding/json"
 	"errors"
 	"testing"
 )
@@ -58,7 +59,6 @@ func TestNilProcessorNoPanic(t *testing.T) {
 		{"Create", func() error { _, err := p.Create(&Claims{UserID: "u"}); return err }},
 		{"CreateRefresh", func() error { _, err := p.CreateRefresh(&Claims{UserID: "u"}); return err }},
 		{"Parse", func() error { _, err := p.Parse("a.b.c"); return err }},
-		{"Validate", func() error { _, _, err := p.Validate("a.b.c"); return err }},
 		{"Refresh", func() error { _, err := p.Refresh("a.b.c"); return err }},
 		{"Revoke", func() error { return p.Revoke("a.b.c") }},
 		{"IsRevoked", func() error { _, err := p.IsRevoked("a.b.c"); return err }},
@@ -79,9 +79,6 @@ func TestNilProcessorNoPanic(t *testing.T) {
 	})
 	t.Run("RefreshInto", func(t *testing.T) {
 		mustNotPanic(t, "RefreshInto", func() { _, _ = p.RefreshInto("a.b.c", &Claims{}) })
-	})
-	t.Run("ValidateInto", func(t *testing.T) {
-		mustNotPanic(t, "ValidateInto", func() { _, _, _ = p.ValidateInto("a.b.c", &Claims{}) })
 	})
 	t.Run("Close", func(t *testing.T) {
 		mustNotPanic(t, "Close", func() {
@@ -170,10 +167,31 @@ func TestTypedNilClaimsNoPanic(t *testing.T) {
 		{"Create", func() error { _, err := processor.Create(typedNil); return err }},
 		{"CreateRefresh", func() error { _, err := processor.CreateRefresh(typedNil); return err }},
 		{"ParseInto", func() error { _, err := processor.ParseInto(access, typedNil); return err }},
-		{"ValidateInto", func() error { _, _, err := processor.ValidateInto(access, typedNil); return err }},
 		{"RefreshInto", func() error { _, err := processor.RefreshInto(refresh, typedNil); return err }},
 	}
 	for _, tc := range invalidClaims {
+		t.Run(tc.name, func(t *testing.T) {
+			var got error
+			mustNotPanic(t, tc.name, func() { got = tc.run() })
+			if !errors.Is(got, ErrInvalidClaims) {
+				t.Errorf("%s: want ErrInvalidClaims, got %v", tc.name, got)
+			}
+		})
+	}
+
+	// A nil CustomClaims interface (as opposed to a typed nil) passes no
+	// non-nil check at all: requireNonNilClaims rejects it on the create
+	// paths and the *Into parse paths alike.
+	nilInterface := []struct {
+		name string
+		run  func() error
+	}{
+		{"Create nil interface", func() error { _, err := processor.Create(nil); return err }},
+		{"CreateRefresh nil interface", func() error { _, err := processor.CreateRefresh(nil); return err }},
+		{"ParseInto nil interface", func() error { _, err := processor.ParseInto(access, nil); return err }},
+		{"RefreshInto nil interface", func() error { _, err := processor.RefreshInto(refresh, nil); return err }},
+	}
+	for _, tc := range nilInterface {
 		t.Run(tc.name, func(t *testing.T) {
 			var got error
 			mustNotPanic(t, tc.name, func() { got = tc.run() })
@@ -193,8 +211,11 @@ func TestTypedNilClaimsNoPanic(t *testing.T) {
 		}
 	})
 
-	// A typed-nil custom type WITHOUT FastUnmarshaler never reaches a method
-	// call: encoding/json rejects the nil destination directly.
+	// A typed-nil custom type is rejected by the shared requireNonNilClaims
+	// guard before any pointer-receiver method call, so every claims-taking
+	// entry point reports ErrInvalidClaims. The create paths are the sharp
+	// edge: they invoke Validate()/GetRegisteredClaims() directly, which on a
+	// nil receiver panics at the first field access.
 	var typedNilCustom *TestCustomClaims
 	customCases := []struct {
 		name string
@@ -202,17 +223,29 @@ func TestTypedNilClaimsNoPanic(t *testing.T) {
 	}{
 		{"ParseInto custom", func() error { _, err := processor.ParseInto(access, typedNilCustom); return err }},
 		{"RefreshInto custom", func() error { _, err := processor.RefreshInto(refresh, typedNilCustom); return err }},
-		{"ParseUnverified custom", func() error { return processor.ParseUnverified(access, typedNilCustom) }},
+		{"Create custom", func() error { _, err := processor.Create(typedNilCustom); return err }},
+		{"CreateRefresh custom", func() error { _, err := processor.CreateRefresh(typedNilCustom); return err }},
 	}
 	for _, tc := range customCases {
 		t.Run(tc.name, func(t *testing.T) {
 			var got error
 			mustNotPanic(t, tc.name, func() { got = tc.run() })
-			if got == nil {
-				t.Errorf("%s with typed-nil custom claims: want an error", tc.name)
+			if !errors.Is(got, ErrInvalidClaims) {
+				t.Errorf("%s with typed-nil custom claims: want ErrInvalidClaims, got %v", tc.name, got)
 			}
 		})
 	}
+
+	// ParseUnverified takes any (not CustomClaims), so requireNonNilClaims
+	// does not apply; the nil destination is rejected lower in the stack by
+	// encoding/json's InvalidUnmarshalError — an error, not a panic.
+	t.Run("ParseUnverified custom", func(t *testing.T) {
+		var got error
+		mustNotPanic(t, "ParseUnverified custom", func() { got = processor.ParseUnverified(access, typedNilCustom) })
+		if got == nil {
+			t.Error("ParseUnverified with typed-nil custom claims: want an error")
+		}
+	})
 }
 
 // TestNilGetRegisteredClaimsNoPanic guards the requireRegisteredClaims choke
@@ -271,4 +304,166 @@ func TestNilGetRegisteredClaimsNoPanic(t *testing.T) {
 		flaky("ParseInto", func() error { _, err := processor.ParseInto(token, &flakyRegisteredClaims{}); return err })
 		flaky("RefreshInto", func() error { _, err := processor.RefreshInto(token, &flakyRegisteredClaims{}); return err })
 	})
+}
+
+// TestZeroValueProcessorNoPanic guards the zero-value seam: a Processor
+// constructed as a zero value (bypassing New) has a nil clock, which the
+// signing paths would dereference. Every operation must report
+// ErrProcessorNotInitialized instead of panicking. Close still succeeds (it
+// is the closer, not an operation); after that, the closed state takes
+// precedence and operations report ErrProcessorClosed.
+func TestZeroValueProcessorNoPanic(t *testing.T) {
+	var zero Processor
+
+	if zero.IsClosed() {
+		t.Error("IsClosed on zero-value processor before Close: want false")
+	}
+
+	cases := []struct {
+		name string
+		run  func() error
+	}{
+		{"Create", func() error { _, err := zero.Create(&Claims{UserID: "u"}); return err }},
+		{"CreateRefresh", func() error { _, err := zero.CreateRefresh(&Claims{UserID: "u"}); return err }},
+		{"Parse", func() error { _, err := zero.Parse("a.b.c"); return err }},
+		{"Refresh", func() error { _, err := zero.Refresh("a.b.c"); return err }},
+		{"RefreshInto", func() error { _, err := zero.RefreshInto("a.b.c", &Claims{}); return err }},
+		{"ParseInto", func() error { _, err := zero.ParseInto("a.b.c", &Claims{}); return err }},
+		{"Revoke", func() error { return zero.Revoke("a.b.c") }},
+		{"IsRevoked", func() error { _, err := zero.IsRevoked("a.b.c"); return err }},
+		{"ParseUnverified", func() error { return zero.ParseUnverified("a.b.c", &Claims{}) }},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			var got error
+			mustNotPanic(t, c.name, func() { got = c.run() })
+			if !errors.Is(got, ErrProcessorNotInitialized) {
+				t.Errorf("%s: want ErrProcessorNotInitialized, got %v", c.name, got)
+			}
+		})
+	}
+
+	t.Run("Close", func(t *testing.T) {
+		mustNotPanic(t, "Close", func() {
+			if err := zero.Close(); err != nil {
+				t.Errorf("Close on zero-value processor: want nil, got %v", err)
+			}
+		})
+	})
+	t.Run("IsClosed after Close", func(t *testing.T) {
+		mustNotPanic(t, "IsClosed", func() {
+			if !zero.IsClosed() {
+				t.Error("IsClosed after Close: want true")
+			}
+		})
+	})
+	t.Run("Create after Close", func(t *testing.T) {
+		var got error
+		mustNotPanic(t, "Create after Close", func() {
+			_, got = zero.Create(&Claims{UserID: "u"})
+		})
+		if !errors.Is(got, ErrProcessorClosed) {
+			t.Errorf("Create after Close: want ErrProcessorClosed, got %v", got)
+		}
+	})
+}
+
+// TestNilClaimsJSONMethodsNoPanic guards the (*Claims)(nil) JSON seam:
+// AppendJSON and MarshalJSON are pointer-receiver methods a caller can invoke
+// directly on a typed nil, and both must behave like json.Marshal of a nil
+// pointer — emitting "null", never panicking. (UnmarshalFastJSON already
+// declines a nil receiver; this closes the marshal-direction counterpart.)
+func TestNilClaimsJSONMethodsNoPanic(t *testing.T) {
+	var c *Claims
+
+	var appended []byte
+	var err error
+	mustNotPanic(t, "AppendJSON", func() { appended, err = c.AppendJSON(nil) })
+	if err != nil {
+		t.Errorf("AppendJSON: want nil error, got %v", err)
+	}
+	if string(appended) != "null" {
+		t.Errorf("AppendJSON on nil receiver: want \"null\", got %q", appended)
+	}
+
+	var marshaled []byte
+	mustNotPanic(t, "MarshalJSON", func() { marshaled, err = c.MarshalJSON() })
+	if err != nil {
+		t.Errorf("MarshalJSON: want nil error, got %v", err)
+	}
+	if string(marshaled) != "null" {
+		t.Errorf("MarshalJSON on nil receiver: want \"null\", got %q", marshaled)
+	}
+
+	// Byte-for-byte equivalence with encoding/json's pointer-nil behavior,
+	// per the AppendJSON contract.
+	var std []byte
+	mustNotPanic(t, "json.Marshal", func() { std, err = json.Marshal(c) })
+	if err != nil {
+		t.Errorf("json.Marshal((*Claims)(nil)): want nil error, got %v", err)
+	}
+	if string(std) != string(appended) {
+		t.Errorf("AppendJSON nil output %q diverges from json.Marshal %q", appended, std)
+	}
+}
+
+// TestProcessorCloseLifecycle covers the close transition on a live
+// processor: IsClosed flips false→true at Close, and a second Close reports
+// ErrProcessorClosed (idempotent, no panic).
+func TestProcessorCloseLifecycle(t *testing.T) {
+	processor, err := newTestProcessor(testSecretKey)
+	if err != nil {
+		t.Fatalf("Failed to create processor: %v", err)
+	}
+
+	if processor.IsClosed() {
+		t.Error("Processor should not be closed initially")
+	}
+	if err := processor.Close(); err != nil {
+		t.Fatalf("First Close failed: %v", err)
+	}
+	if !processor.IsClosed() {
+		t.Error("Processor should be closed after Close()")
+	}
+	if err := processor.Close(); !errors.Is(err, ErrProcessorClosed) {
+		t.Errorf("Second Close should return ErrProcessorClosed, got: %v", err)
+	}
+}
+
+// TestClosedProcessorOperations verifies the closed-receiver contract: after
+// Close, every operation reports ErrProcessorClosed. (The nil- and
+// zero-receiver counterparts are the tables above.)
+func TestClosedProcessorOperations(t *testing.T) {
+	processor, err := newTestProcessor(testSecretKey)
+	if err != nil {
+		t.Fatalf("Failed to create processor: %v", err)
+	}
+	if err := processor.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+
+	claims := Claims{UserID: "user1", Username: "test"}
+
+	tests := []struct {
+		name string
+		fn   func() error
+	}{
+		{"Create", func() error { _, e := processor.Create(&claims); return e }},
+		{"Parse", func() error { _, e := processor.Parse("a.b.c"); return e }},
+		{"CreateRefresh", func() error { _, e := processor.CreateRefresh(&claims); return e }},
+		{"Refresh", func() error { _, e := processor.Refresh("a.b.c"); return e }},
+		{"Revoke", func() error { return processor.Revoke("a.b.c") }},
+		{"IsRevoked", func() error { _, e := processor.IsRevoked("a.b.c"); return e }},
+		{"ParseUnverified", func() error { return processor.ParseUnverified("a.b.c", &Claims{}) }},
+		{"ParseInto", func() error { _, e := processor.ParseInto("a.b.c", &claims); return e }},
+		{"RefreshInto", func() error { _, e := processor.RefreshInto("a.b.c", &claims); return e }},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if err := tt.fn(); !errors.Is(err, ErrProcessorClosed) {
+				t.Errorf("Expected ErrProcessorClosed, got %v", err)
+			}
+		})
+	}
 }

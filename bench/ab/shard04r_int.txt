@@ -1,0 +1,48 @@
+goos: windows
+goarch: amd64
+pkg: github.com/cybergodev/jwt
+cpu: Intel(R) Core(TM) Ultra 9 185H
+BenchmarkRateLimiterAtCapacity-22                	 1517972	       779.8 ns/op	      35 B/op	       2 allocs/op
+BenchmarkRateLimiterConcurrentDistinctKeys-22    	 5378649	      1529 ns/op	      81 B/op	       3 allocs/op
+BenchmarkRateLimiterConcurrentHotKeys-22         	13979496	        85.54 ns/op	       8 B/op	       1 allocs/op
+PASS
+goos: windows
+goarch: amd64
+pkg: github.com/cybergodev/jwt
+cpu: Intel(R) Core(TM) Ultra 9 185H
+BenchmarkRateLimiterAtCapacity-22                	 1823749	       655.0 ns/op	      35 B/op	       2 allocs/op
+BenchmarkRateLimiterConcurrentDistinctKeys-22    	 5382033	      1554 ns/op	      77 B/op	       3 allocs/op
+BenchmarkRateLimiterConcurrentHotKeys-22         	14508909	        82.28 ns/op	       8 B/op	       1 allocs/op
+PASS
+goos: windows
+goarch: amd64
+pkg: github.com/cybergodev/jwt
+cpu: Intel(R) Core(TM) Ultra 9 185H
+BenchmarkRateLimiterAtCapacity-22                	 1656926	       726.3 ns/op	      35 B/op	       2 allocs/op
+BenchmarkRateLimiterConcurrentDistinctKeys-22    	 5337818	      1603 ns/op	      77 B/op	       3 allocs/op
+BenchmarkRateLimiterConcurrentHotKeys-22         	13690831	        84.70 ns/op	       8 B/op	       1 allocs/op
+PASS
+goos: windows
+goarch: amd64
+pkg: github.com/cybergodev/jwt
+cpu: Intel(R) Core(TM) Ultra 9 185H
+BenchmarkRateLimiterAtCapacity-22                	 1888992	       633.6 ns/op	      36 B/op	       2 allocs/op
+BenchmarkRateLimiterConcurrentDistinctKeys-22    	 5366931	      1496 ns/op	      77 B/op	       3 allocs/op
+BenchmarkRateLimiterConcurrentHotKeys-22         	14000078	        84.49 ns/op	       8 B/op	       1 allocs/op
+PASS
+goos: windows
+goarch: amd64
+pkg: github.com/cybergodev/jwt
+cpu: Intel(R) Core(TM) Ultra 9 185H
+BenchmarkRateLimiterAtCapacity-22                	 1845900	       652.1 ns/op	      35 B/op	       2 allocs/op
+BenchmarkRateLimiterConcurrentDistinctKeys-22    	 4852354	      1450 ns/op	      76 B/op	       3 allocs/op
+BenchmarkRateLimiterConcurrentHotKeys-22         	13758201	        85.06 ns/op	       8 B/op	       1 allocs/op
+PASS
+goos: windows
+goarch: amd64
+pkg: github.com/cybergodev/jwt
+cpu: Intel(R) Core(TM) Ultra 9 185H
+BenchmarkRateLimiterAtCapacity-22                	 1871683	       653.8 ns/op	      35 B/op	       2 allocs/op
+BenchmarkRateLimiterConcurrentDistinctKeys-22    	 5230694	      1470 ns/op	      87 B/op	       3 allocs/op
+BenchmarkRateLimiterConcurrentHotKeys-22         	13911123	        84.35 ns/op	       8 B/op	       1 allocs/op
+PASS

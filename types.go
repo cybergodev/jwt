@@ -2,10 +2,13 @@ package jwt
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strconv"
 	"sync"
 	"time"
+
+	"github.com/cybergodev/jwt/internal"
 )
 
 // maxValidTimestamp is the maximum valid Unix timestamp (9999-12-31 23:59:59 UTC).
@@ -133,8 +136,11 @@ func (date *NumericDate) UnmarshalJSON(b []byte) error {
 
 	unix, ok := parseDecimalInt64(d)
 	if !ok {
-		// Cold path: allocate only to report the offending value.
-		return fmt.Errorf("invalid time format: expected unix timestamp, got %s", string(b))
+		// Cold path: allocate only to report the offending value. The echo is
+		// sanitized/truncated — b is attacker-influenced payload bytes and
+		// must not carry control characters or unbounded content into error
+		// text (log-injection / log-flooding guard).
+		return fmt.Errorf("invalid time format: expected unix timestamp, got %s", internal.SanitizeEcho(string(b), 64))
 	}
 
 	// parseDecimalInt64 rejects negatives and decimals, so unix is >= 0 here.
@@ -269,9 +275,14 @@ func (s *StringOrSlice) UnmarshalJSON(b []byte) error {
 		*s = []string{single}
 		return nil
 	}
-	if items, ok := fastStringArray(b); ok {
+	// Decode-side element cap: enforced inside fastStringArray for every
+	// shape, so declined shapes cannot reach the encoding/json fallback below
+	// unbounded (pre-verification DoS amplification guard).
+	if items, err := fastStringArray(b); err == nil {
 		*s = items
 		return nil
+	} else if !errors.Is(err, errClaimsJSONFallback) {
+		return err
 	}
 	var multi []string
 	if err := json.Unmarshal(b, &multi); err != nil {
@@ -302,6 +313,11 @@ func (c *RegisteredClaims) reset() {
 }
 
 // Claims represents JWT claims with custom application-specific fields.
+//
+// String field values may legitimately contain tab, newline, and carriage
+// return (every other control character is rejected at creation); escape
+// claim values before writing them to logs — a newline inside Username or
+// Role forges log lines downstream.
 type Claims struct {
 	// UserID is the application-specific user identifier. Either UserID or
 	// Username must be non-empty for a claim set to pass validation.
@@ -314,8 +330,11 @@ type Claims struct {
 	Permissions []string `json:"permissions,omitempty"`
 	// Scopes is a list of OAuth-style scope strings granted to the subject.
 	Scopes []string `json:"scopes,omitempty"`
-	// Extra holds arbitrary additional claim fields. Values may be string,
-	// []string, or other JSON types; nested maps are rejected by validation.
+	// Extra holds arbitrary additional claim fields. Accepted value types are
+	// the JSON scalars (nil, bool, int, int64, float64), string, []string,
+	// and a flat []any of those — exactly the shapes token decoding produces —
+	// so parsed claims round-trip through Create. Nested maps and arrays are
+	// rejected by validation.
 	Extra map[string]any `json:"extra,omitempty"`
 	// SessionID associates the token with a server-side session.
 	SessionID string `json:"session_id,omitempty"`
