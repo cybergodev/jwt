@@ -12,20 +12,20 @@ import (
 
 // precomputedHeaders contains base64-encoded JWT headers for each algorithm.
 // This avoids map allocation and JSON encoding for standard headers.
-// Header format: {"typ":"JWT","alg":"<algorithm>"}
+// Header format: {"alg":"<algorithm>","typ":"JWT"}
 var precomputedHeaders = map[string]string{
-	"HS256": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXIn0",
-	"HS384": "eyJhbGciOiJIUzM4NCIsInR5cCI6IkpXIn0",
-	"HS512": "eyJhbGciOiJIUzUxMiIsInR5cCI6IkpXIn0",
-	"RS256": "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXIn0",
-	"RS384": "eyJhbGciOiJSUzM4NCIsInR5cCI6IkpXIn0",
-	"RS512": "eyJhbGciOiJSUzUxMiIsInR5cCI6IkpXIn0",
-	"PS256": "eyJhbGciOiJQUzI1NiIsInR5cCI6IkpXIn0",
-	"PS384": "eyJhbGciOiJQUzM4NCIsInR5cCI6IkpXIn0",
-	"PS512": "eyJhbGciOiJQUzUxMiIsInR5cCI6IkpXIn0",
-	"ES256": "eyJhbGciOiJFUzI1NiIsInR5cCI6IkpXIn0",
-	"ES384": "eyJhbGciOiJFUzM4NCIsInR5cCI6IkpXIn0",
-	"ES512": "eyJhbGciOiJFUzUxMiIsInR5cCI6IkpXIn0",
+	"HS256": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9",
+	"HS384": "eyJhbGciOiJIUzM4NCIsInR5cCI6IkpXVCJ9",
+	"HS512": "eyJhbGciOiJIUzUxMiIsInR5cCI6IkpXVCJ9",
+	"RS256": "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9",
+	"RS384": "eyJhbGciOiJSUzM4NCIsInR5cCI6IkpXVCJ9",
+	"RS512": "eyJhbGciOiJSUzUxMiIsInR5cCI6IkpXVCJ9",
+	"PS256": "eyJhbGciOiJQUzI1NiIsInR5cCI6IkpXVCJ9",
+	"PS384": "eyJhbGciOiJQUzM4NCIsInR5cCI6IkpXVCJ9",
+	"PS512": "eyJhbGciOiJQUzUxMiIsInR5cCI6IkpXVCJ9",
+	"ES256": "eyJhbGciOiJFUzI1NiIsInR5cCI6IkpXVCJ9",
+	"ES384": "eyJhbGciOiJFUzM4NCIsInR5cCI6IkpXVCJ9",
+	"ES512": "eyJhbGciOiJFUzUxMiIsInR5cCI6IkpXVCJ9",
 }
 
 // Method defines the interface for JWT signing algorithms: the operations
@@ -120,6 +120,17 @@ func putClaimsBuf(bufPtr *[]byte) {
 	}
 }
 
+// putEncoderBuf returns an encoder buffer to the pool. Buffers grown past
+// 4096 bytes are dropped so one large token cannot inflate every pooled slot
+// until GC (mirrors putClaimsBuf; a bytes.Buffer retains its backing capacity
+// across Reset, so an unguarded Put would pin the largest seen payload in
+// every pooled entry).
+func putEncoderBuf(eb *encoderBuf) {
+	if eb.buf.Cap() <= 4096 {
+		encoderBufPool.Put(eb)
+	}
+}
+
 // JSONAppender is implemented by claims types that can append their JSON
 // encoding directly to a byte slice (the built-in jwt.Claims does). Encoding
 // into the caller's buffer skips both encoding/json's reflection walk and
@@ -177,7 +188,7 @@ func beginSigning(alg string, claims any, sigReserve int, job *signingJob) error
 		eb := encoderBufPool.Get().(*encoderBuf)
 		eb.buf.Reset()
 		if err := eb.enc.Encode(claims); err != nil {
-			encoderBufPool.Put(eb)
+			putEncoderBuf(eb)
 			return fmt.Errorf("failed to marshal claims: %w", err)
 		}
 		job.eb = eb
@@ -197,7 +208,7 @@ func beginSigning(alg string, claims any, sigReserve int, job *signingJob) error
 // dropped instead of pooled so one large token cannot inflate every pooled slot.
 func (job *signingJob) release() {
 	if job.eb != nil {
-		encoderBufPool.Put(job.eb)
+		putEncoderBuf(job.eb)
 	} else {
 		putClaimsBuf(job.claimsPtr)
 	}
@@ -318,5 +329,6 @@ func GetInternalSigningMethod(alg string) (Method, error) {
 	if method := globalMethods[alg]; method != nil {
 		return method, nil
 	}
-	return nil, fmt.Errorf("unsupported signing method: %s", alg)
+	// The echo is sanitized: alg originates from the token header.
+	return nil, fmt.Errorf("unsupported signing method: %s", SanitizeEcho(alg, 64))
 }

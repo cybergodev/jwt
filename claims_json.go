@@ -4,10 +4,13 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"strconv"
 	"sync"
 	"unsafe"
+
+	"github.com/cybergodev/jwt/internal"
 )
 
 // This file provides specialized JSON encoding and decoding for the built-in
@@ -29,8 +32,10 @@ import (
 //     nesting past encoding/json's depth limit, trailing garbage, ...).
 //     The fallback re-derives the authoritative result, so observable
 //     behavior (decoded values AND error values) stays identical to
-//     encoding/json's. Differential tests and a fuzz target in
-//     claims_json_test.go pin this equivalence.
+//     encoding/json's — with one exception: the decoded-array element cap
+//     (ErrClaimsArrayTooLarge) is a hard rejection on both decode paths.
+//     Differential tests and a fuzz target in encoding_test.go and
+//     fuzz_test.go pin this equivalence.
 //
 // The append-style entry point (AppendJSON) additionally lets the signing
 // pipeline encode claims straight into its pooled buffer, skipping the
@@ -42,8 +47,75 @@ import (
 // pooled buffers that are reused after the decode.
 
 // errClaimsJSONFallback tells UnmarshalJSON that the fast scanner could not
-// handle the input and the fallback decode should run.
+// handle the input and the fallback decode should run. The one exception is
+// ErrClaimsArrayTooLarge (aliased from internal): a hard decode rejection on
+// both paths — the fallback must not re-run, or it would allocate the very
+// structure the element cap exists to prevent.
 var errClaimsJSONFallback = errors.New("claims JSON fast path inapplicable")
+
+// maxDecodedArrayItems caps the element count of any single claims array
+// field at decode time. It is a pre-verification DoS guard: quote-dense
+// payloads otherwise amplify ~12x (a 64KB payload decoding into ~760KB of
+// []string/[]any/slab allocations) before the signature is even checked.
+// Creation enforces maxArraySize (100); the decode cap allows 10x headroom
+// for tokens from other issuers.
+const maxDecodedArrayItems = 1000
+
+// jsonArrayOverLimit reports whether the JSON array v carries more than
+// maxDecodedArrayItems top-level elements. Two cheap estimates gate the exact
+// structural walk: quotes/2 bounds string-element arrays and commas+1 bounds
+// scalar/number-only arrays (which quotes alone would miss). Both estimates
+// can only OVERSHOOT (nested containers, commas inside strings), never
+// undershoot, so an estimate within the cap is conclusive and plain arrays —
+// the overwhelming case — never pay the exact walk; an over-cap estimate is
+// decided by the exact count, so the limit cannot false-positive.
+func jsonArrayOverLimit(v []byte) bool {
+	if len(v) == 0 || v[0] != '[' {
+		return false
+	}
+	estimate := max(bytes.Count(v, []byte{'"'})/2, bytes.Count(v, []byte{','})+1)
+	if estimate <= maxDecodedArrayItems {
+		return false
+	}
+	return countJSONArrayElements(v) > maxDecodedArrayItems
+}
+
+// countJSONArrayElements returns the exact number of top-level elements in
+// the JSON array v, or 0 when the structure cannot be fully verified
+// (callers treat 0 as "unknown" and skip the limit — the encoding/json
+// fallback then owns any error).
+func countJSONArrayElements(v []byte) int {
+	if len(v) == 0 || v[0] != '[' {
+		return 0
+	}
+	i := skipJSONSpace(v, 1)
+	if i < len(v) && v[i] == ']' {
+		return 0
+	}
+	count := 0
+	for {
+		if i >= len(v) {
+			return 0
+		}
+		end, err := scanJSONValue(v, i, 0)
+		if err != nil {
+			return 0
+		}
+		count++
+		i = skipJSONSpace(v, end)
+		if i >= len(v) {
+			return 0
+		}
+		switch v[i] {
+		case ',':
+			i = skipJSONSpace(v, i+1)
+		case ']':
+			return count
+		default:
+			return 0
+		}
+	}
+}
 
 // AppendJSON appends the JSON encoding of the claims to dst and returns the
 // extended slice. The output is byte-for-byte identical to
@@ -51,10 +123,15 @@ var errClaimsJSONFallback = errors.New("claims JSON fast path inapplicable")
 // allocation-sensitive callers) can encode into a reusable buffer instead of
 // allocating a fresh one per token. The result is only appended to; existing
 // bytes in dst are never rewritten.
+// A nil receiver appends "null" (SEC-003), matching json.Marshal of a nil
+// pointer; encoding/json itself never invokes the method on one.
 //
 // Advanced API: most callers should rely on MarshalJSON (used automatically
 // by encoding/json) and never call this method directly.
 func (c *Claims) AppendJSON(dst []byte) ([]byte, error) {
+	if c == nil {
+		return append(dst, `null`...), nil
+	}
 	dst = append(dst, '{')
 
 	// str emits `,"key":"value"` for a non-empty string field. Both captured
@@ -175,20 +252,23 @@ func (c *Claims) MarshalJSON() ([]byte, error) {
 // encoding/json, which owns the authoritative semantics (exact decoded
 // values and exact error values).
 func (c *Claims) UnmarshalJSON(data []byte) error {
-	if err := c.unmarshalFast(data); err == nil {
-		return nil
+	if err := c.unmarshalFast(data); err != nil {
+		if errors.Is(err, ErrClaimsArrayTooLarge) {
+			return err
+		}
+		// Fast path declined (structural doubt or a field-level error): re-derive
+		// everything via encoding/json. claimsAlias has no methods, so the
+		// decode is pure reflection and cannot recurse into UnmarshalJSON.
+		// Fields the fast path already set are re-set identically by this pass,
+		// so the partial mutation is harmless.
+		//
+		// Note: outside the too-large rejection, the fast path returns no
+		// errors of its own — every failure routes here — so UnmarshalJSON's
+		// observable errors are always encoding/json's.
+		type claimsAlias Claims
+		return json.Unmarshal(data, (*claimsAlias)(c))
 	}
-	// Fast path declined (structural doubt or a field-level error): re-derive
-	// everything via encoding/json. claimsAlias has no methods, so the
-	// decode is pure reflection and cannot recurse into UnmarshalJSON.
-	// Fields the fast path already set are re-set identically by this pass,
-	// so the partial mutation is harmless.
-	//
-	// Note: the fast path returns no errors of its own — every failure
-	// routes here — so UnmarshalJSON's observable errors are always
-	// encoding/json's.
-	type claimsAlias Claims
-	return json.Unmarshal(data, (*claimsAlias)(c))
+	return nil
 }
 
 // UnmarshalFastJSON runs the strict fast scanner directly on a decoded JWT
@@ -381,6 +461,18 @@ func (c *Claims) unmarshalFast(data []byte) error {
 	// no string fields allocate nothing.
 	var slab []byte
 
+	// declined records a field-level decline (an escaped/non-ASCII key, or a
+	// value shape the field scanners do not handle). The scan CONTINUES past
+	// it so every matchKey array field still pays the element-cap check: an
+	// oversized array must hard-reject even when an earlier field declined,
+	// or the encoding/json fallback would allocate it unbounded. Continuing is
+	// safe because a payload that reaches the fallback at all is structurally
+	// valid — an invalid document fails encoding/json's validity pre-scan
+	// before allocating anything, so structural breaks return immediately.
+	// Fields set during the continued scan are re-set identically by the
+	// fallback (see UnmarshalJSON), so the partial mutation stays harmless.
+	declined := false
+
 	for {
 		if i >= len(data) || data[i] != '"' {
 			return errClaimsJSONFallback
@@ -395,24 +487,59 @@ func (c *Claims) unmarshalFast(data []byte) error {
 		// Key preprocessing. encoding/json matches object keys to field names
 		// exactly first, then case-insensitively (bytes.EqualFold). Known
 		// Claims keys are all lowercase ASCII, so ASCII-folding the key
-		// reproduces both forms. Keys with escapes or non-ASCII bytes are
-		// declined: encoding/json unescapes keys (an escaped key can shorten
-		// into a matching field name) and its EqualFold has non-ASCII corner
-		// cases (e.g. 'ſ' folding to 's') this scanner does not reproduce.
-		// Clean-ASCII keys longer than the longest field key cannot name a
-		// field and are scanned but not dispatched.
+		// reproduces both forms.
+		//
+		// A key containing escapes must be UNESCAPED before its length can
+		// even name a field: the escaped spelling of "permissions" is 16 raw
+		// bytes but 11 unescaped, so a raw-length pre-check silently drops
+		// the match and lets an oversized array behind such a key reach the
+		// fallback reflection decode unbounded. Dispatch when the unescaped
+		// key resolves to a field name so its value pays the same checks (the
+		// element cap included) as a plain-key field; otherwise record the
+		// decline — encoding/json owns the fallback's Unicode EqualFold
+		// semantics (non-ASCII corner cases like 'ſ'→'s' are deliberately
+		// not reproduced here). Plain keys longer than the longest field key
+		// cannot name a field and are scanned but not dispatched.
 		var folded [claimKeyBufSize]byte
-		matchKey := len(key) <= claimKeyBufSize
-		for j, b := range key {
+		matchKey := false
+		// matchLen is folded's valid length (len(key) plain, len(u) escaped);
+		// the dispatch slice must use it — raw len(key) can exceed claimKeyBufSize.
+		matchLen := 0
+		plainKey := true
+		for _, b := range key {
 			if b == '\\' || b >= 0x80 {
-				return errClaimsJSONFallback
+				plainKey = false
+				break
 			}
-			if matchKey {
+		}
+		if plainKey {
+			if len(key) <= claimKeyBufSize {
+				matchKey = true
+				matchLen = len(key)
+				for j, b := range key {
+					if b >= 'A' && b <= 'Z' {
+						b += 32
+					}
+					folded[j] = b
+				}
+			}
+		} else if u, _, uOK := internal.UnescapedJSONString(data, i); uOK && len(u) <= claimKeyBufSize {
+			matchKey = true
+			matchLen = len(u)
+			for j := 0; j < len(u); j++ {
+				b := u[j]
+				if b >= 0x80 {
+					matchKey = false
+					break
+				}
 				if b >= 'A' && b <= 'Z' {
 					b += 32
 				}
 				folded[j] = b
 			}
+		}
+		if !matchKey && !plainKey {
+			declined = true // unverifiable or non-matching escaped key: fall back
 		}
 
 		i = skipJSONSpace(data, keyEnd)
@@ -429,8 +556,11 @@ func (c *Claims) unmarshalFast(data []byte) error {
 			return errClaimsJSONFallback
 		}
 		if matchKey {
-			if err := c.setClaimField(folded[:len(key)], data[valStart:valEnd], &slab); err != nil {
-				return errClaimsJSONFallback
+			if err := c.setClaimField(folded[:matchLen], data[valStart:valEnd], &slab); err != nil {
+				if errors.Is(err, ErrClaimsArrayTooLarge) {
+					return err // hard rejection; the fallback must not run
+				}
+				declined = true // field-level decline: keep scanning for array caps
 			}
 		}
 
@@ -442,6 +572,9 @@ func (c *Claims) unmarshalFast(data []byte) error {
 		case ',':
 			i = skipJSONSpace(data, i+1)
 		case '}':
+			if declined {
+				return errClaimsJSONFallback
+			}
 			return jsonTailIsSpace(data, i+1)
 		default:
 			return errClaimsJSONFallback
@@ -508,16 +641,16 @@ func (c *Claims) setClaimField(key, v []byte, slab *[]byte) error {
 	case "iat":
 		return (&c.IssuedAt).UnmarshalJSON(v)
 	case "permissions":
-		items, ok := fastStringArray(v)
-		if !ok {
-			return errClaimsJSONFallback
+		items, err := fastStringArray(v)
+		if err != nil {
+			return err // fallback sentinel or hard too-large rejection
 		}
 		c.Permissions = items
 		return nil
 	case "scopes":
-		items, ok := fastStringArray(v)
-		if !ok {
-			return errClaimsJSONFallback
+		items, err := fastStringArray(v)
+		if err != nil {
+			return err // fallback sentinel or hard too-large rejection
 		}
 		c.Scopes = items
 		return nil
@@ -579,58 +712,76 @@ func setJSONString(dst *string, v []byte, slab *[]byte) error {
 	return errClaimsJSONFallback
 }
 
-// fastStringArray decodes a JSON array of plain unescaped-ASCII strings and
-// reports ok=true only when every element has that shape. Any other input —
-// null, non-arrays, escaped or non-ASCII elements, malformed structure —
-// yields ok=false so the caller declines to the fallback, where
-// encoding/json owns the authoritative result (type errors included).
+// fastStringArray decodes a JSON array of plain unescaped-ASCII strings.
+// Returns nil error when every element has that shape; errClaimsJSONFallback
+// when the caller should decline to encoding/json (null, non-arrays, escaped
+// or non-ASCII elements, malformed structure — encoding/json owns the
+// authoritative result there, type errors included); ErrClaimsArrayTooLarge
+// (wrapped) as a hard rejection when the element count exceeds
+// maxDecodedArrayItems — enforced up front for EVERY shape, declined ones
+// included, because the fallback would allocate the oversized slice
+// regardless.
 //
 // Element bytes are packed into one slab (see slabString) instead of one
 // allocation per element.
-func fastStringArray(v []byte) ([]string, bool) {
+func fastStringArray(v []byte) ([]string, error) {
 	if len(v) == 0 || v[0] != '[' {
-		return nil, false
+		return nil, errClaimsJSONFallback
+	}
+	// Element cap before anything else — including the shape scan: declined
+	// shapes (escaped strings, numbers) never reach the per-element count
+	// below, and their encoding/json fallback would allocate unbounded. The
+	// overshoot-only estimate cannot false-positive (see jsonArrayOverLimit).
+	if jsonArrayOverLimit(v) {
+		return nil, fmt.Errorf("%w: limit %d", ErrClaimsArrayTooLarge, maxDecodedArrayItems)
 	}
 	// Pre-size from the quote count: every element this path accepts is an
 	// unescaped string with exactly two quotes, so quotes/2 is exact for
-	// accepted input. Escaped quotes inflate the estimate, but such arrays
-	// are declined below regardless.
+	// accepted input. Escaped quotes inflate the estimate (such arrays are
+	// declined below), so the pre-size is bounded and cannot be weaponized
+	// into a large allocation.
 	quotes := bytes.Count(v, []byte{'"'})
-	items := make([]string, 0, quotes/2)
+	preCap := min(quotes/2, maxDecodedArrayItems+1)
+	items := make([]string, 0, preCap)
 	// Every accepted element is a string, so the slab is always used. Element
 	// content (minus quotes, commas, whitespace) is strictly less than len(v),
 	// so a full-length cap never regrows.
 	slab := make([]byte, 0, len(v))
 	i := skipJSONSpace(v, 1)
 	if i < len(v) && v[i] == ']' {
-		return items, true // empty array, non-nil like encoding/json's
+		return items, nil // empty array, non-nil like encoding/json's
 	}
 	for {
 		if i >= len(v) || v[i] != '"' {
-			return nil, false
+			return nil, errClaimsJSONFallback
 		}
 		end, err := scanJSONString(v, i)
 		if err != nil {
-			return nil, false
+			return nil, errClaimsJSONFallback
 		}
 		inner := v[i+1 : end-1]
 		for k := range inner {
 			if inner[k] == '\\' || inner[k] >= 0x80 {
-				return nil, false
+				return nil, errClaimsJSONFallback
 			}
 		}
 		items = append(items, slabString(&slab, inner))
+		if len(items) > maxDecodedArrayItems {
+			// Exact-count early exit: elements can only exceed the limit with
+			// plain shapes this scanner accepts, so this never false-positives.
+			return nil, fmt.Errorf("%w: limit %d", ErrClaimsArrayTooLarge, maxDecodedArrayItems)
+		}
 		i = skipJSONSpace(v, end)
 		if i >= len(v) {
-			return nil, false
+			return nil, errClaimsJSONFallback
 		}
 		switch v[i] {
 		case ',':
 			i = skipJSONSpace(v, i+1)
 		case ']':
-			return items, true
+			return items, nil
 		default:
-			return nil, false
+			return nil, errClaimsJSONFallback
 		}
 	}
 }
@@ -704,9 +855,12 @@ func setExtraMap(dst *map[string]any, v []byte) error {
 			if serr != nil {
 				return errClaimsJSONFallback
 			}
-			items, ok := fastStringArray(v[i:end])
-			if !ok {
-				return errClaimsJSONFallback
+			items, ferr := fastStringArray(v[i:end])
+			if ferr != nil {
+				// fallback sentinel or hard too-large rejection — the element
+				// cap is enforced inside fastStringArray for every shape, so
+				// declined shapes cannot reach the fallback unbounded
+				return ferr
 			}
 			// encoding/json decodes arrays into any as []any; build that
 			// type so decoded Extra values are indistinguishable from the

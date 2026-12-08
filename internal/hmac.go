@@ -34,6 +34,20 @@ type hasherBuf struct {
 	sum [hashOutputSize]byte
 }
 
+// beginHash borrows a pooled hasher, feeds it signingString, and returns the
+// hasher together with the digest. The digest aliases the pooled sum buffer,
+// so the caller MUST keep the hasher out of the pool (typically via
+// `defer pool.Put(hb)`) until it is done reading the digest — returning it
+// earlier would let another goroutine mutate the aliased bytes. Shared by the
+// RSA (PKCS#1 v1.5 / PSS) and ECDSA method families so the pooled-hash
+// sequence cannot drift between them.
+func beginHash(pool *sync.Pool, signingString string) (*hasherBuf, []byte) {
+	hb := pool.Get().(*hasherBuf)
+	hb.Reset()
+	hb.Write(stringToBytes(signingString))
+	return hb, hb.Sum(hb.sum[:0])
+}
+
 // hasherEntry wraps a pooled HMAC hasher with its associated key (for identity
 // verification on retrieval) and a reusable Sum output buffer.
 //
@@ -59,6 +73,9 @@ func (h *hmacSigningMethod) getHasher(key []byte) *hasherEntry {
 			return entry
 		}
 		// Key changed: reuse the entry struct for the new hasher + key copy.
+		// The old hasher is simply dropped unreferenced; ZeroBytes scrubs only
+		// the retained key copy (the hmac key pads live inside the discarded
+		// hasher and are released with it).
 		ZeroBytes(entry.key)
 		keyCopy := make([]byte, len(key))
 		copy(keyCopy, key)
@@ -198,8 +215,9 @@ func ClearHMACCaches() {
 	hmacHS512.drainPool()
 }
 
-// drainPool removes all entries from the pool, zeroing key material and resetting
-// hashers before allowing GC to reclaim them.
+// drainPool removes all entries from the pool, zeroing each retained key copy
+// and resetting hashers before GC reclaims them. Reset does not wipe the key
+// pads inside the hmac state; dropping the entry releases that memory.
 func (h *hmacSigningMethod) drainPool() {
 	for {
 		v := h.pool.Get()

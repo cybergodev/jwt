@@ -1,0 +1,24 @@
+goos: windows
+goarch: amd64
+pkg: github.com/cybergodev/jwt
+cpu: Intel(R) Core(TM) Ultra 9 185H
+BenchmarkDifferentSigningMethods/HS256-22         	  534337	      2185 ns/op	     516 B/op	       3 allocs/op
+BenchmarkDifferentSigningMethods/HS256-22         	  548556	      2158 ns/op	     516 B/op	       3 allocs/op
+BenchmarkDifferentSigningMethods/HS256-22         	  581685	      2205 ns/op	     516 B/op	       3 allocs/op
+BenchmarkDifferentSigningMethods/HS256-22         	  566938	      2257 ns/op	     516 B/op	       3 allocs/op
+BenchmarkDifferentSigningMethods/HS256-22         	  516900	      2454 ns/op	     516 B/op	       3 allocs/op
+BenchmarkDifferentSigningMethods/HS256-22         	  520570	      2435 ns/op	     516 B/op	       3 allocs/op
+BenchmarkDifferentSigningMethods/HS384-22         	  356749	      3687 ns/op	     548 B/op	       3 allocs/op
+BenchmarkDifferentSigningMethods/HS384-22         	  336916	      4182 ns/op	     548 B/op	       3 allocs/op
+BenchmarkDifferentSigningMethods/HS384-22         	  307525	      4033 ns/op	     548 B/op	       3 allocs/op
+BenchmarkDifferentSigningMethods/HS384-22         	  252265	      4161 ns/op	     548 B/op	       3 allocs/op
+BenchmarkDifferentSigningMethods/HS384-22         	  295639	      4226 ns/op	     548 B/op	       3 allocs/op
+BenchmarkDifferentSigningMethods/HS384-22         	  306500	      3976 ns/op	     548 B/op	       3 allocs/op
+BenchmarkDifferentSigningMethods/HS512-22         	  279892	      3963 ns/op	     548 B/op	       3 allocs/op
+BenchmarkDifferentSigningMethods/HS512-22         	  277591	      4100 ns/op	     548 B/op	       3 allocs/op
+BenchmarkDifferentSigningMethods/HS512-22         	  331620	      3965 ns/op	     548 B/op	       3 allocs/op
+BenchmarkDifferentSigningMethods/HS512-22         	  329792	      4093 ns/op	     548 B/op	       3 allocs/op
+BenchmarkDifferentSigningMethods/HS512-22         	  308311	      4065 ns/op	     548 B/op	       3 allocs/op
+BenchmarkDifferentSigningMethods/HS512-22         	  346070	      4007 ns/op	     548 B/op	       3 allocs/op
+PASS
+ok  	github.com/cybergodev/jwt	22.522s

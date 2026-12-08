@@ -24,8 +24,8 @@ func getSecretKey() string {
     if key == "" {
         log.Fatal("JWT_SECRET_KEY environment variable is required")
     }
-    if len(key) < 32 {
-        log.Fatal("JWT_SECRET_KEY must be at least 32 bytes")
+    if len(key) < 32 { // 48 for HS384, 64 for HS512 (RFC 7518 §3.0.2)
+        log.Fatal("JWT_SECRET_KEY must be at least 32 bytes for HS256")
     }
     return key
 }
@@ -37,40 +37,56 @@ cfg.SecretKey = "my-secret-key" // Never do this!
 
 ### Key Rotation Strategy
 
+A `*Processor` verifies with its configured key only — a token signed by the
+previous key fails with `ErrInvalidToken`. During a rotation window, keep one
+processor per key and try them in order:
+
 ```go
 type KeyRotator struct {
-    currentKey  string
-    previousKey string
-    mu          sync.RWMutex
+    current  *jwt.Processor // verifies with the new key
+    previous *jwt.Processor // verifies with the old key until it is retired
+    mu       sync.RWMutex
 }
 
-func (r *KeyRotator) Rotate(newKey string) {
+func (r *KeyRotator) Rotate(next *jwt.Processor) {
     r.mu.Lock()
     defer r.mu.Unlock()
-    r.previousKey = r.currentKey
-    r.currentKey = newKey
+    if r.previous != nil {
+        _ = r.previous.Close() // best-effort cleanup
+    }
+    r.previous = r.current
+    r.current = next
 }
 
-func (r *KeyRotator) GetCurrentKey() string {
+// During the rotation window, try the current key, then the previous one.
+func (r *KeyRotator) Validate(token string) (jwt.Claims, error) {
     r.mu.RLock()
     defer r.mu.RUnlock()
-    return r.currentKey
-}
 
-// During rotation, try current key, fall back to previous
-func validateWithRotation(processor *jwt.Processor, rotator *KeyRotator, token string) (jwt.Claims, bool, error) {
-    // Try current key first
-    claims, valid, err := processor.Validate(token)
-    if valid {
-        return claims, valid, nil
+    claims, err := r.current.Parse(token)
+    if err == nil {
+        return claims, nil
     }
 
-    // If validation fails, might be token signed with previous key
-    // Create temporary processor with previous key for migration period
-    // ...
-    return claims, false, err
+    if r.previous != nil {
+        return r.previous.Parse(token) // token signed before rotation
+    }
+    return jwt.Claims{}, err
+}
+
+// EndOfWindow retires the previous processor once all old tokens have expired.
+func (r *KeyRotator) EndOfWindow() {
+    r.mu.Lock()
+    defer r.mu.Unlock()
+    if r.previous != nil {
+        _ = r.previous.Close() // best-effort cleanup
+    }
+    r.previous = nil
 }
 ```
+
+Keep the overlap no longer than the access-token TTL: after it lapses, every
+old token is expired anyway and `EndOfWindow` can drop the previous processor.
 
 ### Token Expiration Guidelines
 
@@ -81,6 +97,11 @@ func validateWithRotation(processor *jwt.Processor, rotator *KeyRotator, token s
 | Password Reset | 15 minutes | 1 hour |
 | Email Verification | 24 hours | 7 days |
 | API Key | Never expires | N/A |
+
+> If an API key is issued as a JWT by this library, enabling
+> `RequireExpiration` means it must carry an `exp` (otherwise
+> `Parse` rejects it with `ErrExpirationRequired`). Prefer a non-JWT
+> credential for that case, or give the token a long but finite TTL.
 
 ```go
 cfg := jwt.DefaultConfig()
@@ -145,7 +166,8 @@ func NewProductionProcessor(secretKey string) (*jwt.Processor, error) {
     cfg.RefreshTokenTTL = 7 * 24 * time.Hour
     cfg.Issuer = "my-app-production"
 
-    // Blacklist settings
+    // Blacklist settings. EnableAutoCleanup is advisory: the built-in store
+    // always auto-cleans; the flag only takes effect with a custom Store.
     cfg.Blacklist = jwt.BlacklistConfig{
         MaxSize:           100000,
         CleanupInterval:   5 * time.Minute,
@@ -230,11 +252,14 @@ func (s *AuthService) CreateSession(userID string) (*Session, error) {
 
 Enable `RotateRefreshTokens` for one-time-use refresh semantics — the
 processor revokes the old refresh token (by its `jti`) before minting the new
-access token, so a presented-and-accepted refresh token can never be replayed:
+access token, so a replayed refresh token is rejected with `ErrTokenRevoked`.
+Note this blocks serial replay; two *racing* `Refresh` calls can both pass
+validation before either revocation lands (see [BLACKLIST.md](BLACKLIST.md)
+for the concurrency caveat and a Redis `SET NX` recipe that closes it):
 
 ```go
 cfg := jwt.DefaultConfig()
-cfg.SecretKey = os.Getenv("JWT_SECRET")
+cfg.SecretKey = os.Getenv("JWT_SECRET_KEY")
 cfg.RotateRefreshTokens = true // fail-closed: revoke old token before minting
 processor, err := jwt.New(cfg)
 
@@ -282,7 +307,7 @@ func (s *AuthService) Logout(tokenString string) error {
 
 ```go
 func (h *Handler) handleTokenValidation(token string) (*jwt.Claims, error) {
-    claims, valid, err := h.processor.Validate(token)
+    claims, err := h.processor.Parse(token)
 
     if err != nil {
         switch {
@@ -312,7 +337,7 @@ func (h *Handler) handleTokenValidation(token string) (*jwt.Claims, error) {
 
         case errors.Is(err, jwt.ErrTokenInvalidIssuer):
             // Potential security issue
-            h.logger.Warn("invalid issuer in token", "token", token[:20])
+            h.logger.Warn("invalid issuer in token")
             return nil, &APIError{
                 Code:    "INVALID_TOKEN",
                 Message: "Invalid token",
@@ -345,14 +370,6 @@ func (h *Handler) handleTokenValidation(token string) (*jwt.Claims, error) {
         }
     }
 
-    if !valid {
-        return nil, &APIError{
-            Code:    "INVALID_TOKEN",
-            Message: "Token validation failed",
-            Status:  http.StatusUnauthorized,
-        }
-    }
-
     return &claims, nil
 }
 ```
@@ -361,20 +378,26 @@ func (h *Handler) handleTokenValidation(token string) (*jwt.Claims, error) {
 
 ```go
 func (h *Handler) validateToken(token string) (*jwt.Claims, error) {
-    claims, valid, err := h.processor.Validate(token)
+    claims, err := h.processor.Parse(token)
 
     if err != nil {
+        // On failure Parse returns zero-value claims, so extract the token's
+        // context with ParseUnverified for logging only (never for authz
+        // decisions — the claims are not verified).
+        var rejected jwt.Claims
+        _ = h.processor.ParseUnverified(token, &rejected) // best-effort context
+
         // Log security-relevant events
         switch {
         case errors.Is(err, jwt.ErrTokenRevoked):
             h.logger.Warn("revoked token used",
-                "user_id", claims.UserID,
-                "token_id", claims.ID,
+                "user_id", rejected.UserID,
+                "token_id", rejected.ID,
             )
 
         case errors.Is(err, jwt.ErrTokenInvalidIssuer):
             h.logger.Warn("invalid issuer claim",
-                "issuer", claims.Issuer,
+                "issuer", rejected.Issuer,
                 "expected", h.cfg.Issuer,
             )
         }
@@ -526,15 +549,15 @@ func (m *MetricsMiddleware) Create(claims jwt.CustomClaims) (string, error) {
     return token, err
 }
 
-func (m *MetricsMiddleware) Validate(token string) (jwt.Claims, bool, error) {
-    claims, valid, err := m.processor.Validate(token)
+func (m *MetricsMiddleware) Validate(token string) (jwt.Claims, error) {
+    claims, err := m.processor.Parse(token)
     m.tokensValidated.Inc()
 
     if err != nil {
         m.validationErrors.WithLabelValues(err.Error()).Inc()
     }
 
-    return claims, valid, err
+    return claims, err
 }
 ```
 
@@ -546,27 +569,25 @@ type LoggingMiddleware struct {
     logger    *slog.Logger
 }
 
-func (m *LoggingMiddleware) Validate(token string) (jwt.Claims, bool, error) {
+func (m *LoggingMiddleware) Validate(token string) (jwt.Claims, error) {
     start := time.Now()
-    claims, valid, err := m.processor.Validate(token)
+    claims, err := m.processor.Parse(token)
     duration := time.Since(start)
 
     // Log validation event
     if err != nil {
         m.logger.Warn("token validation failed",
-            "valid", valid,
             "duration_ms", duration.Milliseconds(),
             "error", err,
         )
     } else {
         m.logger.Info("token validated",
             "user_id", claims.UserID,
-            "valid", valid,
             "duration_ms", duration.Milliseconds(),
         )
     }
 
-    return claims, valid, err
+    return claims, err
 }
 ```
 
@@ -576,7 +597,7 @@ func (m *LoggingMiddleware) Validate(token string) (jwt.Claims, bool, error) {
 
 ### Security Checklist
 - [ ] Secret key loaded from environment variable
-- [ ] Secret key is at least 32 bytes
+- [ ] Secret key length matches the method: 32/48/64 bytes for HS256/HS384/HS512 (RFC 7518 §3.0.2)
 - [ ] Access token TTL ≤ 15 minutes
 - [ ] Algorithm explicitly configured
 - [ ] Rate limiting enabled in production

@@ -12,7 +12,7 @@ import (
 //
 // Run a long session with, e.g.:
 //
-//	go test . -run=^$ -fuzz=FuzzValidate -fuzztime=30s
+//	go test . -run=^$ -fuzz=FuzzParse -fuzztime=30s
 
 // newFuzzProcessor builds a Processor with a fixed strong HMAC key for fuzzing.
 func newFuzzProcessor(tb testing.TB) *jwt.Processor {
@@ -43,10 +43,10 @@ func FuzzParseUnverified(f *testing.F) {
 	})
 }
 
-// FuzzValidate drives the full validated path (parse, signature verify,
+// FuzzParse drives the full validated path (parse, signature verify,
 // registered-claims checks, blacklist, claims validation) with arbitrary input.
 // It must never panic.
-func FuzzValidate(f *testing.F) {
+func FuzzParse(f *testing.F) {
 	p := newFuzzProcessor(f)
 	defer func() { _ = p.Close() }() // best-effort cleanup
 
@@ -54,7 +54,7 @@ func FuzzValidate(f *testing.F) {
 		f.Add(s)
 	}
 	f.Fuzz(func(t *testing.T, token string) {
-		_, _, _ = p.Validate(token) // must not panic
+		_, _ = p.Parse(token) // must not panic
 	})
 }
 

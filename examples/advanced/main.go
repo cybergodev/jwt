@@ -125,9 +125,10 @@ func blacklistExample(secretKey string) {
 		log.Fatalf("Failed to revoke token: %v", err)
 	}
 
-	// Verify revoked token is rejected
+	// Verify the revocation status and that the revoked token is rejected
+	revokedAfter, _ := processor.IsRevoked(token)
 	_, err = processor.Parse(token)
-	fmt.Printf("Revoked after: %v (rejected: %v)\n", true, errors.Is(err, jwt.ErrTokenRevoked))
+	fmt.Printf("Revoked after: %v (rejected: %v)\n", revokedAfter, errors.Is(err, jwt.ErrTokenRevoked))
 }
 
 // productionConfigExample demonstrates a production-ready configuration.

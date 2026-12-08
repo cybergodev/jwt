@@ -68,20 +68,20 @@ func defaultProcessorExample(secretKey string) {
 }
 
 func customProcessorExample(secretKey string) {
-	cfg := jwt.Config{
-		SecretKey:       secretKey,
-		AccessTokenTTL:  30 * time.Minute,
-		RefreshTokenTTL: 24 * time.Hour,
-		Issuer:          "my-application-v1",
-		SigningMethod:   jwt.SigningMethodHS512,
-		Blacklist: jwt.BlacklistConfig{
-			MaxSize:         50000,
-			CleanupInterval: 10 * time.Minute,
-		},
-		EnableRateLimit: true,
-		RateLimitRate:   50,
-		RateLimitWindow: time.Minute,
+	// Start from DefaultConfig and override only what differs from the defaults.
+	cfg := jwt.DefaultConfig()
+	cfg.SecretKey = secretKey
+	cfg.AccessTokenTTL = 30 * time.Minute
+	cfg.RefreshTokenTTL = 24 * time.Hour
+	cfg.Issuer = "my-application-v1"
+	cfg.SigningMethod = jwt.SigningMethodHS512
+	cfg.Blacklist = jwt.BlacklistConfig{
+		MaxSize:         50000,
+		CleanupInterval: 10 * time.Minute,
 	}
+	cfg.EnableRateLimit = true
+	cfg.RateLimitRate = 50
+	cfg.RateLimitWindow = time.Minute
 
 	processor, err := jwt.New(cfg)
 	if err != nil {

@@ -35,8 +35,8 @@ func Example() {
 		return
 	}
 
-	claims, valid, err := p.Validate(token)
-	if err != nil || !valid {
+	claims, err := p.Parse(token)
+	if err != nil {
 		fmt.Println("invalid token")
 		return
 	}
@@ -97,8 +97,8 @@ func ExampleProcessor_Create() {
 		return
 	}
 
-	claims, valid, err := p.Validate(token)
-	if err != nil || !valid {
+	claims, err := p.Parse(token)
+	if err != nil {
 		fmt.Println("invalid token")
 		return
 	}
@@ -132,44 +132,14 @@ func ExampleProcessor_CreateRefresh() {
 		return
 	}
 
-	claims, valid, err := p.Validate(accessToken)
-	if err != nil || !valid {
+	claims, err := p.Parse(accessToken)
+	if err != nil {
 		fmt.Println("invalid token")
 		return
 	}
 
 	fmt.Println(claims.UserID)
 	// Output: user123
-}
-
-// ExampleProcessor_ValidateInto parses a token into a custom claims type that
-// implements CustomClaims.
-func ExampleProcessor_ValidateInto() {
-	cfg := jwt.DefaultConfig()
-	cfg.SecretKey = exampleSecret
-
-	p, err := jwt.New(cfg)
-	if err != nil {
-		fmt.Println(err)
-		return
-	}
-	defer func() { _ = p.Close() }() // best-effort cleanup
-
-	token, err := p.Create(&exampleClaims{UserID: "user123", Role: "admin"})
-	if err != nil {
-		fmt.Println(err)
-		return
-	}
-
-	result, valid, err := p.ValidateInto(token, &exampleClaims{})
-	if err != nil || !valid {
-		fmt.Println("invalid token")
-		return
-	}
-
-	parsed := result.(*exampleClaims)
-	fmt.Println(parsed.UserID, parsed.Role)
-	// Output: user123 admin
 }
 
 // ExampleProcessor_Revoke revokes a token and shows that subsequent validation
@@ -192,9 +162,9 @@ func ExampleProcessor_Revoke() {
 		return
 	}
 
-	_, valid, _ := p.Validate(token)
-	fmt.Println(valid)
-	// Output: false
+	_, err = p.Parse(token)
+	fmt.Println(err != nil)
+	// Output: true
 }
 
 // ExampleProcessor_Refresh demonstrates one-time-use refresh rotation: with
@@ -250,8 +220,8 @@ func ExampleProcessor_asymmetricSigning() {
 		return
 	}
 
-	claims, valid, err := p.Validate(token)
-	if err != nil || !valid {
+	claims, err := p.Parse(token)
+	if err != nil {
 		fmt.Println("invalid token")
 		return
 	}
@@ -260,8 +230,7 @@ func ExampleProcessor_asymmetricSigning() {
 	// Output: alice
 }
 
-// ExampleProcessor_Parse verifies a token and extracts its claims. It is the
-// error-only replacement for the deprecated Validate.
+// ExampleProcessor_Parse verifies a token and extracts its claims.
 func ExampleProcessor_Parse() {
 	cfg := jwt.DefaultConfig()
 	cfg.SecretKey = exampleSecret
@@ -289,8 +258,8 @@ func ExampleProcessor_Parse() {
 	// Output: user123
 }
 
-// ExampleProcessor_ParseInto parses a token into a custom claims type. It is
-// the error-only replacement for the deprecated ValidateInto.
+// ExampleProcessor_ParseInto parses a token into a custom claims type that
+// implements CustomClaims.
 func ExampleProcessor_ParseInto() {
 	cfg := jwt.DefaultConfig()
 	cfg.SecretKey = exampleSecret

@@ -1,7 +1,9 @@
 package jwt
 
 import (
+	"errors"
 	"fmt"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -10,7 +12,32 @@ import (
 
 // RateLimiter unit, eviction, overflow, and concurrency tests, consolidated
 // from coverage_test.go, resource_leak_test.go, concurrent_test.go, and the
-// former ratelimit_overflow_test.go / ratelimit_batch_test.go.
+// former ratelimit_overflow_test.go / ratelimit_batch_test.go. The white-box
+// helpers and sharded-layout test of the former ratelimit_shardwhitebox_test.go
+// also live here (the pre04r A/B build harness was removed with the pre-sharding
+// limiter).
+
+// totalBuckets reports the total bucket count across all shards (white-box:
+// the bucket map is not otherwise observable through the public API).
+func totalBuckets(rl *RateLimiter) int {
+	total := 0
+	for i := range rl.shards {
+		sh := &rl.shards[i]
+		sh.mu.Lock()
+		total += len(sh.buckets)
+		sh.mu.Unlock()
+	}
+	return total
+}
+
+// rawBucket returns the bucket for key (nil if absent), reaching into the
+// shard map directly for tests that must inspect refill bookkeeping.
+func rawBucket(rl *RateLimiter, key string) *bucket {
+	sh := &rl.shards[rlShardIndex(key)]
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
+	return sh.buckets[key]
+}
 
 func TestRateLimiterBasic(t *testing.T) {
 	t.Run("Allow", func(t *testing.T) {
@@ -83,8 +110,10 @@ func TestRateLimiterBasic(t *testing.T) {
 	})
 
 	t.Run("TokenRefill", func(t *testing.T) {
+		now := time.Now()
 		rl := NewRateLimiter(10, 100*time.Millisecond)
 		defer rl.Close()
+		rl.nowFunc = func() time.Time { return now } // deterministic refill clock
 
 		for range 10 {
 			rl.Allow("key")
@@ -92,7 +121,7 @@ func TestRateLimiterBasic(t *testing.T) {
 		if rl.Allow("key") {
 			t.Error("Should be rate limited")
 		}
-		time.Sleep(150 * time.Millisecond)
+		now = now.Add(150 * time.Millisecond)
 		if !rl.Allow("key") {
 			t.Error("Should have tokens after refill")
 		}
@@ -115,19 +144,14 @@ func TestRateLimiterBasic(t *testing.T) {
 		rl := NewRateLimiter(10, time.Second)
 		defer rl.Close()
 
-		rl.mu.Lock()
-		rl.maxBuckets = 5
-		rl.mu.Unlock()
+		rl.MaxKeys = 5
 
 		for i := range 6 {
 			rl.Allow(fmt.Sprintf("key-%d", i))
 			time.Sleep(time.Millisecond)
 		}
 
-		rl.mu.Lock()
-		size := len(rl.buckets)
-		rl.mu.Unlock()
-		if size > 5 {
+		if size := totalBuckets(rl); size > 5 {
 			t.Errorf("Expected max 5 buckets, got %d", size)
 		}
 	})
@@ -145,7 +169,7 @@ func TestRateLimiterBasic(t *testing.T) {
 // evicted when the rate limiter reaches max capacity.
 func TestRateLimiterExpiredBucketEviction(t *testing.T) {
 	rl := NewRateLimiter(100, time.Second)
-	rl.maxBuckets = 10
+	rl.MaxKeys = 10
 	defer rl.Close()
 
 	// Use injectable clock for deterministic time control
@@ -160,8 +184,8 @@ func TestRateLimiterExpiredBucketEviction(t *testing.T) {
 		}
 	}
 
-	if len(rl.buckets) != 10 {
-		t.Fatalf("Expected 10 buckets, got %d", len(rl.buckets))
+	if got := totalBuckets(rl); got != 10 {
+		t.Fatalf("Expected 10 buckets, got %d", got)
 	}
 
 	// Advance time past the stale threshold (2x window = 2 seconds)
@@ -173,9 +197,7 @@ func TestRateLimiterExpiredBucketEviction(t *testing.T) {
 	}
 
 	// Old buckets should have been evicted; only the new one should remain
-	rl.mu.Lock()
-	count := len(rl.buckets)
-	rl.mu.Unlock()
+	count := totalBuckets(rl)
 
 	if count > 1 {
 		t.Errorf("Expected at most 1 bucket after stale eviction, got %d", count)
@@ -186,7 +208,7 @@ func TestRateLimiterExpiredBucketEviction(t *testing.T) {
 // buckets are not evicted while the map is below max capacity.
 func TestRateLimiterStaleBucketsNotCleanedBelowCapacity(t *testing.T) {
 	rl := NewRateLimiter(100, time.Second)
-	rl.maxBuckets = 100 // High limit, won't trigger capacity eviction
+	rl.MaxKeys = 100 // High limit, won't trigger capacity eviction
 	defer rl.Close()
 
 	now := time.Now()
@@ -196,8 +218,8 @@ func TestRateLimiterStaleBucketsNotCleanedBelowCapacity(t *testing.T) {
 	rl.Allow("user-a")
 	rl.Allow("user-b")
 
-	if len(rl.buckets) != 2 {
-		t.Fatalf("Expected 2 buckets, got %d", len(rl.buckets))
+	if got := totalBuckets(rl); got != 2 {
+		t.Fatalf("Expected 2 buckets, got %d", got)
 	}
 
 	// Advance time but don't trigger capacity eviction
@@ -206,9 +228,7 @@ func TestRateLimiterStaleBucketsNotCleanedBelowCapacity(t *testing.T) {
 	// Stale buckets remain because capacity isn't reached
 	rl.Allow("user-c")
 
-	rl.mu.Lock()
-	count := len(rl.buckets)
-	rl.mu.Unlock()
+	count := totalBuckets(rl)
 
 	// user-a and user-b are stale but not evicted since capacity was never hit.
 	// user-c is new. All 3 should exist.
@@ -246,7 +266,7 @@ func TestAllowNRefillOverflow(t *testing.T) {
 	// The residual-time update must stay exact: tokensToAdd*window ≈ 1.7e19
 	// exceeds MaxInt64, and the int64 form of the computation wrapped negative
 	// and moved lastRefill backwards (observed as a past timestamp).
-	if got := rl.buckets[key].lastRefill; got != now.UnixNano() {
+	if got := rawBucket(rl, key).lastRefill; got != now.UnixNano() {
 		t.Fatalf("lastRefill = %d, want %d (residual time corrupted)", got, now.UnixNano())
 	}
 }
@@ -257,7 +277,7 @@ func TestAllowNRefillOverflow(t *testing.T) {
 // This is the regression guard for the O(n)->amortized-O(log n) eviction fix.
 func TestRateLimiterBatchEvictionAtCapacity(t *testing.T) {
 	rl := NewRateLimiter(1000, time.Minute)
-	rl.maxBuckets = 100
+	rl.MaxKeys = 100
 	// Monotonic, distinct clock so lastRefill values are strictly increasing:
 	// the oldest buckets are unambiguously the earliest inserted.
 	var tick int64
@@ -267,45 +287,127 @@ func TestRateLimiterBatchEvictionAtCapacity(t *testing.T) {
 	}
 	defer rl.Close()
 
-	for i := range rl.maxBuckets {
+	for i := range rl.MaxKeys {
 		if !rl.Allow(fmt.Sprintf("u%d", i)) {
 			t.Fatalf("Allow(u%d) failed during fill", i)
 		}
 	}
-	if got := len(rl.buckets); got != rl.maxBuckets {
-		t.Fatalf("after fill: got %d buckets, want %d", got, rl.maxBuckets)
+	if got := totalBuckets(rl); got != rl.MaxKeys {
+		t.Fatalf("after fill: got %d buckets, want %d", got, rl.MaxKeys)
 	}
 
-	// One more distinct key triggers eviction. maxBuckets/10 == 10, so the 10
+	// One more distinct key triggers eviction. MaxKeys/10 == 10, so the 10
 	// oldest buckets go in a single pass, then the new one is inserted: 100-10+1.
 	if !rl.Allow("overflow") {
 		t.Fatal("Allow(overflow) should succeed after batch eviction")
 	}
-	if got, want := len(rl.buckets), rl.maxBuckets-10+1; got != want {
+	if got, want := totalBuckets(rl), rl.MaxKeys-10+1; got != want {
 		t.Errorf("after overflow: got %d buckets, want %d (batch should evict 10)", got, want)
 	}
 
-	// Sustained over-capacity traffic must keep the map bounded at maxBuckets.
+	// Sustained over-capacity traffic must keep the map bounded at MaxKeys.
 	for i := range 5000 {
 		if !rl.Allow(fmt.Sprintf("v%d", i)) {
 			t.Fatalf("Allow(v%d) failed under sustained load", i)
 		}
-		if got := len(rl.buckets); got > rl.maxBuckets {
-			t.Fatalf("map exceeded maxBuckets: got %d > %d", got, rl.maxBuckets)
+		if got := totalBuckets(rl); got > rl.MaxKeys {
+			t.Fatalf("map exceeded MaxKeys: got %d > %d", got, rl.MaxKeys)
 		}
+	}
+}
+
+// TestRateLimiterBounded pins the eviction cap under sustained distinct-key
+// pressure: the bucket map must never exceed the effective key capacity.
+func TestRateLimiterBounded(t *testing.T) {
+	rl := NewRateLimiter(10, time.Minute)
+	defer rl.Close()
+	for i := range 50000 {
+		rl.Allow(strconv.Itoa(i))
+	}
+	if n := totalBuckets(rl); n > defaultMaxKeys {
+		t.Fatalf("rate limiter unbounded: %d buckets > %d", n, defaultMaxKeys)
+	}
+}
+
+// TestRateLimiterMaxKeysOverride pins the MaxKeys field: an explicitly set
+// capacity overrides defaultMaxKeys for both the cap and the batch size.
+func TestRateLimiterMaxKeysOverride(t *testing.T) {
+	rl := NewRateLimiter(10, time.Minute)
+	defer rl.Close()
+	rl.MaxKeys = 50
+	for i := range 5000 {
+		rl.Allow(strconv.Itoa(i))
+	}
+	if n := totalBuckets(rl); n > 50 {
+		t.Fatalf("MaxKeys override ignored: %d buckets > 50", n)
+	}
+}
+
+// TestRateLimiterEvictScratchReuse is the white-box twin of the batch-eviction
+// tests above: the sort scratch grown by the first eviction batch is reused by
+// later batches (capacity never regrows) and holds the buckets present at
+// eviction time; Close clears it. Uses a monotonic clock so oldest-victim
+// order is insertion order.
+func TestRateLimiterEvictScratchReuse(t *testing.T) {
+	rl := NewRateLimiter(10, time.Minute)
+	rl.MaxKeys = 10
+	var tick int64
+	rl.nowFunc = func() time.Time {
+		tick++
+		return time.Unix(0, tick).UTC()
+	}
+
+	for i := range 10 {
+		if !rl.Allow(fmt.Sprintf("u%d", i)) {
+			t.Fatalf("fill Allow(u%d) denied", i)
+		}
+	}
+	if got := totalBuckets(rl); got != 10 {
+		t.Fatalf("after fill: %d buckets, want 10", got)
+	}
+
+	// First overflow grows the scratch to full capacity and evicts u0.
+	if !rl.Allow("x0") {
+		t.Fatal("first overflow Allow denied")
+	}
+	if got := totalBuckets(rl); got != 10 {
+		t.Fatalf("after first eviction: %d buckets, want 10", got)
+	}
+	if rawBucket(rl, "u0") != nil {
+		t.Fatal("oldest bucket u0 must be evicted first")
+	}
+	scratchCap := cap(rl.evictScratch)
+	if scratchCap < 10 {
+		t.Fatalf("evictScratch capacity = %d, want >= 10 (grown to size)", scratchCap)
+	}
+
+	// Two more batches must reuse the slice, not regrow it.
+	if !rl.Allow("x1") || !rl.Allow("x2") {
+		t.Fatal("overflow Allows denied")
+	}
+	if got := cap(rl.evictScratch); got != scratchCap {
+		t.Errorf("evictScratch capacity regrew across batches: %d -> %d", scratchCap, got)
+	}
+	if got := len(rl.evictScratch); got != 10 {
+		t.Errorf("evictScratch length = %d, want 10 (snapshot of all buckets)", got)
+	}
+
+	rl.Close()
+	if rl.evictScratch != nil {
+		t.Error("Close must clear evictScratch")
 	}
 }
 
 // BenchmarkRateLimiterAtCapacity measures Allow() cost for distinct keys while
 // the bucket map is at capacity — the eviction hot path. Before the batch fix
 // this was O(n) per insert (full-map scan each time); it is now amortized
-// O(log n) (one scan per ~maxBuckets/10 inserts). Allocs/op is the deterministic
+// O(log n) (one scan per ~MaxKeys/10 inserts). Allocs/op is the deterministic
 // signal; ns/op varies with thermal throttling (see benchmark-thermal-variance).
 func BenchmarkRateLimiterAtCapacity(b *testing.B) {
 	rl := NewRateLimiter(1000, time.Minute)
-	rl.maxBuckets = 10000
+	rl.MaxKeys = 10000
 	defer rl.Close()
-	for i := range rl.maxBuckets {
+	for i := range rl.MaxKeys {
 		rl.Allow(fmt.Sprintf("seed-%d", i))
 	}
 	b.ResetTimer()
@@ -466,4 +568,319 @@ func TestRateLimiterConcurrentClose(t *testing.T) {
 
 		wg.Wait()
 	}
+}
+
+// =============================================================================
+// Processor integration
+// =============================================================================
+
+// TestProcessorRateLimiting covers rate limiting wired through Config, both
+// with the built-in limiter (EnableRateLimit) and a custom RateLimiter
+// injected via Config.RateLimiter.
+func TestProcessorRateLimiting(t *testing.T) {
+	tests := []struct {
+		name  string
+		setup func(t *testing.T) (*Processor, func())
+	}{
+		{
+			name: "built-in limiter",
+			setup: func(t *testing.T) (*Processor, func()) {
+				p := newTestProcessorWithConfig(t, func(c *Config) {
+					c.EnableRateLimit = true
+					c.RateLimitRate = 5
+					c.RateLimitWindow = time.Minute
+				})
+				return p, func() { _ = p.Close() }
+			},
+		},
+		{
+			name: "custom limiter",
+			setup: func(t *testing.T) (*Processor, func()) {
+				rl := NewRateLimiter(5, time.Minute)
+				p := newTestProcessorWithConfig(t, func(c *Config) {
+					c.RateLimiter = rl
+				})
+				return p, func() { _ = p.Close(); rl.Close() }
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			processor, cleanup := tt.setup(t)
+			defer cleanup()
+
+			// Rate-limit key falls back to UserID when Subject is empty.
+			claims := Claims{UserID: "rl-user", Username: "test"}
+
+			for range 5 {
+				if _, err := processor.Create(&claims); err != nil {
+					t.Fatalf("Should succeed within rate limit: %v", err)
+				}
+			}
+			if _, err := processor.Create(&claims); err == nil {
+				t.Error("Expected rate limit error after exhausting allowance")
+			}
+		})
+	}
+}
+
+// TestRateLimitKeyer covers the RateLimitKeyer fallback: a custom claims type
+// that implements neither RateLimitKeyer nor carries a Subject disables rate
+// limiting for its requests entirely.
+func TestRateLimitKeyer(t *testing.T) {
+	p := newTestProcessorWithConfig(t, func(c *Config) {
+		c.EnableRateLimit = true
+		c.RateLimitRate = 3
+		c.RateLimitWindow = time.Minute
+	})
+	defer func() { _ = p.Close() }() // best-effort cleanup
+
+	// TestCustomClaims doesn't implement RateLimitKeyer, so rate limiting
+	// should be skipped (no Subject set)
+	claims := &TestCustomClaims{UserID: "rlk-user", Email: "rlk@example.com"}
+	for range 10 {
+		if _, err := p.Create(claims); err != nil {
+			t.Fatalf("Should not be rate limited without rate limit key: %v", err)
+		}
+	}
+}
+
+// --- Boundary additions: key resolution, provider contract, injected clock ---
+
+// keyerClaims implements RateLimitKeyer to prove the keyer branch is wired.
+type keyerClaims struct {
+	TestCustomClaims
+}
+
+func (c *keyerClaims) RateLimitKey() string { return c.UserID }
+
+// TestRateLimitKeyResolution covers rateLimitKeyFor's resolution order:
+// Subject wins, then *Claims UserID, then *Claims Username, then
+// RateLimitKeyer, else empty.
+func TestRateLimitKeyResolution(t *testing.T) {
+	subjectRC := RegisteredClaims{Subject: "sub-1"}
+	if got := rateLimitKeyFor(&Claims{}, &subjectRC); got != "sub-1" {
+		t.Errorf("subject key = %q, want sub-1", got)
+	}
+	if got := rateLimitKeyFor(&Claims{UserID: "u9"}, &RegisteredClaims{}); got != "u9" {
+		t.Errorf("UserID fallback = %q, want u9", got)
+	}
+	// Username fallback closes the per-subject limiter bypass for
+	// username-only claims: Claims.Validate accepts them, so the key must
+	// resolve instead of disabling rate limiting.
+	if got := rateLimitKeyFor(&Claims{Username: "n9"}, &RegisteredClaims{}); got != "n9" {
+		t.Errorf("Username fallback = %q, want n9", got)
+	}
+	if got := rateLimitKeyFor(&Claims{UserID: "u9", Username: "n9"}, &RegisteredClaims{}); got != "u9" {
+		t.Errorf("UserID must outrank Username = %q, want u9", got)
+	}
+	keyed := &keyerClaims{TestCustomClaims: TestCustomClaims{UserID: "k1"}}
+	if got := rateLimitKeyFor(keyed, &RegisteredClaims{}); got != "k1" {
+		t.Errorf("RateLimitKeyer key = %q, want k1", got)
+	}
+	if got := rateLimitKeyFor(&TestCustomClaims{UserID: "ignored"}, &RegisteredClaims{}); got != "" {
+		t.Errorf("non-keyer custom claims = %q, want empty", got)
+	}
+	if got := rateLimitKeyFor(&Claims{}, &RegisteredClaims{}); got != "" {
+		t.Errorf("empty claims = %q, want empty", got)
+	}
+}
+
+// TestRateLimitUsernameOnlyClaimsLimited proves the username-only bypass is
+// closed end to end: claims with an empty UserID (but a valid Username, the
+// shape Claims.Validate accepts) share one per-subject bucket and are limited
+// by it, and distinct usernames get distinct buckets.
+func TestRateLimitUsernameOnlyClaimsLimited(t *testing.T) {
+	p := newTestProcessorWithConfig(t, func(c *Config) {
+		c.EnableRateLimit = true
+		c.RateLimitRate = 2
+		c.RateLimitWindow = time.Minute
+	})
+	defer func() { _ = p.Close() }() // best-effort cleanup
+
+	for range 2 {
+		if _, err := p.Create(&Claims{Username: "named"}); err != nil {
+			t.Fatalf("Create within limit err = %v", err)
+		}
+	}
+	if _, err := p.Create(&Claims{Username: "named"}); !errors.Is(err, ErrRateLimitExceeded) {
+		t.Errorf("third username-only Create must be limited, err = %v", err)
+	}
+	// A different username is a different bucket.
+	if _, err := p.Create(&Claims{Username: "other"}); err != nil {
+		t.Errorf("distinct username must get its own bucket, err = %v", err)
+	}
+}
+
+// TestRateLimitKeyerKeysLimiting proves the keyer branch end to end: requests
+// whose key comes from RateLimitKey() share one bucket and are limited by it.
+func TestRateLimitKeyerKeysLimiting(t *testing.T) {
+	p := newTestProcessorWithConfig(t, func(c *Config) {
+		c.EnableRateLimit = true
+		c.RateLimitRate = 2
+		c.RateLimitWindow = time.Minute
+	})
+	defer func() { _ = p.Close() }() // best-effort cleanup
+
+	for range 2 {
+		if _, err := p.Create(&keyerClaims{TestCustomClaims: TestCustomClaims{UserID: "keyed", Email: "keyed@example.com"}}); err != nil {
+			t.Fatalf("Create within limit err = %v", err)
+		}
+	}
+	if _, err := p.Create(&keyerClaims{TestCustomClaims: TestCustomClaims{UserID: "keyed", Email: "keyed@example.com"}}); !errors.Is(err, ErrRateLimitExceeded) {
+		t.Errorf("third request via the same keyer key must be limited, err = %v", err)
+	}
+}
+
+// fakeRateLimiter is a RateLimitProvider fake for the injection contract.
+type fakeRateLimiter struct {
+	allow  bool
+	closed bool
+}
+
+func (f *fakeRateLimiter) Allow(string) bool { return f.allow }
+func (f *fakeRateLimiter) Reset(string)      {}
+func (f *fakeRateLimiter) Close()            { f.closed = true }
+
+// TestRateLimitProviderFakeInjectable proves the RateLimitProvider contract:
+// a custom limiter's Allow gates Create, and Processor.Close invokes the
+// limiter's Close.
+func TestRateLimitProviderFakeInjectable(t *testing.T) {
+	rl := &fakeRateLimiter{allow: true}
+	p := newTestProcessorWithConfig(t, func(c *Config) { c.RateLimiter = rl })
+
+	if _, err := p.Create(&Claims{UserID: "fake"}); err != nil {
+		t.Fatalf("Create with allowing fake limiter err = %v", err)
+	}
+
+	rl.allow = false
+	if _, err := p.Create(&Claims{UserID: "fake"}); !errors.Is(err, ErrRateLimitExceeded) {
+		t.Errorf("denying limiter must surface ErrRateLimitExceeded, err = %v", err)
+	}
+
+	_ = p.Close()
+	if !rl.closed {
+		t.Error("Processor.Close must invoke the injected limiter's Close")
+	}
+}
+
+// TestBuiltInRateLimiterFollowsConfigClock proves Config.Clock reaches the
+// built-in limiter's refill clock: the window is measured by the injected
+// clock, so refill is deterministic.
+func TestBuiltInRateLimiterFollowsConfigClock(t *testing.T) {
+	clock := &testClock{t: time.Unix(1_700_000_000, 0)}
+	p := newTestProcessorWithConfig(t, func(c *Config) {
+		c.EnableRateLimit = true
+		c.RateLimitRate = 1
+		c.RateLimitWindow = time.Hour
+		c.Clock = clock
+	})
+	defer func() { _ = p.Close() }() // best-effort cleanup
+
+	claims := Claims{UserID: "clocked"}
+	if _, err := p.Create(&claims); err != nil {
+		t.Fatalf("first Create err = %v", err)
+	}
+	if _, err := p.Create(&claims); !errors.Is(err, ErrRateLimitExceeded) {
+		t.Errorf("second Create must be limited, err = %v", err)
+	}
+	clock.Advance(time.Hour)
+	if _, err := p.Create(&claims); err != nil {
+		t.Errorf("refill must follow the injected clock, err = %v", err)
+	}
+}
+
+// TestGlobalRateLimiterFollowsConfigClock proves Config.Clock also reaches the
+// global bucket's refill clock (the subject-limiter twin is above): with the
+// subject limiter disabled, only the global bucket gates Create, and its
+// window is measured by the injected clock.
+func TestGlobalRateLimiterFollowsConfigClock(t *testing.T) {
+	clock := &testClock{t: time.Unix(1_700_000_000, 0)}
+	p := newTestProcessorWithConfig(t, func(c *Config) {
+		c.EnableGlobalRateLimit = true
+		c.GlobalRateLimitRate = 1
+		c.GlobalRateLimitWindow = time.Hour
+		c.Clock = clock
+	})
+	defer func() { _ = p.Close() }() // best-effort cleanup
+
+	claims := Claims{UserID: "global-clocked"}
+	if _, err := p.Create(&claims); err != nil {
+		t.Fatalf("first Create err = %v", err)
+	}
+	if _, err := p.Create(&claims); !errors.Is(err, ErrRateLimitExceeded) {
+		t.Errorf("second Create must be limited by the global bucket, err = %v", err)
+	}
+	clock.Advance(time.Hour)
+	if _, err := p.Create(&claims); err != nil {
+		t.Errorf("global refill must follow the injected clock, err = %v", err)
+	}
+}
+
+// TestRateLimiterClosedColdPaths extends the closed-operations coverage to
+// the paths a fresh key takes after Close: cold Allow denies without
+// touching the (cleared) shard maps, and Reset on a closed limiter is a
+// documented no-op rather than a panic.
+func TestRateLimiterClosedColdPaths(t *testing.T) {
+	rl := NewRateLimiter(10, time.Second)
+	rl.Allow("existing")
+	rl.Close()
+
+	if rl.Allow("existing") {
+		t.Error("hot path: Allow must deny after Close")
+	}
+	if rl.Allow("fresh-key") {
+		t.Error("cold path: Allow must deny a fresh key after Close")
+	}
+	if got := totalBuckets(rl); got != 0 {
+		t.Errorf("closed limiter must hold no buckets, got %d", got)
+	}
+
+	rl.Reset("existing")  // no-op on a closed limiter
+	rl.Reset("fresh-key") // must not resurrect a bucket
+	if got := totalBuckets(rl); got != 0 {
+		t.Errorf("Reset after Close must not resurrect buckets, got %d", got)
+	}
+}
+
+// BenchmarkRateLimiterConcurrentDistinctKeys measures parallel Allow() cost
+// for distinct keys — the cold-insert path under contention, the shape
+// rate-limited multi-tenant traffic actually has. This is the benchmark the
+// shard split targets: the single-mutex limiter serialized every Allow on one
+// lock, the sharded limiter serializes per shard.
+func BenchmarkRateLimiterConcurrentDistinctKeys(b *testing.B) {
+	rl := NewRateLimiter(1_000_000, time.Minute)
+	rl.MaxKeys = 1_000_000
+	defer rl.Close()
+
+	var seq atomic.Int64
+	b.ReportAllocs()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			key := fmt.Sprintf("k-%d", seq.Add(1))
+			if !rl.Allow(key) {
+				b.Fatalf("Allow(%q) denied", key)
+			}
+		}
+	})
+}
+
+// BenchmarkRateLimiterConcurrentHotKeys measures parallel Allow() cost when
+// all workers hammer a small shared key set — the per-shard mutex contention
+// ceiling for hot traffic.
+func BenchmarkRateLimiterConcurrentHotKeys(b *testing.B) {
+	rl := NewRateLimiter(1_000_000, time.Minute)
+	defer rl.Close()
+
+	b.ReportAllocs()
+	b.RunParallel(func(pb *testing.PB) {
+		i := 0
+		for pb.Next() {
+			// Denial is legitimate limiter behavior once a bucket's budget is
+			// exhausted; this benchmark measures Allow cost, not admission.
+			_ = rl.Allow(fmt.Sprintf("shared-%d", i%8))
+			i++
+		}
+	})
 }

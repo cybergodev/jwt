@@ -4,6 +4,7 @@ import (
 	"errors"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -22,26 +23,85 @@ func mapCapacity(maxSize int) int {
 	return min(maxSize, 64)
 }
 
+// storeShards is the number of independent lock/map shards. Sharding divides
+// reader-writer interaction by this factor: a pending writer (Revoke's Add)
+// parks Contains callers only on its own shard instead of every reader in the
+// store. 16 covers realistic revoke rates without measurable cache pressure;
+// the global capacity bound does NOT rely on the shard count (it is exact by
+// construction — every mutation holds globalMu).
+const storeShards = 16
+
+// memoryShard is one shard's map behind its own RWMutex. Contains touches
+// exactly one shard; mutators hold globalMu for the capacity decision and the
+// shard lock only for the structural map change, so readers never wait behind
+// the (potentially long) eviction/cleanup scan.
+type memoryShard struct {
+	mu     sync.RWMutex
+	tokens map[string]time.Time
+}
+
 // memoryStore is the built-in in-process blacklist store underlying
 // NewMemoryStore; see there for sizing and cleanup semantics.
+//
+// Locking model: globalMu serializes every MUTATION (Add, Cleanup, eviction,
+// Close's map clear), which keeps the maxSize bound and the global-oldest
+// eviction order exact — identical observable semantics to the former single
+// mutex, without readers ever queuing behind mutation scans. Each shard's
+// RWMutex then serves Contains (RLock) and the short structural change inside
+// a mutation (insert/delete), so a mutation only blocks the readers of its
+// own shard. counts[i] mirrors len(shards[i].tokens) whenever globalMu is
+// held; readers of the sum (Stats) tolerate transient staleness of in-flight
+// inserts, the same way the former RLock'd len was a snapshot in time.
 type memoryStore struct {
-	tokens        map[string]time.Time
-	mu            sync.RWMutex
-	maxSize       int
-	closed        bool
-	cleanupTicker *time.Ticker
-	stopCleanup   chan struct{}
-	cleanupWg     sync.WaitGroup
-	nowFunc       func() time.Time
+	shards [storeShards]memoryShard
+	// size is the total entry count across shards. Every mutation holds
+	// globalMu, so a single counter (rather than per-shard counts) costs
+	// nothing in lock traffic and makes Stats a true single-load snapshot —
+	// a multi-load sum over per-shard counters could assemble mixed-vintage
+	// totals that never existed at any instant.
+	size atomic.Int32
+	// globalMu serializes mutations; readers never take it.
+	globalMu sync.Mutex
+	maxSize  int
+	// closed is checked under the relevant lock inside every operation, so an
+	// operation either completes on the open store or reports ErrStoreClosed
+	// — the same either/or the single-mutex layout provided.
+	closed           atomic.Bool
+	cleanupTicker    *time.Ticker
+	stopCleanup      chan struct{}
+	cleanupWg        sync.WaitGroup
+	nowFunc          func() time.Time
+	onActiveEviction func(tokenID string, expiresAt time.Time)
+	activeEvictions  atomic.Int64
+	evictScratch     []tokenEntry
+}
+
+// tokenEntry is one row of evictOldestLocked's sort scratch.
+type tokenEntry struct {
+	id  string
+	exp time.Time
+}
+
+// shardIndex maps a token ID to its shard via FNV-1a. Not cryptographic —
+// distribution across shards is all that is needed.
+func shardIndex(tokenID string) int {
+	h := uint32(2166136261)
+	for i := 0; i < len(tokenID); i++ {
+		h ^= uint32(tokenID[i])
+		h *= 16777619
+	}
+	return int(h % storeShards)
 }
 
 // NewMemoryStore constructs the built-in in-process blacklist store, bounded
 // to maxSize entries. When enableAutoCleanup is true, a background goroutine
 // evicts expired entries every cleanupInterval. If nowFunc is nil, time.Now
-// is used. The concrete type is returned so callers (and tests) can also
-// reach Cleanup(); Manager consumes it through the narrower storeOps, the
-// internal mirror of the public jwt.BlacklistStore.
-func NewMemoryStore(maxSize int, cleanupInterval time.Duration, enableAutoCleanup bool, nowFunc func() time.Time) *memoryStore {
+// is used. onActiveEviction, when non-nil, is invoked (outside the store
+// locks) once per entry evicted while its revocation was still active; see the
+// onActiveEviction field. The concrete type is returned so callers (and
+// tests) can also reach Cleanup(); Manager consumes it through the narrower
+// storeOps, the internal mirror of the public jwt.BlacklistStore.
+func NewMemoryStore(maxSize int, cleanupInterval time.Duration, enableAutoCleanup bool, nowFunc func() time.Time, onActiveEviction func(tokenID string, expiresAt time.Time)) *memoryStore {
 	// Ensure maxSize is positive to prevent nil map creation
 	if maxSize <= 0 {
 		maxSize = 10000 // Default to reasonable size
@@ -52,10 +112,14 @@ func NewMemoryStore(maxSize int, cleanupInterval time.Duration, enableAutoCleanu
 	}
 
 	store := &memoryStore{
-		tokens:      make(map[string]time.Time, mapCapacity(maxSize)),
-		maxSize:     maxSize,
-		stopCleanup: make(chan struct{}),
-		nowFunc:     nowFunc,
+		maxSize:          maxSize,
+		stopCleanup:      make(chan struct{}),
+		nowFunc:          nowFunc,
+		onActiveEviction: onActiveEviction,
+	}
+	hint := max(mapCapacity(maxSize)/storeShards, 8)
+	for i := range store.shards {
+		store.shards[i].tokens = make(map[string]time.Time, hint)
 	}
 
 	if enableAutoCleanup && cleanupInterval > 0 {
@@ -65,39 +129,76 @@ func NewMemoryStore(maxSize int, cleanupInterval time.Duration, enableAutoCleanu
 	return store
 }
 
-func (m *memoryStore) Add(tokenID string, expiresAt time.Time) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+// totalCount reports the total entry count. Exact while globalMu is held
+// (the only writer); Stats' lock-free load is a true single-load snapshot of
+// the last completed mutation.
+func (m *memoryStore) totalCount() int {
+	return int(m.size.Load())
+}
 
-	if m.closed {
+func (m *memoryStore) Add(tokenID string, expiresAt time.Time) error {
+	s := shardIndex(tokenID)
+	m.globalMu.Lock()
+	if m.closed.Load() {
+		m.globalMu.Unlock()
 		return ErrStoreClosed
 	}
 
-	if len(m.tokens) >= m.maxSize {
-		m.cleanupExpiredUnsafe(m.nowFunc())
-		if len(m.tokens) >= m.maxSize {
-			// Evict at least one entry so a small maxSize still makes room.
-			// Matches the RateLimiter's eviction strategy (max(count, 1));
-			// without the floor, maxSize < 10 would evict zero and reject forever.
-			// count >= 1 over a non-empty map, so eviction always frees space —
-			// there is no "store full" rejection path after this point.
-			m.evictOldestUnsafe(max(m.maxSize/10, 1))
+	var dropped []tokenEntry
+	func() {
+		// defer Unlock keeps the store panic-safe: a panic in the work below
+		// releases the mutex instead of deadlocking every future operation.
+		defer m.globalMu.Unlock()
+
+		if m.totalCount() >= m.maxSize {
+			m.cleanupExpiredLocked()
+			if m.totalCount() >= m.maxSize {
+				// Evict at least one entry so a small maxSize still makes room.
+				// Matches the RateLimiter's eviction strategy (max(count, 1));
+				// without the floor, maxSize < 10 would evict zero and reject forever.
+				// count >= 1 over a non-empty store, so eviction always frees space —
+				// there is no "store full" rejection path after this point.
+				dropped = m.evictOldestLocked(max(m.maxSize/10, 1))
+			}
+		}
+
+		// The insert ALWAYS runs — eviction only makes room; it must never
+		// replace the write (a skipped insert would silently drop the new
+		// revocation). Re-adding an existing ID (double revoke of one token)
+		// overwrites in place: the count only covers NEW keys so size stays
+		// exactly the total entry count, matching the former single-map len
+		// semantics.
+		sh := &m.shards[s]
+		sh.mu.Lock()
+		if _, exists := sh.tokens[tokenID]; !exists {
+			m.size.Add(1)
+		}
+		sh.tokens[tokenID] = expiresAt
+		sh.mu.Unlock()
+	}()
+
+	// Report dropped active revocations AFTER releasing the locks: user code
+	// must never run under a store lock (a callback that re-enters the
+	// store — e.g. an IsRevoked lookup — would otherwise deadlock on the
+	// non-reentrant mutexes).
+	if len(dropped) > 0 && m.onActiveEviction != nil {
+		for _, e := range dropped {
+			m.onActiveEviction(e.id, e.exp)
 		}
 	}
-
-	m.tokens[tokenID] = expiresAt
 	return nil
 }
 
 func (m *memoryStore) Contains(tokenID string) (bool, error) {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
+	sh := &m.shards[shardIndex(tokenID)]
+	sh.mu.RLock()
+	defer sh.mu.RUnlock()
 
-	if m.closed {
+	if m.closed.Load() {
 		return false, ErrStoreClosed
 	}
 
-	expiresAt, exists := m.tokens[tokenID]
+	expiresAt, exists := sh.tokens[tokenID]
 	if !exists {
 		return false, nil
 	}
@@ -112,76 +213,96 @@ func (m *memoryStore) Contains(tokenID string) (bool, error) {
 }
 
 func (m *memoryStore) Cleanup() (int, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	m.globalMu.Lock()
+	defer m.globalMu.Unlock()
 
-	if m.closed {
+	if m.closed.Load() {
 		return 0, ErrStoreClosed
 	}
 
-	return m.cleanupExpiredUnsafe(m.nowFunc()), nil
+	return m.cleanupExpiredLocked(), nil
 }
 
 func (m *memoryStore) Close() error {
-	m.mu.Lock()
-	if m.closed {
-		m.mu.Unlock()
+	if m.closed.Swap(true) {
 		return nil
 	}
-	m.closed = true
 
 	if m.cleanupTicker != nil {
 		m.cleanupTicker.Stop()
 		close(m.stopCleanup)
-	}
-	m.mu.Unlock()
-
-	if m.cleanupTicker != nil {
 		m.cleanupWg.Wait()
 	}
 
-	m.mu.Lock()
-	clear(m.tokens)
-	m.tokens = nil
-	m.mu.Unlock()
+	m.globalMu.Lock()
+	for i := range m.shards {
+		sh := &m.shards[i]
+		sh.mu.Lock()
+		clear(sh.tokens)
+		sh.tokens = nil
+		sh.mu.Unlock()
+	}
+	m.size.Store(0)
+	m.evictScratch = nil
+	m.globalMu.Unlock()
 
 	return nil
 }
 
-func (m *memoryStore) cleanupExpiredUnsafe(now time.Time) int {
-	if len(m.tokens) == 0 {
-		return 0
-	}
-
+// cleanupExpiredLocked removes every expired entry across all shards.
+// Called under globalMu; the per-shard lock is taken only around the
+// structural deletes so concurrent readers of other shards keep running.
+func (m *memoryStore) cleanupExpiredLocked() int {
 	cleaned := 0
-	for tokenID, expiresAt := range m.tokens {
-		if now.After(expiresAt) {
-			delete(m.tokens, tokenID)
-			cleaned++
+	now := m.nowFunc()
+	for i := range m.shards {
+		sh := &m.shards[i]
+		sh.mu.Lock()
+		for tokenID, expiresAt := range sh.tokens {
+			if now.After(expiresAt) {
+				delete(sh.tokens, tokenID)
+				cleaned++
+			}
 		}
+		sh.mu.Unlock()
 	}
+	m.size.Add(-int32(cleaned))
 	return cleaned
 }
 
-func (m *memoryStore) evictOldestUnsafe(count int) {
-	tokensLen := len(m.tokens)
-	if tokensLen == 0 || count <= 0 {
-		return
+// evictOldestLocked removes the count entries with the earliest expiry
+// (globally, across shards) and returns those whose revocation was still
+// active (expiry after now) — the entries whose dropped coverage the caller
+// must report via onActiveEviction. Evicting a batch (rather than one at a
+// time) amortizes the O(n) scan: at capacity this makes room for ~10% of
+// maxSize inserts before the next scan, turning per-insert eviction from O(n)
+// into amortized O(log n). Called under globalMu, which already excludes all
+// other mutators, so the snapshot phase needs no shard locks; the delete
+// phase takes each victim's shard lock because Contains may run concurrently.
+func (m *memoryStore) evictOldestLocked(count int) []tokenEntry {
+	tokensTotal := m.totalCount()
+	if tokensTotal == 0 || count <= 0 {
+		return nil
 	}
 
-	if count > tokensLen {
-		count = tokensLen
+	if count > tokensTotal {
+		count = tokensTotal
 	}
 
-	type tokenEntry struct {
-		id  string
-		exp time.Time
+	// Reuse the scratch slice across batches: a saturated store would
+	// otherwise allocate up to maxSize entries per eviction. Guarded by
+	// globalMu, so sequential reuse is safe; grown once, it persists for the
+	// next batch.
+	entries := m.evictScratch[:0]
+	if cap(entries) < tokensTotal {
+		entries = make([]tokenEntry, 0, tokensTotal)
 	}
-
-	entries := make([]tokenEntry, 0, tokensLen)
-	for id, exp := range m.tokens {
-		entries = append(entries, tokenEntry{id, exp})
+	for i := range m.shards {
+		for id, exp := range m.shards[i].tokens {
+			entries = append(entries, tokenEntry{id, exp})
+		}
 	}
+	m.evictScratch = entries
 
 	// Use slices.SortFunc for O(n log n) instead of O(n²) selection sort
 	slices.SortFunc(entries, func(a, b tokenEntry) int {
@@ -194,8 +315,50 @@ func (m *memoryStore) evictOldestUnsafe(count int) {
 		return 0
 	})
 
+	now := m.nowFunc()
+	var active []tokenEntry
 	for i := 0; i < count && i < len(entries); i++ {
-		delete(m.tokens, entries[i].id)
+		e := entries[i]
+		si := shardIndex(e.id)
+		sh := &m.shards[si]
+		sh.mu.Lock()
+		delete(sh.tokens, e.id)
+		m.size.Add(-1)
+		sh.mu.Unlock()
+		if now.Before(e.exp) {
+			active = append(active, e)
+		}
+	}
+	if len(active) > 0 {
+		m.activeEvictions.Add(int64(len(active)))
+	}
+	return active
+}
+
+// storeStats is a point-in-time snapshot of a store's saturation state.
+type storeStats struct {
+	Size            int
+	MaxSize         int
+	ActiveEvictions int64
+}
+
+// statsReporter is implemented by stores that can report their saturation
+// state. Manager asserts it optionally, so custom stores without it report
+// "stats unsupported" instead of failing.
+type statsReporter interface {
+	Stats() storeStats
+}
+
+// Stats reports the store's saturation snapshot. Size is the lock-free sum of
+// per-shard counts — a snapshot that may transiently lag an in-flight insert
+// by microseconds (the former RLock'd len had the same snapshot semantics);
+// ActiveEvictions is an atomic cumulative counter of still-active revocations
+// dropped under saturation — the same events onActiveEviction reports.
+func (m *memoryStore) Stats() storeStats {
+	return storeStats{
+		Size:            m.totalCount(),
+		MaxSize:         m.maxSize,
+		ActiveEvictions: m.activeEvictions.Load(),
 	}
 }
 

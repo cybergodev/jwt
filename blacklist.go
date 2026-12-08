@@ -60,6 +60,17 @@ type BlacklistConfig struct {
 	// store instance across processors that may outlive each other.
 	Store BlacklistStore
 
+	// OnActiveEviction, when non-nil and the built-in in-memory store is used,
+	// is invoked once for every blacklisted token evicted while its revocation
+	// was still active (expiry in the future) — the store's fail-open moment
+	// when MaxSize is saturated (see MaxSize; still-active revocations may be
+	// dropped to make room). Expired-entry cleanup does NOT invoke it. Calls
+	// happen synchronously after the eviction batch, outside the store lock,
+	// so the callback may re-enter the store; keep it fast and non-blocking
+	// (log/metric/alert). Ignored when Store is set — custom stores own their
+	// eviction policy.
+	OnActiveEviction func(tokenID string, expiresAt time.Time)
+
 	// clock is set internally from Config.Clock to maintain testability.
 	// When nil, time.Now is used (default behavior).
 	clock func() time.Time
@@ -90,6 +101,23 @@ func (c *BlacklistConfig) validate() error {
 	return nil
 }
 
+// BlacklistStats is a point-in-time snapshot of the built-in blacklist
+// store's saturation state, reported by Processor.BlacklistStats. It is the
+// polling counterpart of BlacklistConfig.OnActiveEviction: the callback
+// pushes each fail-open event as it happens, the snapshot lets callers check
+// capacity and cumulative damage on their own schedule.
+type BlacklistStats struct {
+	// Size is the current number of entries in the store.
+	Size int
+	// MaxSize is the configured store capacity. Size approaching MaxSize
+	// means the next saturation will evict still-active revocations.
+	MaxSize int
+	// ActiveEvictions is the cumulative count of revocations dropped while
+	// still active (expiry in the future) — the same events OnActiveEviction
+	// reports, counted even when no callback is configured.
+	ActiveEvictions int64
+}
+
 // createManager creates a Manager with the appropriate store based on the configuration.
 func (c *BlacklistConfig) createManager() *internal.Manager {
 	if c.Store != nil {
@@ -100,6 +128,7 @@ func (c *BlacklistConfig) createManager() *internal.Manager {
 		c.CleanupInterval,
 		c.EnableAutoCleanup,
 		c.clock,
+		c.OnActiveEviction,
 	)
 	return internal.NewManagerWithClock(store, c.clock)
 }

@@ -20,10 +20,10 @@ Common issues, solutions, and debugging techniques for the JWT library.
 
 **Symptoms:**
 ```
-invalid secret key: minimum 32 bytes required, got 16
+invalid secret key: minimum 32 bytes required for HS256, got 16
 ```
 
-**Cause:** Secret key is too short or has insufficient entropy.
+**Cause:** Secret key is too short for the signing method (HS256 ≥32, HS384 ≥48, HS512 ≥64 bytes per RFC 7518 §3.0.2) or has insufficient entropy.
 
 **Solution:**
 ```go
@@ -33,11 +33,14 @@ cfg.SecretKey = "short-key"
 // ✅ At least 32 bytes with good entropy
 cfg.SecretKey = "Kx9#mP2$vL8@nQ5!wR7&tY3^uI6*oE4%aS1+"
 
-// ✅ Generate programmatically
-func generateKey() string {
+// ✅ Generate programmatically — crypto/rand only, never math/rand
+// (import crypto_rand "crypto/rand"; see SECURITY.md for the full import block)
+func generateKey() (string, error) {
     key := make([]byte, 32)
-    rand.Read(key)
-    return base64.StdEncoding.EncodeToString(key)
+    if _, err := crypto_rand.Read(key); err != nil {
+        return "", err
+    }
+    return base64.StdEncoding.EncodeToString(key), nil
 }
 ```
 
@@ -52,7 +55,7 @@ token expired
 
 **Solution:**
 ```go
-claims, valid, err := processor.Validate(token)
+_, err := processor.Parse(token)
 if errors.Is(err, jwt.ErrTokenExpired) {
     // Option 1: Prompt user to refresh
     return &RefreshRequiredError{}
@@ -133,7 +136,7 @@ if processor.IsClosed() {
 }
 
 // Or handle gracefully
-claims, valid, err := processor.Validate(token)
+_, err := processor.Parse(token)
 if errors.Is(err, jwt.ErrProcessorClosed) {
     // Return service unavailable
     return &ServiceUnavailableError{}
@@ -159,7 +162,7 @@ cfg.SecretKey = os.Getenv("JWT_SECRET")
 if err := cfg.Validate(); err != nil {
     // Config errors wrap a sentinel and carry the concrete reason in the
     // message. (*jwt.ValidationError is only produced by claims validation
-    // during Create/Validate — never by Config.Validate.)
+    // during Create/Parse — never by Config.Validate.)
     switch {
     case errors.Is(err, jwt.ErrInvalidSecretKey):
         log.Printf("Secret key problem: %v", err)
@@ -183,7 +186,7 @@ if err := cfg.Validate(); err != nil {
 
 **Symptoms:**
 ```
-invalid secret key: RSA method requires *rsa.PrivateKey
+invalid secret key: RSA method requires *rsa.PrivateKey, got string
 ```
 
 **Solution:**
@@ -212,7 +215,7 @@ cfg.SigningMethod = jwt.SigningMethodRS256
 
 **Symptoms:** Blacklist settings not taking effect.
 
-**Cause:** The built-in blacklist store normalizes zero-valued fields. `normalizeConfig` fills `MaxSize` and `CleanupInterval` from defaults when left at zero, and **forces `EnableAutoCleanup` to `true`** for the built-in store regardless of what you set (this prevents unbounded memory growth). So setting `EnableAutoCleanup = false` has no effect unless you supply a custom `BlacklistStore`.
+**Cause:** The built-in blacklist store normalizes zero-valued fields. `normalizeConfig` fills `MaxSize` and `CleanupInterval` from defaults when left at zero, and **forces `EnableAutoCleanup` to `true`** for the built-in store regardless of what you set (this prevents unbounded memory growth). The flag is effectively inert: the built-in store always cleans up, and a custom `BlacklistStore` owns its own expiry handling — the library never consults this flag for either.
 
 **Solution:**
 ```go
@@ -225,7 +228,8 @@ cfg.Blacklist.CleanupInterval = 10 * time.Minute
 // or, starting from a zero Config (defaults are still applied):
 cfg := jwt.Config{SecretKey: key}
 
-// To truly disable auto-cleanup, provide a custom store instead:
+// With a custom store, expiry handling is the store's responsibility
+// (e.g. Redis keys with TTLs):
 // cfg.Blacklist.Store = myStore
 ```
 
@@ -267,7 +271,7 @@ log.Printf("Config: %+v", cfg)
 
 **Solution:**
 ```go
-// If using custom claims, use ValidateInto with jwt.RegisteredClaims embedding
+// If using custom claims, use ParseInto with jwt.RegisteredClaims embedding
 type MyClaims struct {
     UserID string `json:"user_id"`
     TeamID string `json:"team_id"`
@@ -286,11 +290,10 @@ func (c *MyClaims) Validate() error {
 }
 
 claims := &MyClaims{}
-result, valid, err := processor.ValidateInto(token, claims)
-if valid {
-    myClaims := result.(*MyClaims)
-    fmt.Println(myClaims.TeamID) // Now accessible
+if _, err := processor.ParseInto(token, claims); err != nil {
+    log.Fatal(err)
 }
+fmt.Println(claims.TeamID) // Now accessible
 ```
 
 ### Issue: Token too large
@@ -359,7 +362,7 @@ func init() {
 **Debug:**
 ```go
 start := time.Now()
-claims, valid, err := processor.Validate(token)
+_, err := processor.Parse(token)
 log.Printf("Validation took: %v", time.Since(start))
 ```
 
@@ -380,7 +383,7 @@ func BenchmarkValidation(b *testing.B) {
     b.ResetTimer()
 
     for i := 0; i < b.N; i++ {
-        processor.Validate(token)
+        processor.Parse(token)
     }
 }
 ```
@@ -429,11 +432,14 @@ invalid secret key: key must have sufficient entropy and complexity
 // ✅ Good keys
 "Kx9#mP2$vL8@nQ5!wR7&tY3^uI6*oE4%aS1+dF0-gH9~"
 
-// Generate secure key
-func generateSecureKey() string {
+// Generate secure key — crypto/rand with error handling
+// (import crypto_rand "crypto/rand"; see SECURITY.md for the full import block)
+func generateSecureKey() (string, error) {
     key := make([]byte, 32)
-    crypto_rand.Read(key)
-    return base64.StdEncoding.EncodeToString(key)
+    if _, err := crypto_rand.Read(key); err != nil {
+        return "", err
+    }
+    return base64.StdEncoding.EncodeToString(key), nil
 }
 ```
 
@@ -465,18 +471,19 @@ type LoggingProcessor struct {
     logger *slog.Logger
 }
 
-func (p *LoggingProcessor) Validate(token string) (jwt.Claims, bool, error) {
-    p.logger.Debug("validating token", "token_preview", token[:20]+"...")
+func (p *LoggingProcessor) Parse(token string) (jwt.Claims, error) {
+    p.logger.Debug("validating token")
 
-    claims, valid, err := p.Processor.Validate(token)
+    start := time.Now()
+    claims, err := p.Processor.Parse(token)
 
     p.logger.Debug("validation result",
-        "valid", valid,
         "user_id", claims.UserID,
+        "duration", time.Since(start),
         "error", err,
     )
 
-    return claims, valid, err
+    return claims, err
 }
 ```
 
@@ -530,9 +537,8 @@ func TestConfig(t *testing.T) {
         t.Fatalf("Failed to create token: %v", err)
     }
 
-    _, valid, err := processor.Validate(token)
-    if err != nil || !valid {
-        t.Fatalf("Token validation failed: valid=%v, err=%v", valid, err)
+    if _, err := processor.Parse(token); err != nil {
+        t.Fatalf("Token validation failed: %v", err)
     }
 }
 ```
@@ -601,7 +607,7 @@ func (c *VersionedClaims) Validate() error {
 }
 
 // Store version in database.
-// When validating, use ValidateInto and check version matches database.
+// When validating, use ParseInto and check version matches database.
 // Increment version to invalidate all tokens.
 
 // Option 2: Track all tokens in blacklist
@@ -622,13 +628,33 @@ cfg.RefreshTokenTTL = 30 * 24 * time.Hour // 30 days
 
 ### Q: How do I implement multi-tenant JWT?
 
+Define tenant claims as a standalone `CustomClaims` type (own fields plus the
+embedded `jwt.RegisteredClaims`). Do **not** embed `jwt.Claims`: its
+`UnmarshalJSON` is promoted to the outer type and silently drops unknown keys,
+so a field like `tenant_id` would stay empty after parsing.
+
 ```go
 type TenantClaims struct {
-    jwt.Claims
     TenantID string `json:"tenant_id"`
+    jwt.RegisteredClaims
 }
 
-// Validate tenant access
+func (c *TenantClaims) GetRegisteredClaims() *jwt.RegisteredClaims {
+    return &c.RegisteredClaims
+}
+
+func (c *TenantClaims) Validate() error {
+    if c.TenantID == "" {
+        return errors.New("tenant_id is required")
+    }
+    return nil
+}
+
+// ParseInto populates TenantID; check tenant access afterwards
+claims := &TenantClaims{}
+if _, err := processor.ParseInto(token, claims); err != nil {
+    return err
+}
 func validateTenantAccess(claims *TenantClaims, requestedTenant string) bool {
     return claims.TenantID == requestedTenant
 }

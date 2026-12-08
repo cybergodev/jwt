@@ -12,17 +12,21 @@ The JWT library implements multiple security layers including input validation, 
 |-------------------------|--------------------------------------|
 | **Algorithm Confusion** | Strict algorithm validation          |
 | **Timing Attacks**      | Constant-time comparison (`hmac.Equal`) |
-| **Injection Attacks**   | Input validation and sanitization    |
+| **Injection Attacks**   | Input validation — injection patterns are rejected |
 | **DoS Attacks**         | Rate limiting and resource limits    |
 | **Replay Attacks**      | Token blacklist with unique IDs; optional one-time-use refresh rotation |
-| **Brute Force**         | Rate limiting on authentication      |
+| **Brute Force**         | Per-subject rate limiting on token creation |
 
 ### Security Testing
 
-Run the security test suite:
+Security checks (injection patterns, weak keys, hostile tokens, panic guards)
+live in the distributed test files rather than a single suite, so run the full
+test set with race detection, plus the fuzz targets for the parsing entry
+points:
 
 ```bash
-go test -v -run TestSecurity
+go test -race ./...
+go test -fuzz=FuzzParseWithClaimsHMAC -fuzztime=30s ./internal
 ```
 
 ## Secret Key Security
@@ -31,7 +35,7 @@ go test -v -run TestSecurity
 
 The library enforces strict secret key requirements:
 
-- **Minimum Length**: 32 bytes (256 bits)
+- **Minimum Length**: 32/48/64 bytes for HS256/HS384/HS512 (RFC 7518 §3.0.2 — the key must be at least as long as the hash output)
 - **Entropy**: Must have sufficient character diversity
 - **Pattern Detection**: Rejects common weak patterns
 
@@ -57,6 +61,11 @@ The following keys will be rejected:
 
 ```go
 // Use crypto/rand for secure key generation
+import (
+    crypto_rand "crypto/rand"
+    "encoding/base64"
+)
+
 func generateSecureKey() (string, error) {
     key := make([]byte, 64)
     _, err := crypto_rand.Read(key)
@@ -81,7 +90,7 @@ The library uses `hmac.Equal` for constant-time signature comparison internally.
 
 ### Uniform Error Responses
 
-Signature verification errors all return the same generic message (`"signature verification failed"`) to prevent information leakage about the expected value.
+Signature mismatch errors return the same generic message (`"signature verification failed"`) in every algorithm family, so the failure reason does not leak information about the expected signature. A signature that is not valid base64 is rejected earlier with a distinct decode-error message; it reveals only the encoding problem, not the expected value.
 
 ## Memory Security
 
@@ -125,7 +134,7 @@ The library enforces internal limits to prevent DoS attacks:
 |-------|-------|-------------|
 | `maxTokenLength` | 131072 | Maximum token size in bytes (internal) |
 | `maxSegmentLength` | 87384 | Maximum base64 segment size (internal) |
-| `maxDecodedSize` | 65536 | Maximum decoded payload size (internal) |
+| `maxDecodedSize` | 65536 | Maximum decoded size per JWT segment, header or payload (internal) |
 | `MaxSize` | 100000 | Default maximum blacklist entries |
 
 ### Rate Limiting
@@ -141,6 +150,12 @@ cfg.RateLimitWindow = time.Minute
 
 processor, err := jwt.New(cfg)
 ```
+
+The per-subject limit keys on Subject → UserID → Username for the built-in
+`*Claims` (username-only claims are limited too — an empty key does not
+bypass the limiter). Custom claims types without a Subject must implement
+`RateLimitKeyer` or their requests skip the per-subject limiter; enable
+`EnableGlobalRateLimit` for a processor-wide bucket that covers them anyway.
 
 ### Error Handling
 
@@ -187,7 +202,7 @@ processor, err := jwt.New(cfg)
 Blacklist checking is automatic during validation:
 
 ```go
-claims, valid, err := processor.Validate(tokenString)
+_, err := processor.Parse(tokenString)
 if err != nil {
     if errors.Is(err, jwt.ErrTokenRevoked) {
         http.Error(w, "Token has been revoked", http.StatusUnauthorized)
@@ -219,9 +234,11 @@ if err != nil {
 ### Field Limits
 
 - Maximum field length: 256 characters
-- Maximum array size: 100 elements
+- Maximum array size: 100 elements (creation)
+- Maximum decoded array elements: 1000 per claims array field (parse; pre-verification DoS guard)
 - Maximum extra claims: 50 entries
-- Null bytes and control characters are rejected
+- Null bytes and control characters are rejected (Extra keys additionally reject `\r`/`\n`)
+- Duplicate `alg` header keys are rejected (RFC 8259 §8.2: duplicate names are ambiguous)
 
 ## Algorithm Validation
 
@@ -254,11 +271,11 @@ processor, err := jwt.New(cfg)
 
 // Multiple goroutines can safely use the same processor
 go func() {
-    claims, valid, _ := processor.Validate(token1)
+    claims, _ := processor.Parse(token1)
 }()
 
 go func() {
-    claims, valid, _ := processor.Validate(token2)
+    claims, _ := processor.Parse(token2)
 }()
 ```
 
@@ -303,8 +320,8 @@ processor, err := jwt.New(cfg)
 ### Error Handling
 
 ```go
-claims, valid, err := processor.Validate(token)
-if err != nil || !valid {
+claims, err := processor.Parse(token)
+if err != nil {
     http.Error(w, "Invalid token", http.StatusUnauthorized)
     // Avoid logging the actual token value
     return
@@ -316,10 +333,13 @@ if err != nil || !valid {
 - [ ] Secret key is at least 32 bytes
 - [ ] Key stored in environment variables
 - [ ] Access token TTL is short (15 minutes recommended)
-- [ ] Rate limiting enabled in production
+- [ ] `RequireExpiration` enabled (tokens without `exp` never expire otherwise)
+- [ ] `RejectRefreshAsAccess` enabled (refresh tokens must not serve as access credentials)
+- [ ] `RejectTypMismatch` enabled for single-format applications (RFC 8725 §3.11)
+- [ ] Rate limiting enabled in production (`EnableRateLimit` + `EnableGlobalRateLimit`)
 - [ ] Blacklist management configured
 - [ ] Error handling doesn't leak information
-- [ ] Security tests pass: `go test -v -run TestSecurity`
+- [ ] Security tests pass: `go test -race ./...`
 
 ## Security Resources
 
@@ -332,7 +352,6 @@ if err != nil || !valid {
 ### Security Testing
 
 ```bash
-go test -v -run TestSecurity
 go test -race ./...
 go vet ./...
 ```

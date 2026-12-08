@@ -1,0 +1,60 @@
+goos: windows
+goarch: amd64
+pkg: github.com/cybergodev/jwt
+cpu: Intel(R) Core(TM) Ultra 9 185H
+BenchmarkBlacklistOperations-22          	  829066	      2104 ns/op	     315 B/op	       1 allocs/op
+BenchmarkBlacklistValidation-22          	  905407	      1864 ns/op	      96 B/op	       1 allocs/op
+BenchmarkConcurrentTokenCreation-22      	 2708937	       476.9 ns/op	     425 B/op	       2 allocs/op
+BenchmarkConcurrentTokenValidation-22    	 4900538	       254.4 ns/op	      97 B/op	       1 allocs/op
+BenchmarkHighConcurrencyMixed-22         	 2718572	       411.1 ns/op	     271 B/op	       1 allocs/op
+PASS
+goos: windows
+goarch: amd64
+pkg: github.com/cybergodev/jwt
+cpu: Intel(R) Core(TM) Ultra 9 185H
+BenchmarkBlacklistOperations-22          	  759786	      2303 ns/op	     317 B/op	       1 allocs/op
+BenchmarkBlacklistValidation-22          	  868834	      1477 ns/op	      96 B/op	       1 allocs/op
+BenchmarkConcurrentTokenCreation-22      	 3611874	       407.1 ns/op	     425 B/op	       2 allocs/op
+BenchmarkConcurrentTokenValidation-22    	 5123694	       266.4 ns/op	      97 B/op	       1 allocs/op
+BenchmarkHighConcurrencyMixed-22         	 3240285	       412.7 ns/op	     270 B/op	       1 allocs/op
+PASS
+goos: windows
+goarch: amd64
+pkg: github.com/cybergodev/jwt
+cpu: Intel(R) Core(TM) Ultra 9 185H
+BenchmarkBlacklistOperations-22          	  665187	      2069 ns/op	     312 B/op	       1 allocs/op
+BenchmarkBlacklistValidation-22          	  919581	      1292 ns/op	      96 B/op	       1 allocs/op
+BenchmarkConcurrentTokenCreation-22      	 3656122	       434.5 ns/op	     424 B/op	       2 allocs/op
+BenchmarkConcurrentTokenValidation-22    	 5223270	       264.3 ns/op	      97 B/op	       1 allocs/op
+BenchmarkHighConcurrencyMixed-22         	 3114490	       417.1 ns/op	     270 B/op	       1 allocs/op
+PASS
+goos: windows
+goarch: amd64
+pkg: github.com/cybergodev/jwt
+cpu: Intel(R) Core(TM) Ultra 9 185H
+BenchmarkBlacklistOperations-22          	  573687	      2444 ns/op	     332 B/op	       1 allocs/op
+BenchmarkBlacklistValidation-22          	  719226	      1545 ns/op	      96 B/op	       1 allocs/op
+BenchmarkConcurrentTokenCreation-22      	 2854969	       412.1 ns/op	     424 B/op	       2 allocs/op
+BenchmarkConcurrentTokenValidation-22    	 4994701	       282.0 ns/op	      97 B/op	       1 allocs/op
+BenchmarkHighConcurrencyMixed-22         	 3099015	       414.8 ns/op	     270 B/op	       1 allocs/op
+PASS
+goos: windows
+goarch: amd64
+pkg: github.com/cybergodev/jwt
+cpu: Intel(R) Core(TM) Ultra 9 185H
+BenchmarkBlacklistOperations-22          	  592256	      2024 ns/op	     330 B/op	       1 allocs/op
+BenchmarkBlacklistValidation-22          	  932712	      1339 ns/op	      96 B/op	       1 allocs/op
+BenchmarkConcurrentTokenCreation-22      	 2983694	       398.1 ns/op	     424 B/op	       2 allocs/op
+BenchmarkConcurrentTokenValidation-22    	 5065677	       272.1 ns/op	      97 B/op	       1 allocs/op
+BenchmarkHighConcurrencyMixed-22         	 3081946	       390.7 ns/op	     270 B/op	       1 allocs/op
+PASS
+goos: windows
+goarch: amd64
+pkg: github.com/cybergodev/jwt
+cpu: Intel(R) Core(TM) Ultra 9 185H
+BenchmarkBlacklistOperations-22          	  701073	      2189 ns/op	     310 B/op	       1 allocs/op
+BenchmarkBlacklistValidation-22          	  879049	      1398 ns/op	      96 B/op	       1 allocs/op
+BenchmarkConcurrentTokenCreation-22      	 2895228	       455.4 ns/op	     424 B/op	       2 allocs/op
+BenchmarkConcurrentTokenValidation-22    	 4529986	       291.5 ns/op	      97 B/op	       1 allocs/op
+BenchmarkHighConcurrencyMixed-22         	 3129270	       422.6 ns/op	     270 B/op	       1 allocs/op
+PASS

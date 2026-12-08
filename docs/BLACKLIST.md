@@ -13,6 +13,10 @@ extracts the `jti`, and stores an entry that expires with the token:
 - No `exp` on the token → entry defaults to 7 days
 - Entry TTL is capped at 30 days so a crafted `exp` cannot pin long-lived
   entries (DoS guard)
+- In both partial-coverage cases above (no `exp`, or the 30-day cap binds),
+  the entry is still written but `Revoke` returns `ErrBlacklistTTLCapped`,
+  so callers can detect that the token becomes acceptable again once the
+  entry expires
 - Expired tokens can still be revoked; entries are cleaned up automatically
 
 ## Built-in Memory Store
@@ -25,6 +29,10 @@ cfg.Blacklist.MaxSize = 100_000                 // default
 cfg.Blacklist.CleanupInterval = 5 * time.Minute // default
 ```
 
+A custom `Store` replaces the built-in one entirely; `MaxSize`,
+`CleanupInterval`, `OnActiveEviction`, and `BlacklistStats` then no longer
+apply unless the custom store implements the same behavior.
+
 ### Saturation semantics (important)
 
 When the store reaches `MaxSize`, expired entries are removed first; if it is
@@ -35,7 +43,21 @@ Mitigations:
 
 1. **Size for peak revocation volume** — roughly: logout rate × refresh-token TTL
 2. Entries expire with their tokens, so steady-state size ≈ revocations issued within the longest token TTL
-3. For strict guarantees, supply a custom store (below) — the built-in store
+3. **Monitor saturation**: set `OnActiveEviction` — invoked once per revocation dropped while still active, outside the store lock (safe to re-enter), so you can log/metric/alert on the fail-open moment:
+   ```go
+   cfg.Blacklist.OnActiveEviction = func(tokenID string, expiresAt time.Time) {
+       log.Printf("WARNING: active revocation evicted: %s", tokenID)
+   }
+   ```
+4. **Poll the snapshot**: `BlacklistStats` reports size, capacity, and the cumulative dropped-active count (counted even without the callback) on demand:
+   ```go
+   stats := processor.BlacklistStats()
+   if stats.Size >= stats.MaxSize {
+       log.Printf("blacklist at capacity: %d/%d, dropped=%d",
+           stats.Size, stats.MaxSize, stats.ActiveEvictions)
+   }
+   ```
+5. For strict guarantees, supply a custom store (below) — the built-in store
    trades strictness for zero operational dependencies
 
 ## Custom Store: Redis Reference Implementation

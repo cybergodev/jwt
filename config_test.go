@@ -166,6 +166,59 @@ func TestConfigValidateBasic(t *testing.T) {
 			},
 			wantError: true,
 		},
+		// Global rate-limit bounds mirror the subject-limiter block above.
+		{
+			name: "Negative global rate limit rate",
+			config: Config{
+				SecretKey:             testSecretKey,
+				AccessTokenTTL:        15 * time.Minute,
+				RefreshTokenTTL:       24 * time.Hour,
+				SigningMethod:         SigningMethodHS256,
+				EnableGlobalRateLimit: true,
+				GlobalRateLimitRate:   -1,
+				GlobalRateLimitWindow: time.Minute,
+			},
+			wantError: true,
+		},
+		{
+			name: "Negative global rate limit window",
+			config: Config{
+				SecretKey:             testSecretKey,
+				AccessTokenTTL:        15 * time.Minute,
+				RefreshTokenTTL:       24 * time.Hour,
+				SigningMethod:         SigningMethodHS256,
+				EnableGlobalRateLimit: true,
+				GlobalRateLimitRate:   100,
+				GlobalRateLimitWindow: -time.Minute,
+			},
+			wantError: true,
+		},
+		{
+			name: "Global rate limit rate above maximum",
+			config: Config{
+				SecretKey:             testSecretKey,
+				AccessTokenTTL:        15 * time.Minute,
+				RefreshTokenTTL:       24 * time.Hour,
+				SigningMethod:         SigningMethodHS256,
+				EnableGlobalRateLimit: true,
+				GlobalRateLimitRate:   1_000_001,
+				GlobalRateLimitWindow: time.Minute,
+			},
+			wantError: true,
+		},
+		{
+			name: "Global rate limit window above maximum",
+			config: Config{
+				SecretKey:             testSecretKey,
+				AccessTokenTTL:        15 * time.Minute,
+				RefreshTokenTTL:       24 * time.Hour,
+				SigningMethod:         SigningMethodHS256,
+				EnableGlobalRateLimit: true,
+				GlobalRateLimitRate:   100,
+				GlobalRateLimitWindow: 31 * 24 * time.Hour,
+			},
+			wantError: true,
+		},
 	}
 
 	for _, tt := range tests {
@@ -264,6 +317,52 @@ func TestNormalizeConfigRateLimit(t *testing.T) {
 		}
 		if normalized.RateLimitWindow != 30*time.Second {
 			t.Errorf("Expected RateLimitWindow=30s, got %v", normalized.RateLimitWindow)
+		}
+	})
+
+	// Global defaults: zero rate becomes 10x the effective subject rate (with
+	// the default-rate fallback when the subject rate is unset), zero window
+	// falls back to the subject window, then the default window.
+	t.Run("global defaults from unset config", func(t *testing.T) {
+		cfg := Config{SecretKey: testSecretKey, EnableGlobalRateLimit: true}
+		normalized := normalizeConfig(cfg)
+
+		if normalized.GlobalRateLimitRate != 1000 {
+			t.Errorf("Expected GlobalRateLimitRate=1000 (10x default 100), got %d", normalized.GlobalRateLimitRate)
+		}
+		if normalized.GlobalRateLimitWindow != time.Minute {
+			t.Errorf("Expected GlobalRateLimitWindow=1m, got %v", normalized.GlobalRateLimitWindow)
+		}
+	})
+
+	t.Run("global rate is 10x the subject rate", func(t *testing.T) {
+		cfg := Config{SecretKey: testSecretKey, EnableGlobalRateLimit: true, RateLimitRate: 7}
+		if got := normalizeConfig(cfg).GlobalRateLimitRate; got != 70 {
+			t.Errorf("Expected GlobalRateLimitRate=70, got %d", got)
+		}
+	})
+
+	t.Run("global window falls back to subject window", func(t *testing.T) {
+		cfg := Config{SecretKey: testSecretKey, EnableGlobalRateLimit: true, RateLimitWindow: 30 * time.Second}
+		if got := normalizeConfig(cfg).GlobalRateLimitWindow; got != 30*time.Second {
+			t.Errorf("Expected GlobalRateLimitWindow=30s, got %v", got)
+		}
+	})
+
+	t.Run("global custom values preserved", func(t *testing.T) {
+		cfg := Config{
+			SecretKey:             testSecretKey,
+			EnableGlobalRateLimit: true,
+			GlobalRateLimitRate:   5000,
+			GlobalRateLimitWindow: 5 * time.Minute,
+		}
+		normalized := normalizeConfig(cfg)
+
+		if normalized.GlobalRateLimitRate != 5000 {
+			t.Errorf("Expected GlobalRateLimitRate=5000, got %d", normalized.GlobalRateLimitRate)
+		}
+		if normalized.GlobalRateLimitWindow != 5*time.Minute {
+			t.Errorf("Expected GlobalRateLimitWindow=5m, got %v", normalized.GlobalRateLimitWindow)
 		}
 	})
 }
@@ -392,6 +491,53 @@ func TestConfigDegenerateKeysNoPanic(t *testing.T) {
 			_, err := New(cfg)
 			if !errors.Is(err, ErrInvalidSecretKey) {
 				t.Errorf("Expected ErrInvalidSecretKey, got %v", err)
+			}
+		})
+	}
+}
+
+// TestWeakSecretKeys covers the IsWeakKey gate applied to SecretKey at
+// construction: weak patterns are rejected, high-entropy keys are accepted.
+func TestWeakSecretKeys(t *testing.T) {
+	tests := []struct {
+		name string
+		key  string
+		weak bool
+	}{
+		// Weak keys
+		{"common password", "password", true},
+		{"too short", "short", true},
+		{"empty", "", true},
+		{"all same char", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", true},
+		{"sequential numbers", "12345678901234567890123456789012", true},
+		{"all zeros", "00000000000000000000000000000000", true},
+		{"all ones", "11111111111111111111111111111111", true},
+		{"repeating pattern", "passwordpasswordpasswordpassword", true},
+		{"keyboard pattern qwerty", "qwertyuiopasdfghjklzxcvbnm123456", true},
+		{"keyboard pattern asdf", "asdfghjklqwertyuiopzxcvbnm123456", true},
+		{"keyboard pattern numeric", "1234567890qwertyuiopasdfghjklzxc", true},
+		{"repeating ab", "abababababababababababababababab", true},
+		{"repeating 123", "123123123123123123123123123123123", true},
+		{"common word padded", "secretsecretsecretsecretsecretsecret", true},
+		{"alphabetical", "abcdefghijklmnopqrstuvwxyz123456", true},
+
+		// Strong keys
+		{"mixed special chars", "Kx9#mP2$vL8@nQ5!wR7&tY3^uI6*oE4%aS1+dF0-gH9~jK2#bN5$cM8@xZ7&vB4!", false},
+		{"strong with year", "Str0ng!S3cr3t#K3y$W1th%Suff1c13nt&Entr0py*2024", false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			p, err := newTestProcessor(tt.key)
+			if tt.weak && err == nil {
+				t.Errorf("Should reject weak key: %s", tt.name)
+			}
+			if !tt.weak {
+				if err != nil {
+					t.Errorf("Should accept strong key %s: %v", tt.name, err)
+				} else {
+					_ = p.Close() // best-effort cleanup
+				}
 			}
 		})
 	}

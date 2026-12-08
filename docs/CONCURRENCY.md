@@ -31,7 +31,7 @@ go func() {
 
 // Goroutine 2
 go func() {
-    claims, _, _ := processor.Validate(token2)
+    claims, _ := processor.Parse(token2)
 }()
 
 // Goroutine 3
@@ -56,19 +56,26 @@ go func() {
 type Processor struct {
     // These fields are protected by atomic operations or mutexes:
     closed           atomic.Bool       // Atomic flag (CAS'd by Close())
-    blacklistManager *Manager          // Thread-safe via its store; the built-in memoryStore holds a sync.RWMutex
+    mu               sync.RWMutex      // Read-locked per operation; write-locked by Close()
+    blacklistManager *internal.Manager // Thread-safe via its store; the built-in memoryStore holds a sync.RWMutex
     rateLimiter      RateLimitProvider // Interface requires thread-safety
 
     // These are read-only after creation:
-    secretKey        []byte         // Immutable after New() (zeroed on Close)
-    asymmetricKey    any            // Immutable after New() (nil'd on Close)
-    verificationKey  any            // Immutable after New() (nil'd on Close)
-    signingMethod    SigningMethod  // Immutable after New()
-    accessTokenTTL   time.Duration  // Immutable after New()
-    refreshTokenTTL  time.Duration  // Immutable after New()
-    issuer           string         // Immutable after New()
-    audience         string         // Immutable after New()
-    clock            ClockProvider  // Immutable after New()
+    secretKey             []byte         // Immutable after New() (zeroed on Close)
+    asymmetricKey         any            // Immutable after New() (nil'd on Close)
+    verificationKey       any            // Immutable after New() (nil'd on Close)
+    signingMethod         SigningMethod  // Immutable after New()
+    signingMethodImpl     internal.Method // Immutable after New() (cached method implementation)
+    accessTokenTTL        time.Duration  // Immutable after New()
+    refreshTokenTTL       time.Duration  // Immutable after New()
+    issuer                string         // Immutable after New()
+    audience              string         // Immutable after New()
+    requireExpiration     bool           // Immutable after New()
+    rejectRefreshAsAccess bool           // Immutable after New()
+    rotateRefreshTokens   bool           // Immutable after New()
+    clockSkew             time.Duration  // Immutable after New()
+    clock                 ClockProvider  // Immutable after New()
+    isAsymmetric          bool           // Immutable after New()
 }
 ```
 
@@ -97,7 +104,7 @@ func init() {
 func handler(w http.ResponseWriter, r *http.Request) {
     // Each request uses the same processor concurrently
     token := r.Header.Get("Authorization")
-    claims, valid, err := processor.Validate(token)
+    claims, err := processor.Parse(token)
     // ...
 }
 ```
@@ -109,11 +116,11 @@ For batch processing with worker pools:
 ```go
 func processTokens(processor *jwt.Processor, tokens <-chan string, results chan<- Result) {
     for token := range tokens {
-        claims, valid, err := processor.Validate(token)
+        claims, err := processor.Parse(token)
         results <- Result{
             Token:  token,
             Claims: claims,
-            Valid:  valid,
+            Valid:  err == nil,
             Error:  err,
         }
     }
@@ -147,29 +154,34 @@ func main() {
 
 ### Pattern 3: Per-Request Context
 
-Pass processor through request context:
+Pass processor through request context. Use a custom key type so context
+values from other middleware cannot collide:
 
 ```go
+type contextKey string
+
+const claimsKey contextKey = "claims"
+
 func middleware(processor *jwt.Processor) func(http.Handler) http.Handler {
     return func(next http.Handler) http.Handler {
         return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
             token := r.Header.Get("Authorization")
-            claims, valid, err := processor.Validate(token)
+            claims, err := processor.Parse(token)
 
-            if !valid || err != nil {
+            if err != nil {
                 http.Error(w, "Unauthorized", http.StatusUnauthorized)
                 return
             }
 
             // Add claims to context
-            ctx := context.WithValue(r.Context(), "claims", claims)
+            ctx := context.WithValue(r.Context(), claimsKey, claims)
             next.ServeHTTP(w, r.WithContext(ctx))
         })
     }
 }
 
 func handler(w http.ResponseWriter, r *http.Request) {
-    claims := r.Context().Value("claims").(jwt.Claims)
+    claims := r.Context().Value(claimsKey).(jwt.Claims)
     // Use claims...
 }
 ```
@@ -236,7 +248,7 @@ func (r *TokenRefresher) GetToken(userID string) (string, error) {
 The library uses these synchronization primitives:
 
 1. **sync.Pool**: Object pooling for buffers and structs
-2. **sync.RWMutex**: Blacklist store operations (built-in MemoryStore)
+2. **sync.RWMutex**: Blacklist store operations (built-in `memoryStore`, unexported)
 3. **atomic.Bool**: Processor closed state
 
 ### Claims Synchronization
@@ -282,7 +294,7 @@ go func() {
 }()
 
 go func() {
-    processor.Validate(token3) // Safe (checks blacklist internally)
+    processor.Parse(token3) // Safe (checks blacklist internally)
 }()
 ```
 
@@ -322,12 +334,20 @@ revoked, _ := processor.IsRevoked(token)
 Every operation is guarded by `beginOp()` / `endOp()`, not a bare atomic check:
 
 ```go
-// beginOp takes the read lock FIRST, then checks the closed flag under it.
+// beginOp is nil-receiver safe, takes the read lock FIRST, then checks the
+// closed flag under it.
 func (p *Processor) beginOp() error {
+    if p == nil {
+        return ErrProcessorClosed
+    }
     p.mu.RLock()
     if p.closed.Load() {
         p.mu.RUnlock()
         return ErrProcessorClosed
+    }
+    if p.clock == nil {
+        p.mu.RUnlock()
+        return ErrProcessorNotInitialized
     }
     return nil
 }
@@ -348,6 +368,9 @@ func (p *Processor) Create(claims CustomClaims) (string, error) {
 
 ```go
 func (p *Processor) Close() error {
+    if p == nil {
+        return ErrProcessorClosed
+    }
     if !p.closed.CompareAndSwap(false, true) {
         return ErrProcessorClosed // already closed
     }
@@ -482,8 +505,7 @@ func TestConcurrentTokenOperations(t *testing.T) {
                     return
                 }
 
-                _, valid, err := processor.Validate(token)
-                if err != nil || !valid {
+                if _, err := processor.Parse(token); err != nil {
                     errs <- fmt.Errorf("validation failed")
                     return
                 }
@@ -518,7 +540,7 @@ func BenchmarkConcurrentValidation(b *testing.B) {
     b.ResetTimer()
     b.RunParallel(func(pb *testing.PB) {
         for pb.Next() {
-            _, _, _ = processor.Validate(token)
+            _, _ = processor.Parse(token)
         }
     })
 }
@@ -563,7 +585,7 @@ func TestStressTokenRevocation(t *testing.T) {
             for j := 0; j < 1000; j++ {
                 claims := &jwt.Claims{UserID: fmt.Sprintf("user-%d", j)}
                 token, _ := processor.Create(claims)
-                processor.Validate(token)
+                processor.Parse(token)
             }
         }()
     }

@@ -2,57 +2,55 @@ package jwt
 
 import (
 	"fmt"
-	"runtime"
 	"testing"
 	"time"
 )
 
-// 🚀 COMPREHENSIVE BENCHMARK TESTS: Performance Analysis
+// Processor benchmarks. RateLimiter benchmarks live in ratelimit_test.go.
+// TokenCreation/BenchmarkTokenValidation cover the two halves separately;
+// the former combined Create+Validate benchmark was removed as their sum.
 
-func BenchmarkTokenCreation(b *testing.B) {
-	// Create processor with disabled rate limiting for benchmarks
+// newBenchProcessor builds a benchmark processor with rate limiting disabled
+// so token-budget counters cannot gate the loop. Mutate is applied to
+// DefaultConfig before construction; the processor closes at benchmark end.
+func newBenchProcessor(b *testing.B, mutate func(*Config)) *Processor {
+	b.Helper()
 	cfg := DefaultConfig()
 	cfg.SecretKey = testSecretKey
 	cfg.AccessTokenTTL = 15 * time.Minute
 	cfg.RefreshTokenTTL = 24 * time.Hour
 	cfg.Issuer = "test-service"
-	cfg.SigningMethod = SigningMethodHS256
 	cfg.Blacklist = DefaultBlacklistConfig()
-
+	if mutate != nil {
+		mutate(&cfg)
+	}
 	processor, err := New(cfg)
 	if err != nil {
 		b.Fatalf("Failed to create processor: %v", err)
 	}
-	// Disable rate limiter for benchmarks
 	processor.rateLimiter = nil
-	defer func() { _ = processor.Close() }() // best-effort cleanup
+	b.Cleanup(func() { _ = processor.Close() })
+	return processor
+}
 
+func BenchmarkTokenCreation(b *testing.B) {
+	processor := newBenchProcessor(b, nil)
 	claims := Claims{
 		UserID:   "user123",
 		Username: "testuser",
 		Role:     "admin",
 	}
 
-	b.ResetTimer()
 	b.ReportAllocs()
-
 	for b.Loop() {
-		_, err := processor.Create(&claims)
-		if err != nil {
+		if _, err := processor.Create(&claims); err != nil {
 			b.Fatalf("Failed to create token: %v", err)
 		}
 	}
 }
 
 func BenchmarkTokenValidation(b *testing.B) {
-	processor, err := newTestProcessor(testSecretKey)
-	if err != nil {
-		b.Fatalf("Failed to create processor: %v", err)
-	}
-	// Disable rate limiter for benchmarks
-	processor.rateLimiter = nil
-	defer func() { _ = processor.Close() }() // best-effort cleanup
-
+	processor := newBenchProcessor(b, nil)
 	claims := Claims{
 		UserID:   "user123",
 		Username: "testuser",
@@ -64,60 +62,16 @@ func BenchmarkTokenValidation(b *testing.B) {
 		b.Fatalf("Failed to create token: %v", err)
 	}
 
-	b.ResetTimer()
 	b.ReportAllocs()
-
 	for b.Loop() {
-		_, _, err := processor.Validate(token)
-		if err != nil {
-			b.Fatalf("Failed to validate token: %v", err)
-		}
-	}
-}
-
-func BenchmarkTokenCreationAndValidation(b *testing.B) {
-	processor, err := newTestProcessor(testSecretKey)
-	if err != nil {
-		b.Fatalf("Failed to create processor: %v", err)
-	}
-	// Disable rate limiter for benchmarks
-	processor.rateLimiter = nil
-	defer func() { _ = processor.Close() }() // best-effort cleanup
-
-	claims := Claims{
-		UserID:   "user123",
-		Username: "testuser",
-		Role:     "admin",
-	}
-
-	b.ResetTimer()
-	b.ReportAllocs()
-
-	for b.Loop() {
-		token, err := processor.Create(&claims)
-		if err != nil {
-			b.Fatalf("Failed to create token: %v", err)
-		}
-
-		_, _, err = processor.Validate(token)
-		if err != nil {
+		if _, err := processor.Parse(token); err != nil {
 			b.Fatalf("Failed to validate token: %v", err)
 		}
 	}
 }
 
 func BenchmarkBlacklistOperations(b *testing.B) {
-	cfg := DefaultConfig()
-	cfg.SecretKey = testSecretKey
-	cfg.Blacklist = DefaultBlacklistConfig()
-	processor, err := New(cfg)
-	if err != nil {
-		b.Fatalf("Failed to create processor: %v", err)
-	}
-	// Disable rate limiter for benchmarks
-	processor.rateLimiter = nil
-	defer func() { _ = processor.Close() }() // best-effort cleanup
-
+	processor := newBenchProcessor(b, nil)
 	claims := Claims{
 		UserID:   "user123",
 		Username: "testuser",
@@ -134,29 +88,19 @@ func BenchmarkBlacklistOperations(b *testing.B) {
 		tokens[i] = token
 	}
 
+	// Exclude the setup creates from the metric: without this, ns/op and
+	// B/op roughly double (the setup performs one Create per measured Revoke).
 	b.ResetTimer()
 	b.ReportAllocs()
-
 	for i := 0; i < b.N; i++ {
-		err := processor.Revoke(tokens[i])
-		if err != nil {
+		if err := processor.Revoke(tokens[i]); err != nil {
 			b.Fatalf("Failed to revoke token: %v", err)
 		}
 	}
 }
 
 func BenchmarkBlacklistValidation(b *testing.B) {
-	cfg := DefaultConfig()
-	cfg.SecretKey = testSecretKey
-	cfg.Blacklist = DefaultBlacklistConfig()
-	processor, err := New(cfg)
-	if err != nil {
-		b.Fatalf("Failed to create processor: %v", err)
-	}
-	// Disable rate limiter for benchmarks
-	processor.rateLimiter = nil
-	defer func() { _ = processor.Close() }() // best-effort cleanup
-
+	processor := newBenchProcessor(b, nil)
 	claims := Claims{
 		UserID:   "user123",
 		Username: "testuser",
@@ -170,8 +114,7 @@ func BenchmarkBlacklistValidation(b *testing.B) {
 		if err != nil {
 			b.Fatalf("Failed to create token %d: %v", i, err)
 		}
-		err = processor.Revoke(token)
-		if err != nil {
+		if err := processor.Revoke(token); err != nil {
 			b.Fatalf("Failed to revoke token %d: %v", i, err)
 		}
 	}
@@ -182,39 +125,26 @@ func BenchmarkBlacklistValidation(b *testing.B) {
 		b.Fatalf("Failed to create valid token: %v", err)
 	}
 
-	b.ResetTimer()
 	b.ReportAllocs()
-
 	for b.Loop() {
-		_, _, err := processor.Validate(validToken)
-		if err != nil {
+		if _, err := processor.Parse(validToken); err != nil {
 			b.Fatalf("Failed to validate token: %v", err)
 		}
 	}
 }
 
 func BenchmarkConcurrentTokenCreation(b *testing.B) {
-	processor, err := newTestProcessor(testSecretKey)
-	if err != nil {
-		b.Fatalf("Failed to create processor: %v", err)
-	}
-	// Disable rate limiter for benchmarks
-	processor.rateLimiter = nil
-	defer func() { _ = processor.Close() }() // best-effort cleanup
-
+	processor := newBenchProcessor(b, nil)
 	claims := Claims{
 		UserID:   "user123",
 		Username: "testuser",
 		Role:     "admin",
 	}
 
-	b.ResetTimer()
 	b.ReportAllocs()
-
 	b.RunParallel(func(pb *testing.PB) {
 		for pb.Next() {
-			_, err := processor.Create(&claims)
-			if err != nil {
+			if _, err := processor.Create(&claims); err != nil {
 				b.Fatalf("Failed to create token: %v", err)
 			}
 		}
@@ -222,14 +152,7 @@ func BenchmarkConcurrentTokenCreation(b *testing.B) {
 }
 
 func BenchmarkConcurrentTokenValidation(b *testing.B) {
-	processor, err := newTestProcessor(testSecretKey)
-	if err != nil {
-		b.Fatalf("Failed to create processor: %v", err)
-	}
-	// Disable rate limiter for benchmarks
-	processor.rateLimiter = nil
-	defer func() { _ = processor.Close() }() // best-effort cleanup
-
+	processor := newBenchProcessor(b, nil)
 	claims := Claims{
 		UserID:   "user123",
 		Username: "testuser",
@@ -241,13 +164,10 @@ func BenchmarkConcurrentTokenValidation(b *testing.B) {
 		b.Fatalf("Failed to create token: %v", err)
 	}
 
-	b.ResetTimer()
 	b.ReportAllocs()
-
 	b.RunParallel(func(pb *testing.PB) {
 		for pb.Next() {
-			_, _, err := processor.Validate(token)
-			if err != nil {
+			if _, err := processor.Parse(token); err != nil {
 				b.Fatalf("Failed to validate token: %v", err)
 			}
 		}
@@ -255,47 +175,23 @@ func BenchmarkConcurrentTokenValidation(b *testing.B) {
 }
 
 func BenchmarkDifferentSigningMethods(b *testing.B) {
-	signingMethods := []SigningMethod{
-		SigningMethodHS256,
-		SigningMethodHS384,
-		SigningMethodHS512,
-	}
-
 	claims := Claims{
 		UserID:   "user123",
 		Username: "testuser",
 		Role:     "admin",
 	}
 
-	for _, method := range signingMethods {
+	for _, method := range []SigningMethod{SigningMethodHS256, SigningMethodHS384, SigningMethodHS512} {
 		b.Run(string(method), func(b *testing.B) {
-			cfg := DefaultConfig()
-			cfg.SecretKey = testSecretKey
-			cfg.AccessTokenTTL = 15 * time.Minute
-			cfg.RefreshTokenTTL = 24 * time.Hour
-			cfg.Issuer = "test-service"
-			cfg.SigningMethod = method
-			cfg.Blacklist = DefaultBlacklistConfig()
+			processor := newBenchProcessor(b, func(c *Config) { c.SigningMethod = method })
 
-			processor, err := New(cfg)
-			if err != nil {
-				b.Fatalf("Failed to create processor: %v", err)
-			}
-			// Disable rate limiter for benchmarks
-			processor.rateLimiter = nil
-			defer func() { _ = processor.Close() }() // best-effort cleanup
-
-			b.ResetTimer()
 			b.ReportAllocs()
-
-			for i := 0; i < b.N; i++ {
+			for b.Loop() {
 				token, err := processor.Create(&claims)
 				if err != nil {
 					b.Fatalf("Failed to create token: %v", err)
 				}
-
-				_, _, err = processor.Validate(token)
-				if err != nil {
+				if _, err := processor.Parse(token); err != nil {
 					b.Fatalf("Failed to validate token: %v", err)
 				}
 			}
@@ -303,68 +199,15 @@ func BenchmarkDifferentSigningMethods(b *testing.B) {
 	}
 }
 
-func BenchmarkMemoryUsage(b *testing.B) {
-	processor, err := newTestProcessor(testSecretKey)
-	if err != nil {
-		b.Fatalf("Failed to create processor: %v", err)
-	}
-	// Disable rate limiter for benchmarks
-	processor.rateLimiter = nil
-	defer func() { _ = processor.Close() }() // best-effort cleanup
-
-	claims := Claims{
-		UserID:   "user123",
-		Username: "testuser",
-		Role:     "admin",
-	}
-
-	// Force garbage collection before starting
-	runtime.GC()
-	var m1 runtime.MemStats
-	runtime.ReadMemStats(&m1)
-
-	b.ResetTimer()
-	b.ReportAllocs()
-
-	for i := 0; i < b.N; i++ {
-		token, err := processor.Create(&claims)
-		if err != nil {
-			b.Fatalf("Failed to create token: %v", err)
-		}
-
-		_, _, err = processor.Validate(token)
-		if err != nil {
-			b.Fatalf("Failed to validate token: %v", err)
-		}
-
-		// Force GC every 1000 iterations to measure memory usage
-		if i%1000 == 0 {
-			runtime.GC()
-		}
-	}
-
-	runtime.GC()
-	var m2 runtime.MemStats
-	runtime.ReadMemStats(&m2)
-
-	b.ReportMetric(float64(m2.Alloc-m1.Alloc)/float64(b.N), "bytes/op")
-}
-
+// BenchmarkLargeClaimsToken measures the Create+Validate cycle at a large
+// claims size (20 permissions, 10 extra fields), isolating claims-scaling cost.
 func BenchmarkLargeClaimsToken(b *testing.B) {
-	processor, err := newTestProcessor(testSecretKey)
-	if err != nil {
-		b.Fatalf("Failed to create processor: %v", err)
-	}
-	// Disable rate limiter for benchmarks
-	processor.rateLimiter = nil
-	defer func() { _ = processor.Close() }() // best-effort cleanup
+	processor := newBenchProcessor(b, nil)
 
-	// Create claims with large data (reduced size for stability)
 	permissions := make([]string, 20)
 	for i := range permissions {
 		permissions[i] = fmt.Sprintf("permission_%d", i)
 	}
-
 	extraData := make(map[string]any)
 	for i := 0; i < 10; i++ {
 		extraData[fmt.Sprintf("field_%d", i)] = fmt.Sprintf("value_%d", i)
@@ -378,39 +221,20 @@ func BenchmarkLargeClaimsToken(b *testing.B) {
 		Extra:       extraData,
 	}
 
-	b.ResetTimer()
 	b.ReportAllocs()
-
-	// Test token creation and validation once before benchmark
-	testToken, err := processor.Create(&claims)
-	if err != nil {
-		b.Fatalf("Failed to create test token: %v", err)
-	}
-	_, valid, err := processor.Validate(testToken)
-	if err != nil {
-		b.Fatalf("Failed to validate test token: %v", err)
-	}
-	if !valid {
-		b.Fatalf("Test token is not valid")
-	}
-
 	for b.Loop() {
 		token, err := processor.Create(&claims)
 		if err != nil {
 			b.Fatalf("Failed to create token: %v", err)
 		}
-
-		_, _, err = processor.Validate(token)
-		if err != nil {
+		if _, err := processor.Parse(token); err != nil {
 			b.Fatalf("Failed to validate token: %v", err)
 		}
 	}
 }
 
 func BenchmarkProcessorCreation(b *testing.B) {
-	b.ResetTimer()
 	b.ReportAllocs()
-
 	for b.Loop() {
 		processor, err := newTestProcessor(testSecretKey)
 		if err != nil {
@@ -420,18 +244,11 @@ func BenchmarkProcessorCreation(b *testing.B) {
 	}
 }
 
+// BenchmarkHighConcurrencyMixed exercises Create/Validate/Revoke interleaved
+// across parallel workers — the mixed-workload shape, including blacklist
+// interplay, rather than any single operation.
 func BenchmarkHighConcurrencyMixed(b *testing.B) {
-	cfg := DefaultConfig()
-	cfg.SecretKey = testSecretKey
-	cfg.Blacklist = DefaultBlacklistConfig()
-	processor, err := New(cfg)
-	if err != nil {
-		b.Fatalf("Failed to create processor: %v", err)
-	}
-	// Disable rate limiter for benchmarks
-	processor.rateLimiter = nil
-	defer func() { _ = processor.Close() }() // best-effort cleanup
-
+	processor := newBenchProcessor(b, nil)
 	claims := Claims{
 		UserID:   "user123",
 		Username: "testuser",
@@ -449,36 +266,29 @@ func BenchmarkHighConcurrencyMixed(b *testing.B) {
 		preTokens[i] = token
 	}
 
-	b.ResetTimer()
 	b.ReportAllocs()
-
 	b.RunParallel(func(pb *testing.PB) {
 		i := 0
 		for pb.Next() {
 			switch i % 4 {
 			case 0: // Create token
-				_, err := processor.Create(&claims)
-				if err != nil {
+				if _, err := processor.Create(&claims); err != nil {
 					b.Fatalf("Failed to create token: %v", err)
 				}
 			case 1: // Validate token
-				tokenIdx := i % numPreTokens
-				_, _, err := processor.Validate(preTokens[tokenIdx])
-				if err != nil {
+				if _, err := processor.Parse(preTokens[i%numPreTokens]); err != nil {
 					b.Fatalf("Failed to validate token: %v", err)
 				}
 			case 2: // Revoke token (occasionally)
 				if i%10 == 0 {
-					tokenIdx := i % numPreTokens
-					_ = processor.Revoke(preTokens[tokenIdx]) // benchmark: error not actionable
+					_ = processor.Revoke(preTokens[i%numPreTokens]) // benchmark: error not actionable
 				}
 			case 3: // Create and validate
 				token, err := processor.Create(&claims)
 				if err != nil {
 					b.Fatalf("Failed to create token: %v", err)
 				}
-				_, _, err = processor.Validate(token)
-				if err != nil {
+				if _, err := processor.Parse(token); err != nil {
 					b.Fatalf("Failed to validate token: %v", err)
 				}
 			}

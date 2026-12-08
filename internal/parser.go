@@ -26,16 +26,24 @@ var (
 	// ErrAlgorithmMismatch indicates that the token's algorithm does not match
 	// the expected signing method.
 	ErrAlgorithmMismatch = errors.New("token algorithm does not match configured signing method")
+
+	// errDuplicateAlgHeader indicates the header declares the top-level "alg"
+	// key more than once. RFC 8259 §8.2 makes duplicate names ambiguous, so
+	// the token is rejected instead of being adjudicated first-match (fast
+	// path) or last-wins (map decode).
+	errDuplicateAlgHeader = errors.New("duplicate alg header parameter")
+
+	// maxAlgEcho bounds algorithm-header values echoed into error strings.
+	maxAlgEcho = 64
 )
 
-// errFastPathFallback signals that the fast path's cheaply-scanned alg could
-// not be trusted (mismatch, unresolvable or insecure method, claims decode
-// error) and the caller should retry via the slow path's full header decode.
-// The DecodeHeaderAlg scan is not JSON-structure-aware: a legal header whose
-// nested object contains an "alg" key before the real one yields a bogus
-// fast alg, and only the slow path can adjudicate such headers. Genuine
-// mismatches are re-derived (and re-reported) by the slow path, so only
-// malformed-input paths pay the extra decode.
+// errFastPathFallback signals that the fast path could not complete (mismatch,
+// unresolvable or insecure method, claims decode error) and the caller should
+// retry via the slow path's full header decode. The slow path re-derives (and
+// re-reports) everything the fast path already checked — the fast alg reading
+// itself is structure-aware and last-wins-exact (see DecodeHeaderAlg), so the
+// two paths cannot disagree on the algorithm; only the error paths pay the
+// extra decode.
 var errFastPathFallback = errors.New("fast path inapplicable")
 
 // parseBufPool pools byte slices for parsing operations.
@@ -74,6 +82,7 @@ func ReleaseCore(c *Core) {
 	c.Raw = ""
 	c.Valid = false
 	c.Alg = ""
+	c.Typ = ""
 	corePool.Put(c)
 }
 
@@ -141,9 +150,9 @@ func ParseWithClaims(tokenString string, claims any, keyFunc func(*Core) (any, e
 		return nil, err
 	}
 
-	alg := DecodeHeaderAlg(part1)
-	if alg != "" {
-		if core, err := parseFastPath(part1, part2, part3, tokenString, alg, claims, keyFunc, expectedAlg); err != errFastPathFallback {
+	alg, typ, fastSafe := DecodeHeaderAlg(part1)
+	if alg != "" && fastSafe {
+		if core, err := parseFastPath(part1, part2, part3, tokenString, alg, typ, claims, keyFunc, expectedAlg); err != errFastPathFallback {
 			return core, err
 		}
 	}
@@ -160,9 +169,9 @@ func ParseWithClaimsHMAC(tokenString string, claims any, hmacKey []byte, expecte
 		return nil, err
 	}
 
-	alg := DecodeHeaderAlg(part1)
-	if alg != "" {
-		if core, err := parseFastPathHMAC(part1, part2, part3, tokenString, alg, claims, hmacKey, expectedAlg); err != errFastPathFallback {
+	alg, typ, fastSafe := DecodeHeaderAlg(part1)
+	if alg != "" && fastSafe {
+		if core, err := parseFastPathHMAC(part1, part2, part3, tokenString, alg, typ, claims, hmacKey, expectedAlg); err != errFastPathFallback {
 			return core, err
 		}
 	}
@@ -170,7 +179,7 @@ func ParseWithClaimsHMAC(tokenString string, claims any, hmacKey []byte, expecte
 	return parseSlowPathHMAC(part1, part2, part3, tokenString, claims, hmacKey, expectedAlg)
 }
 
-func parseFastPath(part1, part2, part3, tokenString, alg string, claims any, keyFunc func(*Core) (any, error), expectedAlg string) (*Core, error) {
+func parseFastPath(part1, part2, part3, tokenString, alg, typ string, claims any, keyFunc func(*Core) (any, error), expectedAlg string) (*Core, error) {
 	method, err := resolveFastClaims(alg, expectedAlg, expectedAlg != "", part2, claims)
 	if err != nil {
 		// The fast alg scan may have misread a structurally-legal header;
@@ -179,6 +188,7 @@ func parseFastPath(part1, part2, part3, tokenString, alg string, claims any, key
 	}
 
 	token := newPooledCore(tokenString, part3, alg, claims)
+	token.Typ = typ
 
 	key, err := keyFunc(token)
 	if err != nil {
@@ -189,7 +199,7 @@ func parseFastPath(part1, part2, part3, tokenString, alg string, claims any, key
 	return verifyAndReturn(token, part1, part2, part3, method, key)
 }
 
-func parseFastPathHMAC(part1, part2, part3, tokenString, alg string, claims any, hmacKey []byte, expectedAlg string) (*Core, error) {
+func parseFastPathHMAC(part1, part2, part3, tokenString, alg, typ string, claims any, hmacKey []byte, expectedAlg string) (*Core, error) {
 	// HMAC always enforces alg-match (ParseWithClaimsHMAC is the sole caller and
 	// always passes the configured method), so enforceAlg is hard-coded true.
 	method, err := resolveFastClaims(alg, expectedAlg, true, part2, claims)
@@ -199,6 +209,7 @@ func parseFastPathHMAC(part1, part2, part3, tokenString, alg string, claims any,
 	}
 
 	token := newPooledCore(tokenString, part3, alg, claims)
+	token.Typ = typ
 
 	return verifyAndReturnHMAC(token, part1, part2, part3, method, hmacKey)
 }
@@ -213,7 +224,7 @@ func resolveFastClaims(alg, expectedAlg string, enforceAlg bool, part2 string, c
 		return nil, ErrAlgorithmMismatch
 	}
 	if isInsecureAlgorithm(alg) {
-		return nil, fmt.Errorf("insecure algorithm not allowed: %s", alg)
+		return nil, fmt.Errorf("insecure algorithm not allowed: %s", SanitizeEcho(alg, maxAlgEcho))
 	}
 
 	method, err := GetInternalSigningMethod(alg)
@@ -277,6 +288,12 @@ func decodeHeaderAndClaims(token *Core, part1, part2, expectedAlg string, enforc
 		return nil, errEmptyHeader
 	}
 
+	// Duplicate "alg" is rejected before any semantic check: structural
+	// validity precedes algorithm adjudication (see duplicateHeaderKey).
+	if dup, ok, decodeErr := headerDuplicateAlg(part1); decodeErr == nil && ok && dup {
+		return nil, errDuplicateAlgHeader
+	}
+
 	algVal, ok := token.Header["alg"].(string)
 	if !ok || algVal == "" {
 		return nil, fmt.Errorf("missing or invalid algorithm in header")
@@ -285,7 +302,7 @@ func decodeHeaderAndClaims(token *Core, part1, part2, expectedAlg string, enforc
 		return nil, ErrAlgorithmMismatch
 	}
 	if isInsecureAlgorithm(algVal) {
-		return nil, fmt.Errorf("insecure algorithm not allowed: %s", algVal)
+		return nil, fmt.Errorf("insecure algorithm not allowed: %s", SanitizeEcho(algVal, maxAlgEcho))
 	}
 
 	method, err := GetInternalSigningMethod(algVal)
@@ -293,6 +310,10 @@ func decodeHeaderAndClaims(token *Core, part1, part2, expectedAlg string, enforc
 		return nil, err
 	}
 	token.Alg = algVal
+	// Cache typ for the Processor's optional gate. The map decode is
+	// last-wins; a non-string typ (or its absence) yields "" — the same
+	// reading DecodeHeaderAlg's fast walk produces.
+	token.Typ, _ = token.Header["typ"].(string)
 
 	if err := DecodeSegment(part2, token.Claims); err != nil {
 		return nil, fmt.Errorf("failed to decode claims: %w", err)
@@ -361,47 +382,44 @@ func buildSigningString(part1, part2 string, bufPtr *[]byte) string {
 }
 
 // ParseUnverified decodes tokenString into claims without checking its
-// signature, returning the parsed Core and the raw header map. Intended only
-// for inspection/logging; callers must never trust the result for auth.
-func ParseUnverified(tokenString string, claims any) (*Core, map[string]any, error) {
+// signature. Intended only for inspection/logging; callers must never trust
+// the result for auth. The header is decoded and validated (non-empty, no
+// insecure algorithm) before the claims are decoded.
+func ParseUnverified(tokenString string, claims any) error {
 	if len(tokenString) == 0 {
-		return nil, nil, errEmptyToken
+		return errEmptyToken
 	}
 	if len(tokenString) > maxTokenLength {
-		return nil, nil, errTokenTooLarge
+		return errTokenTooLarge
 	}
 
-	part1, part2, part3, ok := fastSplit3(tokenString, '.')
+	part1, part2, _, ok := fastSplit3(tokenString, '.')
 	if !ok {
-		return nil, nil, errInvalidTokenFormat
+		return errInvalidTokenFormat
 	}
 
 	var header map[string]any
 	if err := DecodeSegment(part1, &header); err != nil {
-		return nil, nil, fmt.Errorf("failed to decode header: %w", err)
+		return fmt.Errorf("failed to decode header: %w", err)
 	}
 
 	if len(header) == 0 {
-		return nil, nil, errEmptyHeader
+		return errEmptyHeader
+	}
+
+	if dup, ok, decodeErr := headerDuplicateAlg(part1); decodeErr == nil && ok && dup {
+		return errDuplicateAlgHeader
 	}
 
 	if alg, ok := header["alg"].(string); ok && isInsecureAlgorithm(alg) {
-		return nil, nil, fmt.Errorf("insecure algorithm detected: %s", alg)
+		return fmt.Errorf("insecure algorithm detected: %s", SanitizeEcho(alg, maxAlgEcho))
 	}
 
 	if err := DecodeSegment(part2, claims); err != nil {
-		return nil, nil, fmt.Errorf("failed to decode claims: %w", err)
+		return fmt.Errorf("failed to decode claims: %w", err)
 	}
 
-	token := &Core{
-		Header:    header,
-		Claims:    claims,
-		Signature: part3,
-		Raw:       tokenString,
-		Valid:     false,
-	}
-
-	return token, header, nil
+	return nil
 }
 
 var insecureAlgorithms = map[string]struct{}{
@@ -423,7 +441,7 @@ func isInsecureAlgorithm(alg string) bool {
 	// essentially every real token. A single map lookup lets the common case skip
 	// the case-insensitive scan below — profiling showed that scan alone was a
 	// notable validate-path cost, because a valid alg like "HS256" misses the
-	// insecureAlgorithms map and then runs equalFoldASCII against all 11 entries.
+	// insecureAlgorithms map and then runs equalFoldASCII against all 10 entries.
 	// No insecure algorithm is ever registered, so this short-circuit cannot
 	// weaken the check.
 	if _, ok := globalMethods[alg]; ok {

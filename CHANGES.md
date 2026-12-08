@@ -4,6 +4,53 @@ All notable changes to the cybergodev/jwt library will be documented in this fil
 
 ---
 
+## v1.3.0 - Security Hardening, Sharded Concurrency & Performance (2026-12-09)
+
+### Breaking
+
+- `Processor.Validate`/`ValidateInto` removed (deprecated since v1.2.3) — migrate to `Parse`/`ParseInto`; third-party `TokenManager` implementations must swap the two methods
+- HMAC minimum key lengths now follow RFC 7518 §3.0.2 — HS256/384/512 require 32/48/64-byte keys; short keys fail at `New` with `ErrInvalidSecretKey` (previously accepted)
+
+### Added
+
+- `Config.SecretKeyBytes` — `[]byte` HMAC key source with the same tiering/weak-key checks; copied at `New` and zeroed on `Close`; setting both key fields is rejected
+- `Config.EnableGlobalRateLimit`/`GlobalRateLimitRate`/`GlobalRateLimitWindow` — processor-wide token bucket backstopping the subject-keyed limiter against subject rotation
+- `BlacklistConfig.OnActiveEviction` callback and `Processor.BlacklistStats()` — detect/observe still-active revocations evicted under `MaxSize` saturation
+- `ErrBlacklistTTLCapped` — signals a blacklisted token outliving its revocation entry; refresh rotation proceeds instead of failing
+- `ErrClaimsArrayTooLarge` — decoded arrays (`aud`/`permissions`/`scopes`/`extra`) hard-capped at 1000 elements on every parse path, including declined/escaped shapes
+- `ErrProcessorNotInitialized` — operations on a zero-value `Processor` report it instead of panicking
+- `RateLimiter.MaxKeys` — configurable key cap (default 10000), set right after `NewRateLimiter`
+- `Config.ClockSkew` upper bound of 1h (unbounded leeway effectively disabled expiration checking)
+- Duplicate `"alg"` header keys rejected before any semantic check; the header walker reads `alg` exactly like `encoding/json`, so fast/slow paths cannot disagree
+- Error strings sanitize attacker-influenced values — control-character escaping plus 64-byte truncation (CWE-117)
+- Processors dropped without `Close` are reclaimed via `runtime.AddCleanup` — no permanent blacklist cleanup-goroutine leak
+
+### Changed
+
+- Blacklist entries anchored to the token's acceptance window (`exp` + `ClockSkew`, bounded by `MaxBlacklistTTL`) — a revoked token cannot revive inside the leeway window
+- Parsed claims now round-trip through `Create`: validation accepts the JSON scalars and flat `[]any` arrays decoding produces
+- Release-gate fuzz certification: ~266M executions across five targets, zero crashes/divergence; coverage 94.8%→96.1% (root) and 93.1%→94.3% (internal)
+- Docs refreshed: `PERFORMANCE.md` benchmark tables; `API.md`/`BLACKLIST.md`/READMEs cover the new fields, sentinels and stats API
+
+### Fixed
+
+- Newly minted tokens carry a correct `"typ":"JWT"` header (the precomputed constant encoded a truncated `"typ":"JW"`); existing tokens stay valid, new ones differ byte-wise
+- `ParseInto`/`RefreshInto` reset the caller's claims struct on any error — unverified payload data no longer survives a failed parse
+- Typed-nil claims of any `CustomClaims` implementation rejected with `ErrInvalidClaims` (previously only `*Claims` was guarded; others panicked)
+- ECDSA `VerificationKey` curve-method mismatch rejected at `New` (ES256 with a P-384 key previously passed construction and failed every verification)
+- Oversized array caps no longer bypassed via escaped elements/keys; numeric header literals out of `float64` range route to the slow path (fuzz-found)
+- Pool guards: oversized encoder/claims buffers dropped from pools; eviction scratch reused (saturated stores previously allocated ~2.4 MB per batch)
+- `ParseUnverified` no longer leaks a non-pooled `Core` per call; `memoryStore.Add` panic-safe; double-revoke no longer drifts the size counter; `Manager.Close` idempotent
+
+### Performance
+
+- Sharded blacklist store & rate limiter (16 shards, exact global capacity/eviction semantics): mixed workload −42%, hot-key rate limiting −44%
+- Buffered CSPRNG for token IDs (~1 syscall per 256 tokens): concurrent creation −34%, single-thread creation −15%
+- Zero-allocation header walk + SIMD-friendly newline screening: validation 3→1 allocs/op (−13% time), concurrent validation −21%
+- Oversized-array rejection skips the `encoding/json` fallback (~12× allocation amplification removed)
+
+---
+
 ## v1.2.3 - Parse API, Refresh Rotation & Claims JSON Performance (2026-10-10)
 
 ### Added

@@ -1,0 +1,335 @@
+package internal
+
+import (
+	"encoding/base64"
+	"errors"
+	"strings"
+	"testing"
+)
+
+// Segment encoding/decoding tests: DecodeSegment error matrix and the
+// DecodeHeaderAlg buffer-growth paths.
+
+func TestDecodeSegmentErrors(t *testing.T) {
+	tests := []struct {
+		name    string
+		segment string
+		wantErr bool
+	}{
+		{
+			name:    "empty segment",
+			segment: "",
+			wantErr: true,
+		},
+		{
+			// Above maxSegmentLength (87384): the size guard fires before the
+			// base64/JSON steps. (A 5000-char segment never reached this guard —
+			// its error came from the JSON step.)
+			name:    "segment too large",
+			segment: strings.Repeat("a", maxSegmentLength+1),
+			wantErr: true,
+		},
+		{
+			name:    "invalid base64",
+			segment: "!!!invalid!!!",
+			wantErr: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var dest map[string]any
+			err := DecodeSegment(tt.segment, &dest)
+			if (err != nil) != tt.wantErr {
+				t.Errorf("DecodeSegment() error = %v, wantErr %v", err, tt.wantErr)
+			}
+		})
+	}
+}
+
+// decliningUnmarshaler implements FastUnmarshaler but always declines with a
+// non-sentinel error, so DecodeSegment must fall back to encoding/json.
+type decliningUnmarshaler struct{}
+
+func (decliningUnmarshaler) UnmarshalFastJSON([]byte) error {
+	return errors.New("fast scan declined") // any non-sentinel error
+}
+
+// oversizedArrayUnmarshaler declines with the hard-rejection sentinel, which
+// DecodeSegment must surface directly instead of re-running the JSON fallback.
+type oversizedArrayUnmarshaler struct{}
+
+func (oversizedArrayUnmarshaler) UnmarshalFastJSON([]byte) error {
+	return ErrClaimsArrayTooLarge
+}
+
+// TestDecodeSegmentFastUnmarshalerPaths covers the FastUnmarshaler contract:
+// a declining implementation falls back to encoding/json (which owns the
+// authoritative result), the ErrClaimsArrayTooLarge sentinel short-circuits,
+// and a payload decoding past putDecodeBuf's 2048-byte drop guard still
+// round-trips (the grown buffer is dropped, not pooled).
+func TestDecodeSegmentFastUnmarshalerPaths(t *testing.T) {
+	encode := func(payload string) string {
+		return base64.RawURLEncoding.EncodeToString([]byte(payload))
+	}
+
+	t.Run("decline falls back to encoding/json", func(t *testing.T) {
+		// The declining dest forces the fallback; encoding/json then owns the
+		// verdict — valid JSON succeeds (fields it cannot set are ignored),
+		// invalid JSON fails.
+		if err := DecodeSegment(encode(`{"a":1}`), &decliningUnmarshaler{}); err != nil {
+			t.Fatalf("decline + valid JSON must succeed via fallback, err = %v", err)
+		}
+		if err := DecodeSegment(encode(`{invalid`), &decliningUnmarshaler{}); err == nil {
+			t.Fatal("decline + invalid JSON must fail via fallback")
+		}
+	})
+
+	t.Run("array-cap sentinel short-circuits", func(t *testing.T) {
+		err := DecodeSegment(encode(`{"aud":[]}`), oversizedArrayUnmarshaler{})
+		if !errors.Is(err, ErrClaimsArrayTooLarge) {
+			t.Fatalf("errors.Is(err, ErrClaimsArrayTooLarge) = false, err = %v", err)
+		}
+	})
+
+	t.Run("payload beyond the decode-pool drop guard", func(t *testing.T) {
+		big := `{"k":"` + strings.Repeat("a", 3000) + `"}`
+		var dest map[string]any
+		if err := DecodeSegment(encode(big), &dest); err != nil {
+			t.Fatalf("large legal payload must decode, err = %v", err)
+		}
+		if s, _ := dest["k"].(string); len(s) != 3000 {
+			t.Errorf("dest[k] length = %d, want 3000", len(s))
+		}
+	})
+}
+
+// TestDecodeHeaderAlgBufferPaths covers DecodeHeaderAlg's two buffer paths:
+// the stack buffer for typical headers (decoded size <= headerStackBuf) and
+// the pooled fallback for larger ones, plus the size guards.
+func TestDecodeHeaderAlgBufferPaths(t *testing.T) {
+	encode := func(json string) string {
+		return base64.RawURLEncoding.EncodeToString([]byte(json))
+	}
+
+	// Typical header: decodes to 27 bytes — well within the stack buffer.
+	typical := encode(`{"alg":"HS256","typ":"JWT"}`)
+	if got, typ, safe := DecodeHeaderAlg(typical); got != "HS256" || typ != "JWT" || !safe {
+		t.Errorf("DecodeHeaderAlg(typical) = (%q, %q), safe=%v, want (%q, %q) + safe", got, typ, safe, "HS256", "JWT")
+	}
+
+	// Oversized-but-legal header: decoded size beyond headerStackBuf must
+	// still resolve alg via the pooled-buffer path, wherever alg sits.
+	kid := strings.Repeat("k", 300)
+	for name, header := range map[string]string{
+		"alg first":  `{"alg":"ES384","typ":"JWT","kid":"` + kid + `"}`,
+		"alg last":   `{"typ":"JWT","kid":"` + kid + `","alg":"PS512"}`,
+		"no alg":     `{"typ":"JWT","kid":"` + kid + `"}`,
+		"non-string": `{"typ":"JWT","kid":"` + kid + `","alg":123}`,
+	} {
+		want := ""
+		wantTyp := "JWT"
+		// A verifiable structure with no duplicate is fastSafe even when no
+		// usable alg was found — the empty alg itself sends the parser to the
+		// slow path, and the walker's structural verdict stays authoritative.
+		wantSafe := true
+		switch name {
+		case "alg first":
+			want = "ES384"
+		case "alg last":
+			want = "PS512"
+		}
+		got, typ, safe := DecodeHeaderAlg(encode(header))
+		if got != want || typ != wantTyp || safe != wantSafe {
+			t.Errorf("DecodeHeaderAlg(%s) = (%q, %q), safe=%v, want (%q, %q) + safe=%v", name, got, typ, safe, want, wantTyp, wantSafe)
+		}
+	}
+
+	// Guard rails.
+	if got, _, _ := DecodeHeaderAlg(strings.Repeat("A", maxSegmentLength+1)); got != "" {
+		t.Errorf("DecodeHeaderAlg(oversized) = %q, want empty", got)
+	}
+	if got, _, _ := DecodeHeaderAlg("!!!not-base64!!!"); got != "" {
+		t.Errorf("DecodeHeaderAlg(invalid base64) = %q, want empty", got)
+	}
+	if got, _, _ := DecodeHeaderAlg(""); got != "" {
+		t.Errorf("DecodeHeaderAlg(empty) = %q, want empty", got)
+	}
+}
+
+// TestDecodeHeaderAlgDuplicateAlg pins the fastSafe contract of the duplicate
+// "alg" detection: duplicated top-level keys make the header unsafe for the
+// fast path, escaped-key duplicates are unescaped before comparison, keys
+// inside values or nested containers never count, and unique-key headers
+// stay safe.
+func TestDecodeHeaderAlgDuplicateAlg(t *testing.T) {
+	encode := func(json string) string {
+		return base64.RawURLEncoding.EncodeToString([]byte(json))
+	}
+	tests := []struct {
+		name     string
+		header   string
+		wantAlg  string
+		wantTyp  string
+		wantSafe bool
+	}{
+		{"unique", `{"alg":"HS256","typ":"JWT"}`, "HS256", "JWT", true},
+		{"unique reversed", `{"typ":"JWT","alg":"HS256"}`, "HS256", "JWT", true},
+		{"no typ", `{"alg":"HS256"}`, "HS256", "", true},
+		{"dup typ last wins", `{"typ":"at+jwt","typ":"JWT","alg":"HS256"}`, "HS256", "JWT", true},
+		{"dup typ non-string clears", `{"typ":"JWT","typ":123,"alg":"HS256"}`, "HS256", "", true},
+		{"typ escaped value", `{"alg":"HS256","typ":"\u004aWT"}`, "HS256", "JWT", true},
+		{"dup plain", `{"alg":"HS256","alg":"HS384"}`, "", "", false},
+		{"dup reversed", `{"alg":"HS384","alg":"HS256"}`, "", "", false},
+		{"dup escaped key", `{"a\u006Cg":"HS256","alg":"HS384","typ":"JWT"}`, "", "", false},
+		{"alg inside value", `{"x":"\"alg\":\"HS384\"","alg":"HS256"}`, "HS256", "", true},
+		{"alg inside nested object", `{"a":{"alg":"HS384"},"alg":"HS256"}`, "HS256", "", true},
+		{"alg inside array", `{"a":["alg","HS384"],"alg":"HS256"}`, "HS256", "", true},
+		{"case differs not dup", `{"ALG":"HS384","alg":"HS256"}`, "HS256", "", true},
+		{"trailing garbage", `{"alg":"HS256"} x`, "", "", false},
+		{"missing colon", `{"alg" "HS256"}`, "", "", false},
+		{"unterminated", `{"alg":"HS256"`, "", "", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, typ, safe := DecodeHeaderAlg(encode(tt.header))
+			if got != tt.wantAlg || typ != tt.wantTyp || safe != tt.wantSafe {
+				t.Errorf("DecodeHeaderAlg(%s) = (%q, %q, %v), want (%q, %q, %v)", tt.header, got, typ, safe, tt.wantAlg, tt.wantTyp, tt.wantSafe)
+			}
+		})
+	}
+}
+
+// TestHeaderDuplicateAlgGuards covers headerDuplicateAlg's decode-error path.
+func TestHeaderDuplicateAlgGuards(t *testing.T) {
+	if _, _, err := headerDuplicateAlg(""); err == nil {
+		t.Error("headerDuplicateAlg(empty) must surface the decode error")
+	}
+	// Unverifiable structure: no dup verdict and no error.
+	dup, ok, err := headerDuplicateAlg(base64.RawURLEncoding.EncodeToString([]byte(`[1,2]`)))
+	if err != nil || ok || dup {
+		t.Errorf("headerDuplicateAlg(array) = (%v, %v, %v), want (false, false, nil)", dup, ok, err)
+	}
+}
+
+// TestScanTopLevelAlg drives the header walker directly over the value shapes
+// its skippers must handle: literals (true/false/null), numbers including the
+// out-of-range forms that fall to the slow path (the v1.3.0 1E700 fix),
+// whitespace variants, and nested containers.
+func TestScanTopLevelAlg(t *testing.T) {
+	tests := []struct {
+		name    string
+		header  string
+		wantAlg string
+		wantOK  bool
+	}{
+		{"whitespace around colon", `{"alg" : "HS256"}`, "HS256", true},
+		{"whitespace padded", ` { "alg":"HS256" } `, "HS256", true},
+		{"literal true value on other key", `{"flag":true,"alg":"HS256"}`, "HS256", true},
+		{"literal false value on other key", `{"flag":false,"alg":"HS256"}`, "HS256", true},
+		{"literal null value on other key", `{"flag":null,"alg":"HS256"}`, "HS256", true},
+		{"negative zero number", `{"n":-0,"alg":"HS256"}`, "HS256", true},
+		{"number with exponent", `{"n":1e3,"alg":"HS256"}`, "HS256", true},
+		{"nested array and object values", `{"a":[1,{"x":null}],"alg":"HS256"}`, "HS256", true},
+		// Overflow fails the walker (ok=false) so the header falls to the slow
+		// path for encoding/json's canonical error; underflow parses as zero
+		// without error and stays on the fast path.
+		{"overflow number on other key", `{"n":1E700,"alg":"HS256"}`, "", false},
+		{"underflow number on other key", `{"n":1e-400,"alg":"HS256"}`, "HS256", true},
+		{"leading zero number", `{"n":01,"alg":"HS256"}`, "", false},
+		{"out-of-range number as alg value", `{"alg":1E700}`, "", false},
+		{"number as alg value", `{"alg":42}`, "", true}, // alg present, non-string: alg nil, ok=true
+		{"empty object", `{}`, "", true},
+		{"non-object top level", `[1,2]`, "", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			alg, typ, _, ok := scanTopLevelAlg([]byte(tt.header))
+			if ok != tt.wantOK {
+				t.Fatalf("ok = %v, want %v", ok, tt.wantOK)
+			}
+			if ok && string(alg) != tt.wantAlg {
+				t.Errorf("alg = %q, want %q", alg, tt.wantAlg)
+			}
+			// No header in this table carries typ; the walker must not
+			// fabricate one.
+			if ok && typ != nil {
+				t.Errorf("typ = %q, want none", typ)
+			}
+		})
+	}
+}
+
+// TestUnescapedJSONString covers the string scanner's contract: escape-free
+// fast return, every escape form, and the failure modes (invalid escape, raw
+// control byte, dangling backslash, unterminated).
+func TestUnescapedJSONString(t *testing.T) {
+	// unicodeEscapedInput is `"Aé"` with the é written as é escape text.
+	// Built via byte concatenation because the file-writing tool layer swallows
+	// \uXXXX sequences (same reason escapedAlgHeaderBytes in parser_test.go
+	// uses byte concatenation).
+	unicodeEscapedInput := `"` + string([]byte{0x5c, 0x75, 0x30, 0x30, 0x34, 0x31, 0x5c, 0x75, 0x30, 0x30, 0x65, 0x39}) + `"`
+
+	tests := []struct {
+		name    string
+		input   string
+		want    string
+		wantOK  bool
+		wantEnd int // index past closing quote; -1 skips the check
+	}{
+		{"plain", `"hello"`, "hello", true, 7},
+		{"escaped quote", `"a\"b"`, `a"b`, true, 6},
+		{"escaped backslash", `"a\\b"`, `a\b`, true, 6},
+		{"all short escapes", `"\b\f\n\r\t/"`, "\b\f\n\r\t/", true, 13},
+		{"unicode escape", unicodeEscapedInput, "Aé", true, 14},
+		{"lone surrogate becomes replacement", `"\ud800"`, "�", true, 8},
+		{"invalid escape", `"a\qb"`, "", false, -1},
+		{"raw control byte", "\"a\x01b\"", "", false, -1},
+		{"dangling backslash", `"ab\`, "", false, -1},
+		{"unterminated", `"abc`, "", false, -1},
+		{"empty string", `""`, "", true, 2},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, end, ok := UnescapedJSONString([]byte(tt.input), 0)
+			if ok != tt.wantOK {
+				t.Fatalf("ok = %v, want %v", ok, tt.wantOK)
+			}
+			if ok && got != tt.want {
+				t.Errorf("value = %q, want %q", got, tt.want)
+			}
+			if ok && tt.wantEnd >= 0 && end != tt.wantEnd {
+				t.Errorf("end = %d, want %d", end, tt.wantEnd)
+			}
+		})
+	}
+}
+
+// TestSanitizeEcho covers the error-echo sanitizer: pass-through of printable
+// ASCII, truncation with the ".." marker (including the max<4 clamp), and
+// \xNN escaping of non-printable and non-ASCII bytes.
+func TestSanitizeEcho(t *testing.T) {
+	tests := []struct {
+		name string
+		in   string
+		max  int
+		want string
+	}{
+		{"printable passthrough", "plain-value", 64, "plain-value"},
+		{"exactly max is not truncated", "abcdef", 6, "abcdef"},
+		{"truncated with marker", "abcdefgh", 6, "abcdef.."},
+		{"max below 4 clamps to 4", "abcdefgh", 0, "abcd.."},
+		{"control byte escaped", "a\x01b", 64, `a\x01b`},
+		{"del escaped", "a\x7fb", 64, `a\x7fb`},
+		{"high byte escaped", "a\xffb", 64, `a\xffb`},
+		{"escape and truncation combined", "\x00abcdefgh", 6, `\x00abcde..`},
+		{"empty", "", 64, ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := SanitizeEcho(tt.in, tt.max); got != tt.want {
+				t.Errorf("SanitizeEcho(%q, %d) = %q, want %q", tt.in, tt.max, got, tt.want)
+			}
+		})
+	}
+}

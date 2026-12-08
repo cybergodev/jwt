@@ -3,6 +3,7 @@ package jwt
 import (
 	"fmt"
 	"math/bits"
+	"strings"
 )
 
 const (
@@ -11,7 +12,10 @@ const (
 	maxExtraSize    = 50
 )
 
-func validateClaims(claims *Claims) error {
+// validateBuiltinClaims deep-validates the built-in *Claims: its Validate
+// method, registered-claims strings, and every application field (length
+// limits, injection patterns, Extra shapes).
+func validateBuiltinClaims(claims *Claims) error {
 	if err := claims.Validate(); err != nil {
 		return err
 	}
@@ -55,11 +59,32 @@ func validateClaims(claims *Claims) error {
 	// the Field lazily: the "extra."+key concatenation is paid only on the
 	// error path, not once (or per item) on the hot path.
 	for key, value := range claims.Extra {
+		// Keys are identifiers, not text: reject newlines outright. Values keep
+		// allowing \t/\n/\r (legitimate text content); a newline inside a KEY,
+		// however, forges log lines downstream once the key is rendered from
+		// claims. (\x00-\x08 etc. are rejected by stringError's control check.)
+		// Two IndexByte scans beat ContainsAny here: \r/\n exist only as single
+		// bytes in UTF-8 (continuation bytes are ≥ 0x80), so byte-wise matching
+		// is rune-wise exact, and IndexByte is SIMD-vectorized while ContainsAny
+		// decodes UTF-8 rune-by-rune for short strings.
+		if strings.IndexByte(key, '\r') >= 0 || strings.IndexByte(key, '\n') >= 0 {
+			return &ValidationError{
+				Field:   "extra." + key,
+				Message: "must not contain newline",
+			}
+		}
 		if e := stringError(key, maxStringLength); e != nil {
 			e.Field = "extra." + key
 			return e
 		}
 		switch v := value.(type) {
+		case nil:
+			// JSON null: decoding produces it (setExtraMap) and appendExtra
+			// re-emits null; nothing to validate.
+		case bool, int, int64, float64:
+			// JSON scalars: produced by decoding external tokens and
+			// serialized by appendExtra; accepted so parsed claims can be
+			// re-signed via Create.
 		case string:
 			if e := stringError(v, maxStringLength); e != nil {
 				e.Field = "extra." + key
@@ -70,6 +95,44 @@ func validateClaims(claims *Claims) error {
 				if e := stringError(item, maxStringLength); e != nil {
 					e.Field = "extra." + key
 					return e
+				}
+			}
+		case []any:
+			// Decoded arrays arrive as []any (encoding/json's shape for
+			// interface{} values); flat scalar arrays get the same limits.
+			if len(v) > maxArraySize {
+				return &ValidationError{
+					Field:   "extra." + key,
+					Message: fmt.Sprintf("exceeds maximum of %d items", maxArraySize),
+				}
+			}
+			for _, item := range v {
+				if item == nil {
+					continue
+				}
+				switch it := item.(type) {
+				case string:
+					if e := stringError(it, maxStringLength); e != nil {
+						e.Field = "extra." + key
+						return e
+					}
+				case bool, int, int64, float64:
+					// scalar element
+				case map[string]any:
+					return &ValidationError{
+						Field:   "extra." + key,
+						Message: "nested maps not allowed",
+					}
+				case []any:
+					return &ValidationError{
+						Field:   "extra." + key,
+						Message: "nested arrays not allowed",
+					}
+				default:
+					return &ValidationError{
+						Field:   "extra." + key,
+						Message: fmt.Sprintf("unsupported element type %T", item),
+					}
 				}
 			}
 		case map[string]any:
@@ -135,7 +198,10 @@ func stringError(value string, maxLength int) *ValidationError {
 				Message: "invalid control character",
 			}
 		}
-		if i < patternEnd && matchPatternsAt(value, i, patternMask[value[i]]) {
+		// flagPatterns gates the pattern scan explicitly: control bytes never
+		// start a pattern, so the flags are disjoint today — keep that
+		// dependency visible instead of relying on the bare flags != 0 above.
+		if flags&flagPatterns != 0 && i < patternEnd && matchPatternsAt(value, i, patternMask[value[i]]) {
 			return &ValidationError{
 				Message: "suspicious pattern detected",
 			}
@@ -274,7 +340,7 @@ func matchPatternsAt(value string, pos int, mask uint64) bool {
 
 // validateRegisteredClaimsStrings validates string fields in RegisteredClaims
 // for length limits and injection patterns. Used for custom claims types
-// that don't go through the deep validateClaims path.
+// that don't go through the deep validateBuiltinClaims path.
 func validateRegisteredClaimsStrings(rc *RegisteredClaims) error {
 	if err := validateString("Issuer", rc.Issuer, maxStringLength); err != nil {
 		return err

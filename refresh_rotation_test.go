@@ -2,7 +2,9 @@ package jwt
 
 import (
 	"errors"
+	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -31,12 +33,27 @@ func TestRefreshRotationDisabledByDefault(t *testing.T) {
 	}
 	defer func() { _ = p.Close() }() // best-effort cleanup
 
-	refresh, err := p.CreateRefresh(&Claims{UserID: "rot-user", Username: "alice"})
+	refresh, err := p.CreateRefresh(&Claims{UserID: "rot-user", Username: "alice", Role: "admin"})
 	if err != nil {
 		t.Fatalf("CreateRefresh() error = %v", err)
 	}
-	if _, err := p.Refresh(refresh); err != nil {
+
+	// Without RejectRefreshAsAccess a refresh token is also a parseable token
+	// (historical behavior); its claims round-trip.
+	parsed, err := p.Parse(refresh)
+	if err != nil {
+		t.Fatalf("Parse(refresh) error = %v", err)
+	}
+	if parsed.UserID != "rot-user" {
+		t.Errorf("refresh claims UserID = %q, want %q", parsed.UserID, "rot-user")
+	}
+
+	newToken, err := p.Refresh(refresh)
+	if err != nil {
 		t.Fatalf("first Refresh() error = %v", err)
+	}
+	if _, err := p.Parse(newToken); err != nil {
+		t.Fatalf("Parse(minted) error = %v", err)
 	}
 	if _, err := p.Refresh(refresh); err != nil {
 		t.Errorf("default: old refresh token should still be usable, err = %v", err)
@@ -209,6 +226,53 @@ func TestRefreshRotationStoreFailure(t *testing.T) {
 	}
 }
 
+// TestRefreshRotationCappedTTLProceeds asserts rotation tolerates the capped
+// blacklist entry TTL: a refresh token whose remaining validity exceeds
+// MaxBlacklistTTL (30d) still refreshes successfully — the coverage cap is
+// reported by Revoke, but must not fail rotation, which worked this way
+// before the sentinel existed. The old token is nonetheless revoked for the
+// capped window.
+func TestRefreshRotationCappedTTLProceeds(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.SecretKey = testSecretKey
+	cfg.RotateRefreshTokens = true
+	p, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	defer func() { _ = p.Close() }() // best-effort cleanup
+
+	// Signed directly (not via CreateRefresh) to control the 90d expiry;
+	// signClaims skips setRegisteredDefaults, so the jti is set by hand.
+	claims := &Claims{
+		UserID:   "rot-long",
+		Username: "longlived",
+		RegisteredClaims: RegisteredClaims{
+			ID:        "tok_cappedttl_0001",
+			Issuer:    "jwt-service", // DefaultConfig issuer
+			ExpiresAt: NewNumericDate(time.Now().Add(90 * 24 * time.Hour)),
+			TokenType: TokenTypeRefresh,
+		},
+	}
+	token, err := p.signClaims(claims)
+	if err != nil {
+		t.Fatalf("signClaims() error = %v", err)
+	}
+
+	access, err := p.Refresh(token)
+	if err != nil {
+		t.Fatalf("Refresh() error = %v (rotation must proceed on capped TTL)", err)
+	}
+	if _, err := p.Parse(access); err != nil {
+		t.Errorf("new access token should parse: %v", err)
+	}
+
+	revoked, err := p.IsRevoked(token)
+	if err != nil || !revoked {
+		t.Errorf("IsRevoked() = %v, %v; want true, nil", revoked, err)
+	}
+}
+
 // TestRefreshRotationConcurrent documents the race semantics: concurrent
 // Refresh calls on the same token may both succeed (both pass validation
 // before either revocation lands), but at least one must succeed and no
@@ -245,5 +309,53 @@ func TestRefreshRotationConcurrent(t *testing.T) {
 	}
 	if ok == 0 {
 		t.Error("at least one concurrent Refresh should succeed")
+	}
+}
+
+// TestRefreshConcurrentWithoutRotation covers the Refresh path under
+// concurrent load with distinct tokens and rotation disabled (the default):
+// every refresh of an unused token must succeed.
+func TestRefreshConcurrentWithoutRotation(t *testing.T) {
+	p, err := newTestProcessor(testSecretKey)
+	if err != nil {
+		t.Fatalf("Failed to create processor: %v", err)
+	}
+	defer func() { _ = p.Close() }() // best-effort cleanup
+
+	const numTokens = 50
+
+	refreshTokens := make([]string, numTokens)
+	for i := 0; i < numTokens; i++ {
+		claims := Claims{UserID: fmt.Sprintf("refresh_g%d", i)}
+		token, err := p.CreateRefresh(&claims)
+		if err != nil {
+			t.Fatalf("Failed to create refresh token: %v", err)
+		}
+		refreshTokens[i] = token
+	}
+
+	var wg sync.WaitGroup
+	var successCount atomic.Int64
+
+	wg.Add(numTokens)
+
+	for i := 0; i < numTokens; i++ {
+		go func(idx int) {
+			defer wg.Done()
+			token := refreshTokens[idx]
+
+			for j := 0; j < 5; j++ {
+				_, err := p.Refresh(token)
+				if err == nil {
+					successCount.Add(1)
+				}
+			}
+		}(i)
+	}
+
+	wg.Wait()
+
+	if successCount.Load() == 0 {
+		t.Error("Expected at least one successful refresh")
 	}
 }

@@ -1,0 +1,36 @@
+goos: windows
+goarch: amd64
+pkg: github.com/cybergodev/jwt
+cpu: Intel(R) Core(TM) Ultra 9 185H
+BenchmarkLargeClaimsToken-22    	  136490	      9764 ns/op	    3304 B/op	      21 allocs/op
+PASS
+goos: windows
+goarch: amd64
+pkg: github.com/cybergodev/jwt
+cpu: Intel(R) Core(TM) Ultra 9 185H
+BenchmarkLargeClaimsToken-22    	  119229	      9575 ns/op	    3305 B/op	      21 allocs/op
+PASS
+goos: windows
+goarch: amd64
+pkg: github.com/cybergodev/jwt
+cpu: Intel(R) Core(TM) Ultra 9 185H
+BenchmarkLargeClaimsToken-22    	  135978	      9342 ns/op	    3305 B/op	      21 allocs/op
+PASS
+goos: windows
+goarch: amd64
+pkg: github.com/cybergodev/jwt
+cpu: Intel(R) Core(TM) Ultra 9 185H
+BenchmarkLargeClaimsToken-22    	  117646	      8963 ns/op	    3305 B/op	      21 allocs/op
+PASS
+goos: windows
+goarch: amd64
+pkg: github.com/cybergodev/jwt
+cpu: Intel(R) Core(TM) Ultra 9 185H
+BenchmarkLargeClaimsToken-22    	  121606	      9081 ns/op	    3305 B/op	      21 allocs/op
+PASS
+goos: windows
+goarch: amd64
+pkg: github.com/cybergodev/jwt
+cpu: Intel(R) Core(TM) Ultra 9 185H
+BenchmarkLargeClaimsToken-22    	  129946	      8991 ns/op	    3306 B/op	      21 allocs/op
+PASS

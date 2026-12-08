@@ -104,7 +104,7 @@ func customClaimsExample(processor *jwt.Processor) {
 	fmt.Println("Token created with custom claims")
 
 	// ParseInto verifies the token and populates the provided struct in
-	// place. It replaces the deprecated ValidateInto.
+	// place.
 	parsed := &AppClaims{}
 	if _, err := processor.ParseInto(token, parsed); err != nil {
 		log.Fatalf("Failed to validate token: %v", err)
@@ -116,11 +116,13 @@ func customClaimsExample(processor *jwt.Processor) {
 }
 
 func builtInClaimsExample(processor *jwt.Processor) {
-	// Use the built-in Claims type with Extra for arbitrary additional fields
+	// Use the built-in Claims type with OAuth-style scopes and the Extra
+	// map for arbitrary additional fields
 	claims := jwt.Claims{
 		UserID:   "user456",
 		Username: "developer",
 		Role:     "team_member",
+		Scopes:   []string{"repo:read", "repo:write"},
 		Extra: map[string]any{
 			"team_id":    "team-xyz",
 			"level":      "senior",
@@ -140,6 +142,7 @@ func builtInClaimsExample(processor *jwt.Processor) {
 
 	fmt.Printf("Built-in claims validated: UserID=%s, Username=%s\n",
 		parsed.UserID, parsed.Username)
+	fmt.Printf("  Scopes: %v\n", parsed.Scopes)
 	if teamID, ok := parsed.Extra["team_id"].(string); ok {
 		fmt.Printf("  Extra - TeamID: %s, Level: %s\n",
 			teamID, parsed.Extra["level"])

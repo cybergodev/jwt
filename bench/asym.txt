@@ -1,0 +1,18 @@
+goos: windows
+goarch: amd64
+pkg: github.com/cybergodev/jwt/dev_test
+cpu: Intel(R) Core(TM) Ultra 9 185H
+BenchmarkRS256CreateValidateTmp-22    	    1305	    969889 ns/op	    2984 B/op	      15 allocs/op
+BenchmarkRS256CreateValidateTmp-22    	    1122	   1056127 ns/op	    2986 B/op	      15 allocs/op
+BenchmarkRS256CreateValidateTmp-22    	    1090	   1085469 ns/op	    2991 B/op	      15 allocs/op
+BenchmarkRS256CreateValidateTmp-22    	    1116	    937503 ns/op	    2988 B/op	      15 allocs/op
+BenchmarkRS256CreateValidateTmp-22    	    1507	    789071 ns/op	    2973 B/op	      15 allocs/op
+BenchmarkRS256CreateValidateTmp-22    	    1557	    776288 ns/op	    2976 B/op	      15 allocs/op
+BenchmarkES256CreateValidateTmp-22    	   12830	     93790 ns/op	    7916 B/op	      83 allocs/op
+BenchmarkES256CreateValidateTmp-22    	   12801	     99240 ns/op	    7917 B/op	      83 allocs/op
+BenchmarkES256CreateValidateTmp-22    	   12104	     99448 ns/op	    7916 B/op	      83 allocs/op
+BenchmarkES256CreateValidateTmp-22    	   10000	    106391 ns/op	    7917 B/op	      83 allocs/op
+BenchmarkES256CreateValidateTmp-22    	   10000	    105349 ns/op	    7917 B/op	      83 allocs/op
+BenchmarkES256CreateValidateTmp-22    	   10000	    101659 ns/op	    7917 B/op	      83 allocs/op
+PASS
+ok  	github.com/cybergodev/jwt/dev_test	14.589s

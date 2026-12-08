@@ -3,6 +3,7 @@ package jwt
 import (
 	"errors"
 	"fmt"
+	"reflect"
 	"time"
 
 	"github.com/cybergodev/jwt/internal"
@@ -11,12 +12,15 @@ import (
 // CustomClaims defines the interface for custom claims types.
 // Types implementing this interface can be used with Processor methods that accept CustomClaims.
 //
-// Validation contract:
-// For types other than *Claims, the Processor calls Validate() followed by
+// Validation contract (creation paths — Create/CreateRefresh):
+// For types other than *Claims, creation calls Validate() followed by
 // registered claims string sanitization (length limits and injection pattern
 // checks on Issuer, Subject, ID, Audience). Custom struct fields are NOT
 // deeply validated — implementers are responsible for validating their own
 // fields in the Validate() method.
+// The parse paths (Parse/ParseInto) run only the standard registered-claim
+// checks plus the claims' Validate method; string sanitization is not
+// re-applied there.
 //
 // Example:
 //
@@ -47,8 +51,10 @@ type CustomClaims interface {
 }
 
 // RateLimitKeyer is an optional interface that custom claims types can implement
-// to provide a rate limit key when the Subject field is empty.
-// If not implemented, rate limiting is skipped for requests with an empty Subject.
+// to provide a rate limit key when the Subject field is empty. (The built-in
+// *Claims does not need it: its key resolves Subject → UserID → Username.)
+// If not implemented, rate limiting is skipped for requests whose custom claims
+// carry an empty Subject.
 //
 // Example:
 //
@@ -59,21 +65,27 @@ type RateLimitKeyer interface {
 	RateLimitKey() string
 }
 
-// requireNonNilClaims rejects a nil claims value — either a nil interface or
-// a typed-nil *Claims, which boxes as a non-nil CustomClaims yet would
-// nil-panic on the first pointer-receiver method call. Shared by the create
-// paths (via validateCustomClaims) and the *Into parse paths so every
-// entry point reports the same ErrInvalidClaims for the same misuse.
-// Typed-nil values of other custom types are not detectable here without
-// reflection; for them the parse pipeline's json.Unmarshal rejects a nil
-// destination with *InvalidUnmarshalError, and FastUnmarshaler implementations
-// are contractually required to return an error rather than panic on a nil
-// receiver (see the interface documentation in internal/encoding.go).
+// requireNonNilClaims rejects a nil claims value — a nil interface, a
+// typed-nil *Claims, or a typed-nil pointer of any other CustomClaims
+// implementation. All three box as a non-nil interface value yet would
+// nil-panic on the first pointer-receiver method call (Validate /
+// GetRegisteredClaims); every claims-taking entry point reports
+// ErrInvalidClaims instead (SEC-003). Shared by the create paths (via
+// validateCustomClaims) and the *Into parse paths so the error is identical
+// for the same misuse. Non-*Claims typed nils are detected via reflection —
+// the only way to see through the interface box; value-type implementations
+// cannot be nil.
 func requireNonNilClaims(claims CustomClaims) error {
 	if claims == nil {
 		return fmt.Errorf("%w: claims must not be nil", ErrInvalidClaims)
 	}
-	if c, ok := claims.(*Claims); ok && c == nil {
+	if c, ok := claims.(*Claims); ok {
+		if c == nil {
+			return fmt.Errorf("%w: claims must not be nil", ErrInvalidClaims)
+		}
+		return nil
+	}
+	if v := reflect.ValueOf(claims); v.Kind() == reflect.Pointer && v.IsNil() {
 		return fmt.Errorf("%w: claims must not be nil", ErrInvalidClaims)
 	}
 	return nil
@@ -87,8 +99,8 @@ func validateCustomClaims(claims CustomClaims) error {
 		return err
 	}
 	if c, ok := claims.(*Claims); ok {
-		// validateClaims covers all fields including registered claims strings
-		if err := validateClaims(c); err != nil {
+		// validateBuiltinClaims covers all fields including registered claims strings
+		if err := validateBuiltinClaims(c); err != nil {
 			return fmt.Errorf("%w: %w", ErrInvalidClaims, err)
 		}
 		return nil
@@ -119,6 +131,55 @@ func requireRegisteredClaims(claims CustomClaims) (*RegisteredClaims, error) {
 	return rc, nil
 }
 
+// resetClaimsOnFailure zeroes the struct behind a CustomClaims pointer after
+// a failed parse or validation: the payload is decoded before the signature
+// is verified (cheap malformed-payload rejection ahead of expensive RSA
+// work), so a rejected token's claims may already have landed in the
+// caller's struct — zeroing guarantees no unverified data survives (SEC-M1).
+// Pointer implementations are guaranteed non-nil by requireNonNilClaims;
+// value-type implementations are never decoded into and hold no unverified
+// state.
+func resetClaimsOnFailure(claims CustomClaims) {
+	if v := reflect.ValueOf(claims); v.Kind() == reflect.Pointer && !v.IsNil() {
+		v.Elem().SetZero()
+	}
+}
+
+// rateLimitKeyFor resolves the rate-limit key for claims: the subject,
+// falling back to *Claims.UserID, then to *Claims.Username, then to a
+// RateLimitKeyer implementation. The Username fallback closes the per-subject
+// limiter bypass for username-only claims: Claims.Validate accepts them, so
+// without the fallback their key resolved empty and Create was unlimited.
+// The result is still empty for custom claims types that neither carry a
+// Subject nor implement RateLimitKeyer — rate limiting is skipped for those;
+// implement RateLimitKeyer to key them.
+func rateLimitKeyFor(claims CustomClaims, rc *RegisteredClaims) string {
+	if rc.Subject != "" {
+		return rc.Subject
+	}
+	if c, ok := claims.(*Claims); ok {
+		if c.UserID != "" {
+			return c.UserID
+		}
+		return c.Username
+	}
+	if k, ok := claims.(RateLimitKeyer); ok {
+		return k.RateLimitKey()
+	}
+	return ""
+}
+
+// applySigningDefaults fills the registered-claims defaults (iat/exp/iss/jti)
+// and sets the token type in place. The caller must own the target (a pool or
+// local copy); the mutation stays invisible to the original claims holder.
+func (p *Processor) applySigningDefaults(rc *RegisteredClaims, ttl time.Duration, tokenType string) error {
+	if err := p.setRegisteredDefaults(rc, ttl); err != nil {
+		return err
+	}
+	rc.TokenType = tokenType
+	return nil
+}
+
 // createTokenWithCustomClaims creates a signed token from custom claims.
 // Caller must validate claims before calling this function.
 func createTokenWithCustomClaims(p *Processor, claims CustomClaims, ttl time.Duration, tokenType string) (string, error) {
@@ -127,16 +188,7 @@ func createTokenWithCustomClaims(p *Processor, claims CustomClaims, ttl time.Dur
 		return "", err
 	}
 
-	// Rate limit check with fallback: Subject → *Claims.UserID → RateLimitKeyer
-	rateLimitKey := rc.Subject
-	if rateLimitKey == "" {
-		if c, ok := claims.(*Claims); ok {
-			rateLimitKey = c.UserID
-		} else if k, ok := claims.(RateLimitKeyer); ok {
-			rateLimitKey = k.RateLimitKey()
-		}
-	}
-	if err := p.checkRateLimit(rateLimitKey); err != nil {
+	if err := p.checkRateLimit(rateLimitKeyFor(claims, rc)); err != nil {
 		return "", err
 	}
 
@@ -149,10 +201,9 @@ func createTokenWithCustomClaims(p *Processor, claims CustomClaims, ttl time.Dur
 		claimsCopy := getClaims()
 		defer putClaims(claimsCopy)
 		*claimsCopy = *c
-		if err := p.setRegisteredDefaults(&claimsCopy.RegisteredClaims, ttl); err != nil {
+		if err := p.applySigningDefaults(&claimsCopy.RegisteredClaims, ttl, tokenType); err != nil {
 			return "", err
 		}
-		claimsCopy.TokenType = tokenType
 		return p.signClaims(claimsCopy)
 	}
 
@@ -161,10 +212,9 @@ func createTokenWithCustomClaims(p *Processor, claims CustomClaims, ttl time.Dur
 	orig := *rc
 	defer func() { *rc = orig }()
 
-	if err := p.setRegisteredDefaults(rc, ttl); err != nil {
+	if err := p.applySigningDefaults(rc, ttl, tokenType); err != nil {
 		return "", err
 	}
-	rc.TokenType = tokenType
 	return p.signClaims(claims)
 }
 
@@ -181,6 +231,10 @@ func validateTokenIntoCustomClaims(p *Processor, tokenString string, claims Cust
 
 	if !token.Valid {
 		return ErrInvalidToken
+	}
+
+	if err := p.checkTypHeader(token.Typ); err != nil {
+		return err
 	}
 
 	rc, err := requireRegisteredClaims(claims)

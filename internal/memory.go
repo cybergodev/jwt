@@ -22,27 +22,30 @@ func ZeroBytes(data []byte) {
 	runtime.KeepAlive(data)
 }
 
-var weakPatterns = map[string]struct{}{
-	"password":   {},
-	"12345678":   {},
-	"qwerty":     {},
-	"admin":      {},
-	"test":       {},
-	"default":    {},
-	"example":    {},
-	"demo":       {},
-	"temp":       {},
-	"secret":     {},
-	"asdfgh":     {},
-	"zxcvbn":     {},
-	"123456":     {},
-	"abcdef":     {},
-	"qwertyuiop": {},
-	"1234567890": {},
-	"0987654321": {},
-	"passw0rd":   {},
-	"letmein":    {},
-	"welcome":    {},
+// weakPatterns lists lowercase substrings rejected by IsWeakKey: common
+// passwords, keyboard walks, and simple sequences. Matching is
+// substring-based and case-insensitive (see containsWeakPattern).
+var weakPatterns = []string{
+	"password",
+	"12345678",
+	"qwerty",
+	"admin",
+	"test",
+	"default",
+	"example",
+	"demo",
+	"temp",
+	"secret",
+	"asdfgh",
+	"zxcvbn",
+	"123456",
+	"abcdef",
+	"qwertyuiop",
+	"1234567890",
+	"0987654321",
+	"passw0rd",
+	"letmein",
+	"welcome",
 }
 
 // IsWeakKey reports whether key is too short, too low in entropy, or matches a
@@ -88,8 +91,11 @@ func IsWeakKey(key []byte) bool {
 	return false
 }
 
-// hasRepeatingPattern checks if the key contains repeating patterns.
-// For example, "abcabcabc" has a repeating pattern of length 3.
+// hasRepeatingPattern reports whether the key begins with a pattern of at
+// least minPatternLen bytes that immediately repeats ("abcabcabc").
+// Prefix-anchored: repetitions after an unrelated prefix ("xxabcabc") are
+// not detected. O(n²) worst case is acceptable: IsWeakKey runs once per New
+// (config validation), never per request.
 func hasRepeatingPattern(key []byte, minPatternLen int) bool {
 	keyLen := len(key)
 	if keyLen < minPatternLen*2 {
@@ -147,12 +153,13 @@ func isAllSameChar(key []byte) bool {
 	return true
 }
 
-// weakPatternBytes holds pre-converted lowercase byte slices for weak pattern matching.
-// Avoids repeated []byte(pattern) allocations per call.
+// weakPatternBytes holds weakPatterns pre-converted to lowercase byte slices,
+// avoiding repeated []byte(pattern) allocations per IsWeakKey call.
 var weakPatternBytes [][]byte
 
 func init() {
-	for pattern := range weakPatterns {
+	weakPatternBytes = make([][]byte, 0, len(weakPatterns))
+	for _, pattern := range weakPatterns {
 		weakPatternBytes = append(weakPatternBytes, []byte(pattern))
 	}
 }

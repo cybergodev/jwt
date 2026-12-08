@@ -1,6 +1,10 @@
 package internal
 
-import "testing"
+import (
+	"encoding/json"
+	"testing"
+	"unicode/utf8"
+)
 
 // These fuzz targets guard the parser/decoder hot paths against panics on
 // arbitrary (untrusted) input. JWT segments and headers are attacker-controlled,
@@ -42,9 +46,15 @@ func FuzzDecodeSegment(f *testing.F) {
 	})
 }
 
-// FuzzExtractAlgFromJSON verifies the hand-rolled header scanner never panics
-// on arbitrary bytes (including truncated/escaped JSON).
-func FuzzExtractAlgFromJSON(f *testing.F) {
+// FuzzScanTopLevelAlg verifies the structure-aware header walker never panics
+// and — the differential invariant behind the fast path's fastSafe contract —
+// that whenever it verifies a duplicate-free header, its alg reading is
+// exactly encoding/json's map decode (top-level keys only, escapes unescaped,
+// last one wins). Invalid-UTF-8 inputs are skipped: encoding/json replaces
+// such bytes with U+FFFD in map keys/values, a normalization the walker
+// deliberately does not reproduce (a non-ASCII alg can never match a
+// registered algorithm, so the parse paths stay consistent regardless).
+func FuzzScanTopLevelAlg(f *testing.F) {
 	for _, s := range []string{
 		`{"alg":"HS256","typ":"JWT"}`,
 		`{"typ":"JWT","alg":"RS256"}`,
@@ -52,11 +62,43 @@ func FuzzExtractAlgFromJSON(f *testing.F) {
 		`{"alg":"`,
 		``,
 		`{"alg":"ES512"}`,
+		`{"a":{"alg":"HS384"},"alg":"HS256"}`,
+		`{"aalg":"HS256","alg":"HS384"}`,
+		`{"alg":123}`,
+		`{"alg":"HS256"} `,
 	} {
 		f.Add(s)
 	}
 	f.Fuzz(func(t *testing.T, data string) {
-		_ = extractAlgFromJSON([]byte(data)) // must not panic
+		alg, typ, dup, ok := scanTopLevelAlg([]byte(data)) // must not panic
+		if !ok || dup {
+			return
+		}
+		if !utf8.ValidString(data) {
+			return
+		}
+		var m map[string]any
+		if json.Unmarshal([]byte(data), &m) != nil {
+			t.Fatalf("walker verified %q but encoding/json rejects it", data)
+		}
+		want, _ := m["alg"].(string)
+		got := ""
+		if alg != nil {
+			got = string(alg)
+		}
+		if got != want {
+			t.Fatalf("scanTopLevelAlg(%q) = %q, encoding/json map alg = %q", data, got, want)
+		}
+		// typ follows the same map semantics (last occurrence wins; a final
+		// non-string value clears the capture, matching the .(string) fail).
+		wantTyp, _ := m["typ"].(string)
+		gotTyp := ""
+		if typ != nil {
+			gotTyp = string(typ)
+		}
+		if gotTyp != wantTyp {
+			t.Fatalf("scanTopLevelAlg(%q) typ = %q, encoding/json map typ = %q", data, gotTyp, wantTyp)
+		}
 	})
 }
 
