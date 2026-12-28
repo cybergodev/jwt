@@ -28,6 +28,16 @@ var (
 	// Aliased to the internal sentinel (same message) so errors.Is matches
 	// across the parse layer and the public API, mirroring ErrStoreClosed.
 	ErrAlgorithmMismatch = internal.ErrAlgorithmMismatch
+	// ErrCritHeaderUnsupported indicates that the token's header carries a
+	// top-level "crit" (critical) header parameter. RFC 7515 §4.1.11 requires
+	// rejecting such tokens when the implementation does not understand every
+	// extension the crit list declares; this library implements no extensions,
+	// so every crit-bearing header is rejected — on Parse, ParseInto, Refresh,
+	// RefreshInto, Revoke, IsRevoked, and ParseUnverified alike. Tokens issued
+	// by this library never carry crit. Reachable via errors.Is under
+	// ErrInvalidToken from the verification paths. Aliased to the internal
+	// sentinel (same message), mirroring ErrAlgorithmMismatch/ErrStoreClosed.
+	ErrCritHeaderUnsupported = internal.ErrCritHeaderUnsupported
 	// ErrTokenRevoked indicates that the token has been revoked via the blacklist.
 	ErrTokenRevoked = errors.New("token revoked")
 	// ErrTokenMissingID indicates that the token does not contain a jti (JWT ID) claim required for blacklist operations.

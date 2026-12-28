@@ -133,13 +133,14 @@ cfg.SigningMethod = jwt.SigningMethodES256
 
 ### Security-Relevant Defaults
 
-Four protections are opt-in for backward compatibility and **should be
+Five protections are opt-in for backward compatibility and **should be
 enabled in new deployments**:
 
 | Config field | Default | Effect when enabled |
 |--------------|---------|---------------------|
 | `RejectRefreshAsAccess` | `false` | Refresh tokens cannot serve as access credentials for their full (long) TTL |
 | `RequireExpiration` | `false` | Tokens without an `exp` claim (which would otherwise never expire) are rejected |
+| `RequireJTI` | `false` | Tokens without a `jti` claim — which bypass every revocation check and cannot be revoked — are rejected |
 | `RejectTypMismatch` | `false` | Tokens whose `typ` header is present but not exactly `"JWT"` are rejected (RFC 8725 §3.11 type-confusion guard) |
 | `RotateRefreshTokens` | `false` | Refresh tokens become one-time-use: the old token is revoked before the new one is minted |
 
@@ -147,6 +148,7 @@ enabled in new deployments**:
 cfg := jwt.DefaultConfig()
 cfg.RejectRefreshAsAccess = true
 cfg.RequireExpiration = true
+cfg.RequireJTI = true
 cfg.RejectTypMismatch = true
 cfg.RotateRefreshTokens = true
 ```
@@ -483,7 +485,7 @@ func main() {
 
 ```dockerfile
 # Dockerfile
-FROM golang:1.25-alpine AS builder
+FROM golang:1.26-alpine AS builder
 WORKDIR /app
 COPY . .
 RUN go build -o server ./cmd/server
@@ -618,6 +620,7 @@ func (m *LoggingMiddleware) Validate(token string) (jwt.Claims, error) {
 - [ ] RejectRefreshAsAccess enabled (refresh tokens rejected as access credentials)
 - [ ] RejectTypMismatch enabled (typ header must be exactly "JWT" when present)
 - [ ] RequireExpiration enabled (no never-expiring tokens)
+- [ ] RequireJTI enabled when revocation matters (jti-less tokens are unrevokable)
 - [ ] RotateRefreshTokens enabled, or explicit Revoke after Refresh (one-time-use refresh)
 - [ ] Token revocation implemented
 - [ ] Graceful shutdown implemented

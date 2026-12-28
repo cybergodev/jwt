@@ -1,11 +1,14 @@
 package jwt
 
 import (
+	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/sha256"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -34,8 +37,8 @@ var (
 	testECDSAKeys   = map[string]*ecdsa.PrivateKey{}
 )
 
-func testRSAKey(t *testing.T, bits int) *rsa.PrivateKey {
-	t.Helper()
+func testRSAKey(tb testing.TB, bits int) *rsa.PrivateKey {
+	tb.Helper()
 	testRSAKeysMu.Lock()
 	defer testRSAKeysMu.Unlock()
 	if k, ok := testRSAKeys[bits]; ok {
@@ -43,30 +46,30 @@ func testRSAKey(t *testing.T, bits int) *rsa.PrivateKey {
 	}
 	pemBytes, err := os.ReadFile(filepath.Join("testdata", fmt.Sprintf("rsa-%d.pem", bits)))
 	if err != nil {
-		t.Fatalf("Failed to read RSA-%d fixture testdata/rsa-%d.pem: %v", bits, bits, err)
+		tb.Fatalf("Failed to read RSA-%d fixture testdata/rsa-%d.pem: %v", bits, bits, err)
 	}
 	block, _ := pem.Decode(pemBytes)
 	if block == nil {
-		t.Fatalf("testdata/rsa-%d.pem: no PEM block", bits)
+		tb.Fatalf("testdata/rsa-%d.pem: no PEM block", bits)
 	}
 	raw, err := x509.ParsePKCS8PrivateKey(block.Bytes)
 	if err != nil {
-		t.Fatalf("testdata/rsa-%d.pem: invalid PKCS#8: %v", bits, err)
+		tb.Fatalf("testdata/rsa-%d.pem: invalid PKCS#8: %v", bits, err)
 	}
 	k, ok := raw.(*rsa.PrivateKey)
 	if !ok {
-		t.Fatalf("testdata/rsa-%d.pem: got %T, want *rsa.PrivateKey", bits, raw)
+		tb.Fatalf("testdata/rsa-%d.pem: got %T, want *rsa.PrivateKey", bits, raw)
 	}
 	// A swapped or misnamed fixture would silently test the wrong size.
 	if k.N.BitLen() != bits {
-		t.Fatalf("testdata/rsa-%d.pem: modulus is %d bits", bits, k.N.BitLen())
+		tb.Fatalf("testdata/rsa-%d.pem: modulus is %d bits", bits, k.N.BitLen())
 	}
 	testRSAKeys[bits] = k
 	return k
 }
 
-func testECDSAKey(t *testing.T, curve elliptic.Curve) *ecdsa.PrivateKey {
-	t.Helper()
+func testECDSAKey(tb testing.TB, curve elliptic.Curve) *ecdsa.PrivateKey {
+	tb.Helper()
 	testECDSAKeysMu.Lock()
 	defer testECDSAKeysMu.Unlock()
 	name := curve.Params().Name
@@ -75,19 +78,20 @@ func testECDSAKey(t *testing.T, curve elliptic.Curve) *ecdsa.PrivateKey {
 	}
 	k, err := ecdsa.GenerateKey(curve, rand.Reader)
 	if err != nil {
-		t.Fatalf("Failed to generate %s key: %v", name, err)
+		tb.Fatalf("Failed to generate %s key: %v", name, err)
 	}
 	testECDSAKeys[name] = k
 	return k
 }
 
 // asymKeyFor returns the signing key and its public counterpart for a method.
-func asymKeyFor(t *testing.T, method SigningMethod) (signKey, verKey any) {
-	t.Helper()
+// testing.TB so benchmarks share the cached fixtures with the tests.
+func asymKeyFor(tb testing.TB, method SigningMethod) (signKey, verKey any) {
+	tb.Helper()
 	switch method {
 	case SigningMethodRS256, SigningMethodRS384, SigningMethodRS512,
 		SigningMethodPS256, SigningMethodPS384, SigningMethodPS512:
-		k := testRSAKey(t, 2048)
+		k := testRSAKey(tb, 2048)
 		return k, &k.PublicKey
 	case SigningMethodES256, SigningMethodES384, SigningMethodES512:
 		var curve elliptic.Curve
@@ -99,10 +103,10 @@ func asymKeyFor(t *testing.T, method SigningMethod) (signKey, verKey any) {
 		default:
 			curve = elliptic.P521()
 		}
-		k := testECDSAKey(t, curve)
+		k := testECDSAKey(tb, curve)
 		return k, &k.PublicKey
 	}
-	t.Fatalf("unhandled signing method %s", method)
+	tb.Fatalf("unhandled signing method %s", method)
 	return nil, nil
 }
 
@@ -371,5 +375,50 @@ func TestKeyFuncHeaderAlgFallback(t *testing.T) {
 				t.Fatalf("keyFunc key = %T, want the configured verification key", key)
 			}
 		})
+	}
+}
+
+// TestCritHeaderRejectedAsymmetric pins the crit policy on the generic
+// (non-HMAC) parse path: ParseWithClaims applies the same RFC 7515 §4.1.11
+// rejection as the HMAC path, before any signature work. The crit-bearing
+// token's signature is valid, so the rejection is attributable to the crit
+// header alone; a crit-free control token verifies.
+func TestCritHeaderRejectedAsymmetric(t *testing.T) {
+	key := testRSAKey(t, 2048)
+	cfg := DefaultConfig()
+	cfg.SigningKey = key
+	cfg.SigningMethod = SigningMethodRS256
+	p, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	defer func() { _ = p.Close() }() // best-effort cleanup
+
+	sign := func(t *testing.T, headerJSON, payloadJSON string) string {
+		t.Helper()
+		b64 := base64.RawURLEncoding.EncodeToString
+		header := b64([]byte(headerJSON))
+		signing := header + "." + b64([]byte(payloadJSON))
+		digest := sha256.Sum256([]byte(signing))
+		sig, err := rsa.SignPKCS1v15(rand.Reader, key, crypto.SHA256, digest[:])
+		if err != nil {
+			t.Fatalf("rsa.SignPKCS1v15: %v", err)
+		}
+		return signing + "." + b64(sig)
+	}
+
+	const payload = `{"user_id":"u1","iss":"jwt-service","exp":9999999999}`
+
+	critToken := sign(t, `{"alg":"RS256","typ":"JWT","crit":["b64"]}`, payload)
+	if _, err := p.Parse(critToken); !errors.Is(err, ErrCritHeaderUnsupported) || !errors.Is(err, ErrInvalidToken) {
+		t.Errorf("Parse(RS256 crit token) err = %v, want ErrCritHeaderUnsupported (under ErrInvalidToken)", err)
+	}
+	if err := p.ParseUnverified(critToken, &Claims{}); !errors.Is(err, ErrCritHeaderUnsupported) {
+		t.Errorf("ParseUnverified(RS256 crit token) err = %v, want ErrCritHeaderUnsupported", err)
+	}
+
+	control := sign(t, `{"alg":"RS256","typ":"JWT"}`, payload)
+	if _, err := p.Parse(control); err != nil {
+		t.Errorf("Parse(RS256 no-crit control) err = %v, want nil", err)
 	}
 }

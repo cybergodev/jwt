@@ -32,8 +32,9 @@ type bucket struct {
 // RateLimiter provides rate limiting for JWT operations using token bucket algorithm.
 // All methods are nil-receiver safe: Allow/AllowN on a nil limiter deny the
 // request (fail-closed), Reset and Close are no-ops. A typed-nil *RateLimiter
-// injected through Config.RateLimiter is therefore rejected per request rather
-// than panicking inside the Processor.
+// injected through Config.RateLimiter is rejected at construction time
+// (Config.Validate's typed-nil guard, ErrInvalidConfig) — the per-request
+// nil-receiver guards below remain as defense-in-depth for direct callers.
 //
 // Locking model: each shard's mutex serves the per-key bucket work; globalMu
 // serializes only the capacity-critical section (at-capacity inserts, the
@@ -142,6 +143,7 @@ func (rl *RateLimiter) Allow(key string) bool {
 // AllowN checks if n requests are allowed for the given key.
 // Returns false if n is negative, exceeds the configured max rate, or the rate limit
 // has been exceeded. An empty key always returns false.
+// A zero n returns true without creating or consuming from a bucket.
 // A nil limiter denies the request (fail-closed) instead of panicking.
 func (rl *RateLimiter) AllowN(key string, n int) bool {
 	if rl == nil {
@@ -345,11 +347,10 @@ func (rl *RateLimiter) Close() {
 // evictExpiredLocked removes all buckets whose last activity is older than
 // 2x the window duration, indicating they are stale and unlikely to be used
 // again. The threshold is computed in Duration space and compared via
-// time.Time, so the former int64-nanos form's overflow for absurd windows
-// cannot recur (windows are additionally clamped at construction). Called
-// under globalMu; each shard's lock guards its structural scan/deletes
-// against concurrent shard users (below-capacity cold inserts do not hold
-// globalMu).
+// time.Time, so it cannot overflow for absurd windows (windows are
+// additionally clamped at construction). Called under globalMu; each shard's
+// lock guards its structural scan/deletes against concurrent shard users
+// (below-capacity cold inserts do not hold globalMu).
 func (rl *RateLimiter) evictExpiredLocked(now time.Time) {
 	staleThreshold := now.Add(-2 * rl.window)
 	removed := 0

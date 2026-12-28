@@ -10,11 +10,11 @@ import (
 // This interface allows for dependency injection and easier testing.
 // The default implementation is Processor.
 //
-// This is a wide, aggregate interface — the library's historical facade
-// contract, kept for API compatibility. Depending on all eleven methods
-// couples a consumer to every operation, so where a narrower contract
-// suffices, define a smaller interface in the consuming package with only
-// the methods you actually call; *Processor satisfies it automatically.
+// This is a wide, aggregate interface kept for API compatibility. Depending
+// on all eleven methods couples a consumer to every operation, so where a
+// narrower contract suffices, define a smaller interface in the consuming
+// package with only the methods you actually call; *Processor satisfies it
+// automatically.
 // For example, if you only need Create and Parse:
 //
 //	type TokenCreator interface {

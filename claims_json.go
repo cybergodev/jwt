@@ -14,9 +14,8 @@ import (
 )
 
 // This file provides specialized JSON encoding and decoding for the built-in
-// Claims type. Profiling showed encoding/json's reflection-based machinery
-// dominating both hot paths (~49% of Create CPU, ~48% of Validate CPU, and
-// every allocation on the parse path).
+// Claims type: encoding/json's reflection-based machinery dominated both hot
+// paths and every allocation on the parse path.
 //
 // Safety contract: both directions defer to encoding/json for anything they
 // cannot reproduce byte-for-byte.
@@ -123,7 +122,7 @@ func countJSONStringsValue(data []byte, i, depth int) (count, end int, ok bool) 
 	}
 	switch c := data[i]; {
 	case c == '"':
-		e, err := scanJSONString(data, i)
+		e, _, err := scanJSONString(data, i)
 		if err != nil {
 			return 0, 0, false
 		}
@@ -141,7 +140,7 @@ func countJSONStringsValue(data []byte, i, depth int) (count, end int, ok bool) 
 			if i >= len(data) || data[i] != '"' {
 				return 0, 0, false
 			}
-			e, err := scanJSONString(data, i)
+			e, _, err := scanJSONString(data, i)
 			if err != nil {
 				return 0, 0, false
 			}
@@ -625,7 +624,7 @@ func (c *Claims) unmarshalFast(data []byte) error {
 			return errClaimsJSONFallback
 		}
 		keyStart := i + 1
-		keyEnd, err := scanJSONString(data, i)
+		keyEnd, plainKey, err := scanJSONString(data, i)
 		if err != nil {
 			return errClaimsJSONFallback
 		}
@@ -635,6 +634,11 @@ func (c *Claims) unmarshalFast(data []byte) error {
 		// exactly first, then case-insensitively (bytes.EqualFold). Known
 		// Claims keys are all lowercase ASCII, so ASCII-folding the key
 		// reproduces both forms.
+		//
+		// plainKey comes from scanJSONString's single classified pass: it is
+		// false exactly when the key contains an escape or a non-ASCII byte
+		// (the same predicate the dedicated pre-scan loop used before the
+		// scanner reported it).
 		//
 		// A key containing escapes must be UNESCAPED before its length can
 		// even name a field: the escaped spelling of "permissions" is 16 raw
@@ -652,13 +656,6 @@ func (c *Claims) unmarshalFast(data []byte) error {
 		// matchLen is folded's valid length (len(key) plain, len(u) escaped);
 		// the dispatch slice must use it — raw len(key) can exceed claimKeyBufSize.
 		matchLen := 0
-		plainKey := true
-		for _, b := range key {
-			if b == '\\' || b >= 0x80 {
-				plainKey = false
-				break
-			}
-		}
 		if plainKey {
 			if len(key) <= claimKeyBufSize {
 				matchKey = true
@@ -698,12 +695,30 @@ func (c *Claims) unmarshalFast(data []byte) error {
 			return errClaimsJSONFallback
 		}
 		valStart := i
-		valEnd, err := scanJSONValue(data, i, 0)
-		if err != nil {
-			return errClaimsJSONFallback
+		// String values under a matching key take the classified scan: one
+		// pass validates the string (identical to scanJSONValue's string
+		// branch) AND reports the plain flag the field setters below consume
+		// — without it each string field would re-scan its value a second
+		// time. Every other shape (non-string values, unknown keys) keeps the
+		// generic value scan, and the flag stays false so a declined value
+		// behaves exactly as before.
+		var valPlain bool
+		var valEnd int
+		if matchKey && data[i] == '"' {
+			e, plain, serr := scanJSONString(data, i)
+			if serr != nil {
+				return errClaimsJSONFallback
+			}
+			valEnd, valPlain = e, plain
+		} else {
+			e, verr := scanJSONValue(data, i, 0)
+			if verr != nil {
+				return errClaimsJSONFallback
+			}
+			valEnd = e
 		}
 		if matchKey {
-			if err := c.setClaimField(folded[:matchLen], data[valStart:valEnd], &slab); err != nil {
+			if err := c.setClaimField(folded[:matchLen], data[valStart:valEnd], &slab, valPlain); err != nil {
 				if errors.Is(err, ErrClaimsArrayTooLarge) {
 					return err // hard rejection; the fallback must not run
 				}
@@ -741,29 +756,30 @@ func jsonTailIsSpace(data []byte, i int) error {
 
 // setClaimField assigns one decoded field. v is the raw JSON bytes of the
 // value (numbers unquoted, strings with their quotes); slab receives the
-// copies of accepted string values (see slabString). Unknown keys are
-// ignored, matching encoding/json's default (no DisallowUnknownFields).
-// Every non-nil error means "fall back" — including value-level errors like
-// a malformed exp, which the fallback then re-derives with encoding/json's
-// exact error value.
-func (c *Claims) setClaimField(key, v []byte, slab *[]byte) error {
+// copies of accepted string values (see slabString). plain is scanJSONString's
+// classification of the string value v (false for non-string values) — see
+// setJSONString. Unknown keys are ignored, matching encoding/json's default
+// (no DisallowUnknownFields). Every non-nil error means "fall back" —
+// including value-level errors like a malformed exp, which the fallback then
+// re-derives with encoding/json's exact error value.
+func (c *Claims) setClaimField(key, v []byte, slab *[]byte, plain bool) error {
 	switch string(key) {
 	case "user_id":
-		return setJSONString(&c.UserID, v, slab)
+		return setJSONString(&c.UserID, v, slab, plain)
 	case "username":
-		return setJSONString(&c.Username, v, slab)
+		return setJSONString(&c.Username, v, slab, plain)
 	case "role":
-		return setJSONString(&c.Role, v, slab)
+		return setJSONString(&c.Role, v, slab, plain)
 	case "session_id":
-		return setJSONString(&c.SessionID, v, slab)
+		return setJSONString(&c.SessionID, v, slab, plain)
 	case "client_id":
-		return setJSONString(&c.ClientID, v, slab)
+		return setJSONString(&c.ClientID, v, slab, plain)
 	case "iss":
-		return setJSONString(&c.Issuer, v, slab)
+		return setJSONString(&c.Issuer, v, slab, plain)
 	case "sub":
-		return setJSONString(&c.Subject, v, slab)
+		return setJSONString(&c.Subject, v, slab, plain)
 	case "jti":
-		return setJSONString(&c.ID, v, slab)
+		return setJSONString(&c.ID, v, slab, plain)
 	case "token_type":
 		// token_type only ever carries the two library constants; matching
 		// them directly returns the canonical string without a copy. Any
@@ -776,10 +792,18 @@ func (c *Claims) setClaimField(key, v []byte, slab *[]byte) error {
 			c.TokenType = TokenTypeRefresh
 			return nil
 		}
-		return setJSONString(&c.TokenType, v, slab)
+		return setJSONString(&c.TokenType, v, slab, plain)
 	case "aud":
-		// StringOrSlice.UnmarshalJSON accepts the raw bytes, exactly what
-		// encoding/json would hand it.
+		// Plain single-string aud takes the same verbatim-slab path as the
+		// other string fields; StringOrSlice.UnmarshalJSON would re-scan the
+		// same bytes and allocate a fresh copy. Anything else (escaped,
+		// non-ASCII, arrays, null) keeps UnmarshalJSON's authoritative
+		// handling — plain=true implies v is a plain string (see
+		// unmarshalFast's classified value scan).
+		if plain {
+			c.Audience = StringOrSlice{slabString(slab, v[1:len(v)-1])}
+			return nil
+		}
 		return (&c.Audience).UnmarshalJSON(v)
 	case "exp":
 		return (&c.ExpiresAt).UnmarshalJSON(v)
@@ -831,26 +855,24 @@ func slabString(slab *[]byte, b []byte) string {
 	return unsafe.String(&(*slab)[off], len(b))
 }
 
-// setJSONString assigns a JSON string value to *dst. Strings containing
-// escapes or non-ASCII bytes are declined: unquoting them exactly is
-// encoding/json's job (invalid UTF-8, for instance, must produce its
-// "invalid character" error, not a silently mangled Go string). null is a
-// no-op, matching encoding/json for string destinations. Any other value
-// type is declined so the fallback produces the canonical type error.
-func setJSONString(dst *string, v []byte, slab *[]byte) error {
+// setJSONString assigns a JSON string value to *dst. plain must be
+// scanJSONString's classification of v (threaded through setClaimField from
+// the classified value scan in unmarshalFast): true means the string carries
+// no escapes and no non-ASCII bytes, so its body is copied verbatim; anything
+// else is declined — unquoting exactly is encoding/json's job (invalid UTF-8,
+// for instance, must produce its "invalid character" error, not a silently
+// mangled Go string). null is a no-op, matching encoding/json for string
+// destinations. Any other value type is declined so the fallback produces the
+// canonical type error.
+func setJSONString(dst *string, v []byte, slab *[]byte, plain bool) error {
 	if len(v) == 0 {
 		return errClaimsJSONFallback
 	}
 	if v[0] == '"' {
-		// scanJSONString already validated the structure; re-check the
-		// content cheaply for the forms delegated to encoding/json.
-		inner := v[1 : len(v)-1]
-		for _, b := range inner {
-			if b == '\\' || b >= 0x80 {
-				return errClaimsJSONFallback
-			}
+		if !plain {
+			return errClaimsJSONFallback
 		}
-		*dst = slabString(slab, inner)
+		*dst = slabString(slab, v[1:len(v)-1])
 		return nil
 	}
 	if string(v) == "null" {
@@ -910,17 +932,13 @@ func fastStringArray(v []byte) ([]string, error) {
 		if i >= len(v) || v[i] != '"' {
 			return nil, errClaimsJSONFallback
 		}
-		end, err := scanJSONString(v, i)
-		if err != nil {
+		end, plain, serr := scanJSONString(v, i)
+		if serr != nil || !plain {
+			// !plain: escaped or non-ASCII elements are delegated to
+			// encoding/json (see the classification in scanJSONString).
 			return nil, errClaimsJSONFallback
 		}
-		inner := v[i+1 : end-1]
-		for k := range inner {
-			if inner[k] == '\\' || inner[k] >= 0x80 {
-				return nil, errClaimsJSONFallback
-			}
-		}
-		items = append(items, slabString(&slab, inner))
+		items = append(items, slabString(&slab, v[i+1:end-1]))
 		if len(items) > maxDecodedArrayItems {
 			// Exact-count early exit: elements can only exceed the limit with
 			// plain shapes this scanner accepts, so this never false-positives.
@@ -975,16 +993,13 @@ func setExtraMap(dst *map[string]any, v []byte) error {
 		if i >= len(v) || v[i] != '"' {
 			return errClaimsJSONFallback
 		}
-		keyEnd, err := scanJSONString(v, i)
-		if err != nil {
+		keyEnd, keyPlain, kerr := scanJSONString(v, i)
+		if kerr != nil || !keyPlain {
+			// !keyPlain: escaped or non-ASCII keys are delegated to
+			// encoding/json (see the classification in scanJSONString).
 			return errClaimsJSONFallback
 		}
 		key := v[i+1 : keyEnd-1]
-		for k := range key {
-			if key[k] == '\\' || key[k] >= 0x80 {
-				return errClaimsJSONFallback
-			}
-		}
 		i = skipJSONSpace(v, keyEnd)
 		if i >= len(v) || v[i] != ':' {
 			return errClaimsJSONFallback
@@ -997,17 +1012,13 @@ func setExtraMap(dst *map[string]any, v []byte) error {
 		var val any
 		switch c := v[i]; {
 		case c == '"':
-			end, serr := scanJSONString(v, i)
-			if serr != nil {
+			end, plain, serr := scanJSONString(v, i)
+			if serr != nil || !plain {
+				// !plain: escaped or non-ASCII values are delegated to
+				// encoding/json (see the classification in scanJSONString).
 				return errClaimsJSONFallback
 			}
-			inner := v[i+1 : end-1]
-			for k := range inner {
-				if inner[k] == '\\' || inner[k] >= 0x80 {
-					return errClaimsJSONFallback
-				}
-			}
-			val = slabString(&slab, inner)
+			val = slabString(&slab, v[i+1:end-1])
 			i = end
 		case c == '[':
 			end, serr := scanJSONValue(v, i, 0)
@@ -1125,18 +1136,25 @@ func skipJSONSpace(data []byte, i int) int {
 }
 
 // scanJSONString returns the index just past the string starting at the
-// opening quote data[i] == '"'. It validates escapes and rejects raw control
-// bytes — both are errors under encoding/json — but performs no unquoting.
-func scanJSONString(data []byte, i int) (int, error) {
+// opening quote data[i] == '"' and a plain flag reporting whether the string
+// is byte-for-byte reusable as a Go string: no escapes and no non-ASCII
+// bytes — exactly the condition every string consumer below (setJSONString,
+// fastStringArray, setExtraMap, StringOrSlice) re-checked with its own second
+// pass before this flag existed. The validation is unchanged: escapes and raw
+// control bytes that encoding/json rejects still error, and the flag never
+// short-circuits structural scanning.
+func scanJSONString(data []byte, i int) (end int, plain bool, err error) {
 	i++ // opening quote
+	plain = true
 	for i < len(data) {
 		switch c := data[i]; {
 		case c == '"':
-			return i + 1, nil
+			return i + 1, plain, nil
 		case c == '\\':
+			plain = false
 			i++
 			if i >= len(data) {
-				return 0, errClaimsJSONFallback // dangling backslash
+				return 0, false, errClaimsJSONFallback // dangling backslash
 			}
 			switch data[i] {
 			case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
@@ -1145,20 +1163,23 @@ func scanJSONString(data []byte, i int) (int, error) {
 				i++
 				for range 4 {
 					if i >= len(data) || !isJSONHex(data[i]) {
-						return 0, errClaimsJSONFallback
+						return 0, false, errClaimsJSONFallback
 					}
 					i++
 				}
 			default:
-				return 0, errClaimsJSONFallback // invalid escape
+				return 0, false, errClaimsJSONFallback // invalid escape
 			}
 		case c < 0x20:
-			return 0, errClaimsJSONFallback // raw control byte
+			return 0, false, errClaimsJSONFallback // raw control byte
+		case c >= 0x80:
+			plain = false
+			i++
 		default:
 			i++
 		}
 	}
-	return 0, errClaimsJSONFallback // unterminated string
+	return 0, false, errClaimsJSONFallback // unterminated string
 }
 
 func isJSONHex(c byte) bool {
@@ -1176,7 +1197,8 @@ func scanJSONValue(data []byte, i, depth int) (int, error) {
 	}
 	switch c := data[i]; {
 	case c == '"':
-		return scanJSONString(data, i)
+		end, _, err := scanJSONString(data, i)
+		return end, err
 	case c == '{':
 		i = skipJSONSpace(data, i+1)
 		if i >= len(data) {
@@ -1190,7 +1212,7 @@ func scanJSONValue(data []byte, i, depth int) (int, error) {
 				return 0, errClaimsJSONFallback
 			}
 			var err error
-			i, err = scanJSONString(data, i)
+			i, _, err = scanJSONString(data, i)
 			if err != nil {
 				return 0, err
 			}

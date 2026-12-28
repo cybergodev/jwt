@@ -1,3 +1,9 @@
+// Package internal implements the machinery behind the public jwt package:
+// the token parse and sign pipelines, the HMAC/RSA/ECDSA signing methods,
+// and the blacklist store.
+//
+// Importable only within this module.
+// Its exported surface is not a stable API and may change without notice.
 package internal
 
 import (

@@ -175,12 +175,10 @@ const (
 	SigningMethodRS384 SigningMethod = "RS384"
 	SigningMethodRS512 SigningMethod = "RS512"
 
-	// RSA-PSS signing methods (asymmetric, recommended over PKCS#1 v1.5)
-	// SigningMethodPS256 uses RSA-PSS with SHA-256.
+	// RSA-PSS signing methods (asymmetric, recommended over PKCS#1 v1.5).
+	// The numeric suffix selects the SHA-256/384/512 hash.
 	SigningMethodPS256 SigningMethod = "PS256"
-	// SigningMethodPS384 uses RSA-PSS with SHA-384.
 	SigningMethodPS384 SigningMethod = "PS384"
-	// SigningMethodPS512 uses RSA-PSS with SHA-512.
 	SigningMethodPS512 SigningMethod = "PS512"
 
 	// ECDSA signing methods (asymmetric)
@@ -262,19 +260,12 @@ func (s *StringOrSlice) UnmarshalJSON(b []byte) error {
 		return nil
 	}
 	if b[0] == '"' {
-		if end, err := scanJSONString(b, 0); err == nil && jsonTailIsSpace(b, end) == nil {
-			inner := b[1 : end-1]
-			plain := true
-			for k := range inner {
-				if inner[k] == '\\' || inner[k] >= 0x80 {
-					plain = false
-					break
-				}
-			}
-			if plain {
-				*s = []string{string(inner)}
-				return nil
-			}
+		// plain comes from scanJSONString's classified pass: true means the
+		// string is escape-free ASCII and can be copied verbatim; anything
+		// else falls to encoding/json, which owns unquoting and its errors.
+		if end, plain, err := scanJSONString(b, 0); err == nil && jsonTailIsSpace(b, end) == nil && plain {
+			*s = []string{string(b[1 : end-1])}
+			return nil
 		}
 		var single string
 		if err := json.Unmarshal(b, &single); err != nil {
@@ -376,8 +367,6 @@ var claimsPool = sync.Pool{
 func getClaims() *Claims {
 	// No reset here: putClaims zeroes every *Claims before pooling it, and the
 	// pool's New returns a zero value, so a recycled object is already clean.
-	// The second reset this function used to perform was pure dead work on
-	// every parse (a full ~300-byte struct clear).
 	return claimsPool.Get().(*Claims)
 }
 

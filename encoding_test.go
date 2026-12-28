@@ -571,6 +571,13 @@ func TestClaimsUnmarshalDifferential(t *testing.T) {
 		`{"aud":"日本語"}`,
 		`{"aud":["x","日"]}`,
 		`{"aud":["x","a\"b"]}`,
+		// Plain and null aud: the plain single-string fast path in
+		// setClaimField (slab-backed, no fresh allocation) must decode
+		// identically to StringOrSlice.UnmarshalJSON, and null must leave
+		// Audience nil like the stdlib decode.
+		`{"aud":"plain"}`,
+		`{"aud":""}`,
+		`{"aud":null}`,
 		// Number spellings the scanner must accept or decline identically.
 		`{"extra":{"k":1E5}}`,
 		`{"extra":{"k":-0}}`,
@@ -784,28 +791,32 @@ func TestUnmarshalFastDeclines(t *testing.T) {
 	}
 }
 
-// TestScanJSONString pins the string scanner's structural rejections.
+// TestScanJSONString pins the string scanner's structural rejections and the
+// plain classification (true exactly when the string is escape-free ASCII —
+// the flag string consumers rely on to skip their own content re-scan).
 func TestScanJSONString(t *testing.T) {
 	cases := []struct {
-		name    string
-		input   string
-		wantEnd int  // 0: expected error
-		wantErr bool // true when an error is expected
+		name      string
+		input     string
+		wantEnd   int  // 0: expected error
+		wantErr   bool // true when an error is expected
+		wantPlain bool
 	}{
-		{"plain", `"abc"`, 5, false},
-		{"empty", `""`, 2, false},
-		{"escaped quote", `"a\"b"`, 6, false},
-		{"escaped backslash", `"a\\b"`, 6, false},
-		{"unicode escape", "\"a\\u0041b\"", 10, false},
-		{"short unicode escape", "\"a\\u00\"", 0, true},
-		{"invalid escape", `"a\qb"`, 0, true},
-		{"raw control byte", "\"a\x01b\"", 0, true},
-		{"unterminated", `"abc`, 0, true},
-		{"dangling backslash", `"abc\`, 0, true},
+		{"plain", `"abc"`, 5, false, true},
+		{"empty", `""`, 2, false, true},
+		{"escaped quote", `"a\"b"`, 6, false, false},
+		{"escaped backslash", `"a\\b"`, 6, false, false},
+		{"unicode escape", "\"a\\u0041b\"", 10, false, false},
+		{"non-ascii byte", "\"a\xc3\xa9b\"", 6, false, false},
+		{"short unicode escape", "\"a\\u00\"", 0, true, false},
+		{"invalid escape", `"a\qb"`, 0, true, false},
+		{"raw control byte", "\"a\x01b\"", 0, true, false},
+		{"unterminated", `"abc`, 0, true, false},
+		{"dangling backslash", `"abc\`, 0, true, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			end, err := scanJSONString([]byte(tc.input), 0)
+			end, plain, err := scanJSONString([]byte(tc.input), 0)
 			if tc.wantErr {
 				if err == nil {
 					t.Fatalf("scanJSONString(%q) = %d, want error", tc.input, end)
@@ -817,6 +828,9 @@ func TestScanJSONString(t *testing.T) {
 			}
 			if end != tc.wantEnd {
 				t.Fatalf("scanJSONString(%q) = %d, want %d", tc.input, end, tc.wantEnd)
+			}
+			if plain != tc.wantPlain {
+				t.Fatalf("scanJSONString(%q) plain = %v, want %v", tc.input, plain, tc.wantPlain)
 			}
 		})
 	}

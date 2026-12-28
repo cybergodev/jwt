@@ -1,23 +1,3 @@
-// Package jwt provides a high-performance, thread-safe JWT (JSON Web Token) library
-// for Go. It supports HMAC, RSA (PKCS#1v15 and PSS), and ECDSA signing algorithms,
-// with built-in token blacklist, rate limiting, and clock injection for testing.
-//
-// The central type is [Processor], created via [New] with a [Config].
-// Use [DefaultConfig] to obtain a configuration with sensible defaults,
-// then set SecretKey (HMAC) or SigningKey (asymmetric) before calling [New].
-//
-// Basic usage:
-//
-//	cfg := jwt.DefaultConfig()
-//	cfg.SecretKey = "your-32-byte-secret-key-here-minimum"
-//	p, err := jwt.New(cfg)
-//	if err != nil {
-//	    log.Fatal(err)
-//	}
-//	defer p.Close()
-//
-//	claims := &jwt.Claims{UserID: "user123", Username: "alice"}
-//	token, err := p.Create(claims)
 package jwt
 
 import (
@@ -50,6 +30,7 @@ type Processor struct {
 	issuer                string
 	audience              string
 	requireExpiration     bool
+	requireJTI            bool
 	rejectRefreshAsAccess bool
 	rejectTypMismatch     bool
 	rotateRefreshTokens   bool
@@ -72,14 +53,17 @@ type Processor struct {
 // Always call Close() when done to release resources and securely clear the secret key.
 //
 // Returns errors:
-//   - [ErrInvalidConfig]: nil config, invalid TTL values, invalid blacklist config, or both SecretKey and SecretKeyBytes set
-//   - [ErrInvalidSecretKey]: missing key, key too short (<32 bytes), weak key, wrong key type, or ECDSA curve mismatch
+//   - [ErrInvalidConfig]: nil config, a typed-nil Clock / RateLimiter /
+//     Blacklist.Store pointer, invalid TTL values, invalid blacklist config, or
+//     both SecretKey and SecretKeyBytes set
+//   - [ErrInvalidSecretKey]: missing key, key too short (32/48/64 bytes for HS256/384/512),
+//     weak key, wrong key type, or ECDSA curve mismatch
 //   - [ErrInvalidSigningMethod]: unrecognized signing method
 //
 // Example (HMAC):
 //
 //	cfg := jwt.DefaultConfig()
-//	cfg.SecretKey = "your-32-byte-secret-key-here..."
+//	cfg.SecretKey = "Kx9#mP2$vL8@nQ5!wR7&tY3^uI6*oE4%aS1+dF0-gH9~" // use your own random key
 //	processor, err := jwt.New(cfg)
 //
 // Example (RSA):
@@ -89,7 +73,6 @@ type Processor struct {
 //	cfg.SigningMethod = jwt.SigningMethodRS256
 //	processor, err := jwt.New(cfg)
 func New(cfg Config) (*Processor, error) {
-	// Apply defaults for zero values
 	config := normalizeConfig(cfg)
 
 	if err := config.Validate(); err != nil {
@@ -135,6 +118,7 @@ func New(cfg Config) (*Processor, error) {
 		issuer:                config.Issuer,
 		audience:              config.ExpectedAudience,
 		requireExpiration:     config.RequireExpiration,
+		requireJTI:            config.RequireJTI,
 		rejectRefreshAsAccess: config.RejectRefreshAsAccess,
 		rejectTypMismatch:     config.RejectTypMismatch,
 		rotateRefreshTokens:   config.RotateRefreshTokens,
@@ -147,7 +131,6 @@ func New(cfg Config) (*Processor, error) {
 		isAsymmetric:          config.SigningMethod.isAsymmetric(),
 	}
 
-	// Set up keys based on algorithm type
 	if p.isAsymmetric {
 		p.asymmetricKey = config.SigningKey
 		// Use VerificationKey if provided, otherwise use SigningKey for verification
@@ -235,7 +218,9 @@ func (p *Processor) Create(claims CustomClaims) (string, error) {
 //   - [ErrInvalidToken]: malformed token or invalid signature
 //   - [ErrClaimsArrayTooLarge]: a claims array field exceeds the 1000-element decode cap (wrapped under ErrInvalidToken)
 //   - [ErrAlgorithmMismatch]: token algorithm does not match configured method
+//   - [ErrCritHeaderUnsupported]: token header carries a crit parameter (never accepted; RFC 7515 §4.1.11)
 //   - [ErrExpirationRequired]: token lacks an exp claim while RequireExpiration is set
+//   - [ErrTokenMissingID]: token lacks a jti claim while RequireJTI is set
 //   - [ErrTypHeaderMismatch]: token's typ header is present but not JWT while RejectTypMismatch is set
 //   - [ErrTokenExpired]: token has expired
 //   - [ErrTokenNotValidYet]: token's nbf claim is in the future
@@ -379,7 +364,9 @@ func (p *Processor) CreateRefresh(claims CustomClaims) (string, error) {
 //   - [ErrInvalidToken]: malformed token or invalid signature
 //   - [ErrClaimsArrayTooLarge]: a claims array field exceeds the 1000-element decode cap (wrapped under ErrInvalidToken)
 //   - [ErrAlgorithmMismatch]: token algorithm does not match configured method
+//   - [ErrCritHeaderUnsupported]: token header carries a crit parameter (never accepted; RFC 7515 §4.1.11)
 //   - [ErrExpirationRequired]: token lacks an exp claim while RequireExpiration is set
+//   - [ErrTokenMissingID]: token lacks a jti claim while RequireJTI is set
 //   - [ErrTypHeaderMismatch]: token's typ header is present but not JWT while RejectTypMismatch is set
 //   - [ErrTokenExpired]: refresh token has expired
 //   - [ErrTokenNotValidYet]: token's nbf claim is in the future
@@ -485,7 +472,9 @@ func (p *Processor) Refresh(refreshTokenString string) (string, error) {
 //   - [ErrInvalidToken]: malformed token or invalid signature
 //   - [ErrClaimsArrayTooLarge]: a claims array field exceeds the 1000-element decode cap (wrapped under ErrInvalidToken)
 //   - [ErrAlgorithmMismatch]: token algorithm does not match configured method
+//   - [ErrCritHeaderUnsupported]: token header carries a crit parameter (never accepted; RFC 7515 §4.1.11)
 //   - [ErrExpirationRequired]: token lacks an exp claim while RequireExpiration is set
+//   - [ErrTokenMissingID]: token lacks a jti claim while RequireJTI is set
 //   - [ErrTypHeaderMismatch]: token's typ header is present but not JWT while RejectTypMismatch is set
 //   - [ErrTokenExpired]: refresh token has expired
 //   - [ErrTokenNotValidYet]: token's nbf claim is in the future
@@ -662,7 +651,9 @@ func (p *Processor) IsClosed() bool {
 // Returns errors:
 //   - [ErrProcessorClosed]: processor has been closed
 //   - [ErrEmptyToken]: empty token string
-//   - a wrapped parse error if the token is malformed
+//   - a wrapped parse error if the token is malformed — including
+//     [ErrCritHeaderUnsupported] (a crit-bearing header is rejected here too,
+//     so inspection cannot succeed where verification is forbidden)
 func (p *Processor) ParseUnverified(tokenString string, claims any) error {
 	if err := p.beginOp(); err != nil {
 		return err
@@ -700,7 +691,9 @@ func (p *Processor) ParseUnverified(tokenString string, claims any) error {
 //   - [ErrInvalidToken]: malformed token or invalid signature
 //   - [ErrClaimsArrayTooLarge]: a claims array field exceeds the 1000-element decode cap (wrapped under ErrInvalidToken)
 //   - [ErrAlgorithmMismatch]: token algorithm does not match configured method
+//   - [ErrCritHeaderUnsupported]: token header carries a crit parameter (never accepted; RFC 7515 §4.1.11)
 //   - [ErrExpirationRequired]: token lacks an exp claim while RequireExpiration is set
+//   - [ErrTokenMissingID]: token lacks a jti claim while RequireJTI is set
 //   - [ErrTypHeaderMismatch]: token's typ header is present but not JWT while RejectTypMismatch is set
 //   - [ErrTokenExpired]: token has expired
 //   - [ErrTokenNotValidYet]: token's nbf claim is in the future
@@ -887,6 +880,14 @@ func (p *Processor) validateRegistered(rc *RegisteredClaims) error {
 	// skip this so a no-exp token can still be revoked.
 	if p.requireExpiration && rc.ExpiresAt.IsZero() {
 		return ErrExpirationRequired
+	}
+	// RequireJTI: reject tokens that omit jti, which would otherwise bypass
+	// every revocation check (checkBlacklist skips the lookup for an empty ID)
+	// for the token's whole lifetime. Same gating as RequireExpiration:
+	// Revoke/IsRevoked are unaffected (Revoke rejects jti-less tokens on its
+	// own, since revocation is keyed on the ID).
+	if p.requireJTI && rc.ID == "" {
+		return ErrTokenMissingID
 	}
 	now := p.clock.Now()
 	// ClockSkew leeway: accept a token up to ClockSkew past its exp and from

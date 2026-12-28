@@ -61,6 +61,8 @@ func (m *Manager) blacklistToken(tokenID string, expiresAt time.Time) error {
 	return m.store.Add(tokenID, expiresAt)
 }
 
+// IsBlacklisted reports whether tokenID has an active blacklist entry;
+// an empty ID is never blacklisted.
 func (m *Manager) IsBlacklisted(tokenID string) (bool, error) {
 	if tokenID == "" {
 		return false, nil

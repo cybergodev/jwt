@@ -32,6 +32,13 @@ var (
 	// the token is rejected instead of being adjudicated first-match (fast
 	// path) or last-wins (map decode).
 	errDuplicateAlgHeader = errors.New("duplicate alg header parameter")
+
+	// ErrCritHeaderUnsupported indicates the header carries a top-level "crit"
+	// (critical) parameter. RFC 7515 §4.1.11 requires rejecting the token when
+	// an implementation does not understand every extension listed in crit;
+	// this package implements no extensions, so every crit-bearing header is
+	// rejected. Exposed publicly as jwt.ErrCritHeaderUnsupported.
+	ErrCritHeaderUnsupported = errors.New("unsupported crit header parameter")
 )
 
 // maxAlgEcho bounds algorithm-header values echoed into error strings.
@@ -151,7 +158,15 @@ func ParseWithClaims(tokenString string, claims any, keyFunc func(*Core) (any, e
 		return nil, err
 	}
 
-	alg, typ, typPresent, fastSafe := DecodeHeaderAlg(part1)
+	alg, typ, typPresent, critPresent, fastSafe := DecodeHeaderAlg(part1)
+	// The fast walk's crit reading is exact (sticky top-level presence, same
+	// key membership as the slow path's map decode), so the rejection is
+	// deterministic on both paths. When the walk could not verify the header
+	// (critPresent=false, fastSafe=false), the slow path applies the same
+	// policy via the decoded header map.
+	if critPresent {
+		return nil, ErrCritHeaderUnsupported
+	}
 	if alg != "" && fastSafe {
 		if core, err := parseFastPath(part1, part2, part3, tokenString, alg, typ, typPresent, claims, keyFunc, expectedAlg); err != errFastPathFallback {
 			return core, err
@@ -170,7 +185,11 @@ func ParseWithClaimsHMAC(tokenString string, claims any, hmacKey []byte, expecte
 		return nil, err
 	}
 
-	alg, typ, typPresent, fastSafe := DecodeHeaderAlg(part1)
+	alg, typ, typPresent, critPresent, fastSafe := DecodeHeaderAlg(part1)
+	// Crit policy identical to ParseWithClaims (see the comment there).
+	if critPresent {
+		return nil, ErrCritHeaderUnsupported
+	}
 	if alg != "" && fastSafe {
 		if core, err := parseFastPathHMAC(part1, part2, part3, tokenString, alg, typ, typPresent, claims, hmacKey, expectedAlg); err != errFastPathFallback {
 			return core, err
@@ -291,6 +310,13 @@ func decodeHeaderAndClaims(token *Core, part1, part2, expectedAlg string, enforc
 		return nil, errEmptyHeader
 	}
 
+	// Crit policy on the slow path (mirrors the fast path's walk-derived
+	// check): any top-level crit header is rejected — this package
+	// understands no critical extensions (RFC 7515 §4.1.11).
+	if _, ok := token.Header["crit"]; ok {
+		return nil, ErrCritHeaderUnsupported
+	}
+
 	// Duplicate "alg" is rejected before any semantic check: structural
 	// validity precedes algorithm adjudication (see duplicateHeaderKey).
 	if dup, ok, decodeErr := headerDuplicateAlg(part1); decodeErr == nil && ok && dup {
@@ -390,7 +416,7 @@ func buildSigningString(part1, part2 string, bufPtr *[]byte) string {
 // ParseUnverified decodes tokenString into claims without checking its
 // signature. Intended only for inspection/logging; callers must never trust
 // the result for auth. The header is decoded and validated (non-empty, no
-// insecure algorithm) before the claims are decoded.
+// crit parameter, no insecure algorithm) before the claims are decoded.
 func ParseUnverified(tokenString string, claims any) error {
 	if len(tokenString) == 0 {
 		return errEmptyToken
@@ -411,6 +437,14 @@ func ParseUnverified(tokenString string, claims any) error {
 
 	if len(header) == 0 {
 		return errEmptyHeader
+	}
+
+	// Same crit policy as the verified paths, and checked first so a token
+	// with both crit and a duplicate alg reports the crit rejection
+	// deterministically: inspection must not succeed where verification is
+	// forbidden (RFC 7515 §4.1.11).
+	if _, ok := header["crit"]; ok {
+		return ErrCritHeaderUnsupported
 	}
 
 	if dup, ok, decodeErr := headerDuplicateAlg(part1); decodeErr == nil && ok && dup {

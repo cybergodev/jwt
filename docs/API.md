@@ -65,6 +65,7 @@ type Config struct {
     Issuer            string        // Default: "jwt-service" (supports YAML/JSON: issuer)
     ExpectedAudience  string        // Optional: reject tokens without matching aud claim (supports YAML/JSON: expected_audience)
     RequireExpiration bool          // Optional: reject tokens missing exp with ErrExpirationRequired (Default: false; supports YAML/JSON: require_expiration)
+    RequireJTI bool                 // Optional: Parse/ParseInto/Refresh/RefreshInto reject tokens missing jti with ErrTokenMissingID — without jti a token bypasses every revocation check and cannot be revoked; Revoke always requires jti regardless (Default: false; supports YAML/JSON: require_jti)
     RejectRefreshAsAccess bool      // Optional: Parse/ParseInto reject tokens whose token_type is exactly "refresh" with ErrTokenTypeMismatch (missing/unknown token_type accepted); Refresh/RefreshInto are unaffected (Default: false; supports YAML/JSON: reject_refresh_as_access)
     RejectTypMismatch bool           // Optional: Parse/ParseInto/Refresh/RefreshInto reject tokens whose typ header is present but not exactly "JWT" with ErrTypHeaderMismatch — a present-but-non-string or present-but-empty typ counts as present; typ-less tokens stay accepted; Revoke/IsRevoked/ParseUnverified are unaffected (Default: false; supports YAML/JSON: reject_typ_mismatch)
     RotateRefreshTokens bool        // Optional: one-time-use refresh — Refresh/RefreshInto revoke the old jti before minting, fail-closed (Default: false; supports YAML/JSON: rotate_refresh_tokens)
@@ -90,6 +91,12 @@ type Config struct {
 > **Key source rule:** for HMAC methods, set exactly one of `SecretKey` /
 > `SecretKeyBytes` — a configuration that sets both is rejected with
 > `ErrInvalidConfig` by `Validate` / `New`.
+>
+> **Typed-nil rule:** the optional interface fields (`Clock`, `RateLimiter`,
+> `Blacklist.Store`) must not be set to typed-nil pointers — `Validate` / `New`
+> reject them with `ErrInvalidConfig` instead of letting the first method call
+> panic inside the nil implementation. Leave them unset (typed nil) or supply
+> a live value.
 
 ### DefaultConfig
 
@@ -277,6 +284,10 @@ func (p *Processor) ParseUnverified(tokenString string, claims any) error
 **Warning:** Use only for debugging or when you need to inspect claims without verification.
 The returned claims are NOT validated and should NOT be trusted.
 
+The header is still policy-checked (non-empty, no `crit` parameter
+(`ErrCritHeaderUnsupported`), no duplicate `alg`, no insecure algorithm), so
+inspection cannot succeed where verification is forbidden.
+
 **Example:**
 ```go
 var parsedClaims jwt.Claims
@@ -401,11 +412,13 @@ func (p *Processor) BlacklistStats() BlacklistStats
 ### Lifecycle
 
 All `*Processor` methods are nil-receiver safe: on a nil processor they report
-`ErrProcessorClosed` (`IsClosed` reports `true`) instead of panicking. The same
-guarantee covers a typed-nil `*RateLimiter` injected via `Config.RateLimiter`
-(requests are denied, fail-closed). The one exception is `BlacklistStats`,
-which returns no error and reports the zero value on a nil or closed
-processor.
+`ErrProcessorClosed` (`IsClosed` reports `true`) instead of panicking. The
+`RateLimiter` methods keep their own nil-receiver fail-closed guards as
+defense-in-depth, but a typed-nil `*RateLimiter` injected via
+`Config.RateLimiter` (as for `Clock` and `Blacklist.Store`) is now rejected at
+construction with `ErrInvalidConfig` instead of reaching those per-request
+guards. The one exception is `BlacklistStats`, which returns no error and
+reports the zero value on a nil or closed processor.
 
 A Processor constructed as a zero value (bypassing `New`) reports
 `ErrProcessorNotInitialized` from every operation instead of panicking —
@@ -576,6 +589,7 @@ var (
     ErrInvalidToken       = errors.New("invalid token")
     ErrEmptyToken         = errors.New("empty token")
     ErrAlgorithmMismatch  = errors.New("token algorithm does not match configured signing method")
+    ErrCritHeaderUnsupported = errors.New("unsupported crit header parameter") // RFC 7515 §4.1.11 — never accepted
     ErrTokenRevoked       = errors.New("token revoked")
     ErrTokenMissingID     = errors.New("token missing ID")
     ErrTokenTypeMismatch  = errors.New("token type mismatch")
@@ -643,11 +657,11 @@ wrapped under `ErrInvalidToken`).
 | Method | Additional sentinels |
 |--------|----------------------|
 | `Create` / `CreateRefresh` | `ErrInvalidClaims`, `ErrRateLimitExceeded` |
-| `Parse` / `ParseInto` | `ErrEmptyToken`, `ErrInvalidToken`, `ErrClaimsArrayTooLarge` (under `ErrInvalidToken`), `ErrAlgorithmMismatch`, `ErrExpirationRequired`, `ErrTypHeaderMismatch`, `ErrTokenExpired`, `ErrTokenNotValidYet`, `ErrTokenInvalidIssuer`, `ErrTokenInvalidAudience`, `ErrTokenRevoked`, `ErrInvalidClaims`, `ErrTokenTypeMismatch` (only with `RejectRefreshAsAccess`) |
-| `Refresh` / `RefreshInto` | Same list as `Parse`/`ParseInto`, plus `ErrRefreshRotationFailed` and `ErrTokenMissingID` (only with `RotateRefreshTokens`) and `ErrRateLimitExceeded`; here `ErrTokenTypeMismatch` means an access token was supplied |
-| `Revoke` | `ErrEmptyToken`, `ErrBlacklistNotConfigured`, `ErrInvalidToken`, `ErrTokenInvalidIssuer`, `ErrTokenInvalidAudience`, `ErrTokenMissingID`, `ErrBlacklistTTLCapped` |
-| `IsRevoked` | `ErrEmptyToken`, `ErrInvalidToken`, `ErrTokenInvalidIssuer`, `ErrTokenInvalidAudience`, `ErrTokenMissingID` (returns `(false, nil)` when no blacklist is configured) |
-| `ParseUnverified` | `ErrEmptyToken`, wrapped parse error |
+| `Parse` / `ParseInto` | `ErrEmptyToken`, `ErrInvalidToken`, `ErrClaimsArrayTooLarge` (under `ErrInvalidToken`), `ErrAlgorithmMismatch`, `ErrCritHeaderUnsupported` (under `ErrInvalidToken`), `ErrExpirationRequired`, `ErrTokenMissingID` (only with `RequireJTI`), `ErrTypHeaderMismatch`, `ErrTokenExpired`, `ErrTokenNotValidYet`, `ErrTokenInvalidIssuer`, `ErrTokenInvalidAudience`, `ErrTokenRevoked`, `ErrInvalidClaims`, `ErrTokenTypeMismatch` (only with `RejectRefreshAsAccess`) |
+| `Refresh` / `RefreshInto` | Same list as `Parse`/`ParseInto`, plus `ErrRefreshRotationFailed` and `ErrTokenMissingID` (only with `RotateRefreshTokens`) and `ErrRateLimitExceeded`; here `ErrTokenTypeMismatch` means an access token was supplied, and `ErrTokenMissingID` also fires on jti-less tokens with `RequireJTI` |
+| `Revoke` | `ErrEmptyToken`, `ErrBlacklistNotConfigured`, `ErrInvalidToken` (incl. `ErrAlgorithmMismatch` / `ErrCritHeaderUnsupported` under it), `ErrTokenInvalidIssuer`, `ErrTokenInvalidAudience`, `ErrTokenMissingID`, `ErrBlacklistTTLCapped` |
+| `IsRevoked` | `ErrEmptyToken`, `ErrInvalidToken` (incl. `ErrAlgorithmMismatch` / `ErrCritHeaderUnsupported` under it), `ErrTokenInvalidIssuer`, `ErrTokenInvalidAudience`, `ErrTokenMissingID` (returns `(false, nil)` when no blacklist is configured) |
+| `ParseUnverified` | `ErrEmptyToken`, wrapped parse error (incl. `ErrCritHeaderUnsupported`, duplicate-alg, insecure-algorithm rejections) |
 | `Close` | `ErrProcessorClosed` on repeat calls |
 | `BlacklistStats` | None (zero value on nil / closed / not-configured / no-stats store) |
 

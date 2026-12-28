@@ -199,6 +199,15 @@ the token becomes acceptable again once the entry expires, so rotate the
 signing key or supply a custom store without the cap when full coverage is
 required.
 
+Revocation only reaches tokens that carry a `jti`. A token without one
+bypasses every blacklist check (the lookup is skipped for an empty ID) for
+its whole lifetime. `Revoke` itself rejects jti-less tokens with
+`ErrTokenMissingID`; to also refuse such tokens at validation time, set
+`Config.RequireJTI` — recommended for deployments that depend on revocation
+(finance-style session control, `RotateRefreshTokens` across services).
+Tokens issued by this processor always carry a generated `jti`, so the flag
+only gates tokens from other issuers.
+
 ### Blacklist Configuration
 
 ```go
@@ -283,6 +292,22 @@ cfg.SigningMethod = jwt.SigningMethodHS256
 
 processor, err := jwt.New(cfg)
 ```
+
+### Header Parameter Policy
+
+- **`crit` rejection** (RFC 7515 §4.1.11): a token whose header carries a
+  top-level `crit` (critical) parameter is always rejected with
+  `ErrCritHeaderUnsupported` — the RFC requires rejecting tokens that use
+  critical extensions the implementation does not understand, and this library
+  implements none. Tokens issued by this library never carry `crit`. `crit`
+  strings inside values or nested containers are not header parameters and do
+  not trigger the rejection.
+- **Duplicate `alg` rejection**: a header declaring `alg` more than once is
+  rejected (RFC 8259 §8.2 duplicate-name ambiguity).
+- **Header-supplied key material is ignored**: `kid`, `jku`, `jwk`, `x5u`,
+  `x5c` are never read — verification keys come only from `Config`
+  (RFC 8725 §3.6), so key-injection via header parameters is structurally
+  impossible.
 
 ## Thread Safety
 

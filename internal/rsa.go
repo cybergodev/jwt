@@ -12,18 +12,19 @@ import (
 
 // rsaMethodBase holds the fields and hashing plumbing shared by the RSA
 // (PKCS#1 v1.5) and RSA-PSS method implementations. Keeping the shared logic
-// in one place ensures the two families cannot drift — the pre-dedup code
-// carried the same signature-decode bug in both copies.
+// in one place ensures the two families cannot drift.
 type rsaMethodBase struct {
 	Name     string
 	HashFunc crypto.Hash
 	hashPool sync.Pool
 }
 
+// Alg returns the JOSE alg identifier (e.g. "RS256", "PS256").
 func (r *rsaMethodBase) Alg() string {
 	return r.Name
 }
 
+// Hash returns the digest the method signs and verifies with.
 func (r *rsaMethodBase) Hash() crypto.Hash {
 	return r.HashFunc
 }
@@ -126,6 +127,7 @@ func newRSAMethod(name string, hash crypto.Hash) *rsaSigningMethod {
 	}
 }
 
+// SignTo signs with RSASSA-PKCS1-v1_5 and writes the base64url signature into dst.
 func (r *rsaSigningMethod) SignTo(dst []byte, signingString string, key any) (int, error) {
 	rsaKey, err := resolveRSASignKey(key, "RSA")
 	if err != nil {
@@ -152,6 +154,7 @@ func (r *rsaSigningMethod) SignTo(dst []byte, signingString string, key any) (in
 	return encodedLen, nil
 }
 
+// Sign is SignTo with a buffer sized from the key modulus (RSA-4096 fallback).
 func (r *rsaSigningMethod) Sign(signingString string, key any) (string, error) {
 	buf := rsaSignBuf(key)
 	n, err := r.SignTo(buf, signingString, key)
@@ -161,6 +164,7 @@ func (r *rsaSigningMethod) Sign(signingString string, key any) (string, error) {
 	return string(buf[:n]), nil
 }
 
+// Verify checks a PKCS#1 v1.5 base64url signature; a private key is accepted (public half used).
 func (r *rsaSigningMethod) Verify(signingString string, signature string, key any) error {
 	rsaKey, err := resolveRSAVerifyKey(key, "RSA")
 	if err != nil {
@@ -197,6 +201,7 @@ type rsaPSSSigningMethod struct {
 	opts rsa.PSSOptions
 }
 
+// SignTo signs with RSA-PSS (salt = hash size) and writes the base64url signature into dst.
 func (r *rsaPSSSigningMethod) SignTo(dst []byte, signingString string, key any) (int, error) {
 	rsaKey, err := resolveRSASignKey(key, "RSA-PSS")
 	if err != nil {
@@ -223,6 +228,7 @@ func (r *rsaPSSSigningMethod) SignTo(dst []byte, signingString string, key any) 
 	return encodedLen, nil
 }
 
+// Sign is SignTo with a buffer sized from the key modulus (RSA-4096 fallback).
 func (r *rsaPSSSigningMethod) Sign(signingString string, key any) (string, error) {
 	buf := rsaSignBuf(key)
 	n, err := r.SignTo(buf, signingString, key)
@@ -232,6 +238,7 @@ func (r *rsaPSSSigningMethod) Sign(signingString string, key any) (string, error
 	return string(buf[:n]), nil
 }
 
+// Verify checks an RSA-PSS base64url signature; a private key is accepted (public half used).
 func (r *rsaPSSSigningMethod) Verify(signingString string, signature string, key any) error {
 	rsaKey, err := resolveRSAVerifyKey(key, "RSA-PSS")
 	if err != nil {

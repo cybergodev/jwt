@@ -213,26 +213,30 @@ const headerStackBuf = 128
 //
 // It returns the alg and typ values, whether the header carried a top-level
 // typ parameter at all (including a present-but-non-string one, which typ
-// maps to ""), and a fastSafe flag. The extraction is a strict,
+// maps to ""), whether the header carried a top-level "crit" parameter at
+// all (any occurrence, any value — the caller rejects crit outright, so only
+// presence matters), and a fastSafe flag. The extraction is a strict,
 // structure-aware walk whose reading is exactly encoding/json's map
 // semantics (top-level keys only, escapes unescaped, last one wins), so the
 // fast parse path can never disagree with the slow path on the algorithm —
-// or on typ. fastSafe is true only when the walk verifies the header as an
-// object whose top-level "alg" key is unique; a duplicated alg key (RFC 8259
-// §8.2 makes duplicate names ambiguous — RFC 8725-style validation rejects
-// them) or an unverifiable structure yields fastSafe=false, sending the
-// caller to the slow path, which rejects duplicates outright. Duplicate typ
-// keys do not unset fastSafe (the map decode tolerates them last-wins); the
-// typ capture follows the same last-wins rule, so the two paths still agree.
-func DecodeHeaderAlg(headerSegment string) (alg, typ string, typPresent bool, fastSafe bool) {
+// on typ, or on crit presence. fastSafe is true only when the walk verifies
+// the header as an object whose top-level "alg" key is unique; a duplicated
+// alg key (RFC 8259 §8.2 makes duplicate names ambiguous — RFC 8725-style
+// validation rejects them) or an unverifiable structure yields fastSafe=false,
+// sending the caller to the slow path, which rejects duplicates outright and
+// applies the same crit policy via the decoded header map. Duplicate typ (or
+// crit) keys do not unset fastSafe (the map decode tolerates them last-wins);
+// the typ capture follows the same last-wins rule and crit presence is
+// sticky, so the two paths still agree.
+func DecodeHeaderAlg(headerSegment string) (alg, typ string, typPresent, critPresent, fastSafe bool) {
 	segLen := len(headerSegment)
 	if segLen == 0 || segLen > maxSegmentLength {
-		return "", "", false, false
+		return "", "", false, false, false
 	}
 
 	bufLen := base64.RawURLEncoding.DecodedLen(segLen)
 	if bufLen > maxDecodedSize {
-		return "", "", false, false
+		return "", "", false, false, false
 	}
 
 	var stack [headerStackBuf]byte
@@ -251,18 +255,18 @@ func DecodeHeaderAlg(headerSegment string) (alg, typ string, typPresent bool, fa
 
 	n, err := base64.RawURLEncoding.Decode(buf, stringToBytes(headerSegment))
 	if err != nil {
-		return "", "", false, false
+		return "", "", false, false, false
 	}
 
 	// algBytes/typBytes alias buf; internAlg/internTyp copy (or return
 	// canonical constants) before the buffer is released.
-	algBytes, typBytes, typFound, dup, ok := scanTopLevelAlg(buf[:n])
+	algBytes, typBytes, typFound, critFound, dup, ok := scanTopLevelAlg(buf[:n])
 	if !ok {
 		// Structure unverifiable: the slow path owns the authoritative
 		// interpretation.
-		return "", "", false, false
+		return "", "", false, false, false
 	}
-	return internAlg(algBytes), internTyp(typBytes), typFound, !dup
+	return internAlg(algBytes), internTyp(typBytes), typFound, critFound, !dup
 }
 
 // headerDuplicateAlg base64url-decodes a header segment (with DecodeSegment's
@@ -278,7 +282,7 @@ func headerDuplicateAlg(segment string) (dup bool, ok bool, decodeErr error) {
 		return false, false, err
 	}
 	defer putDecodeBuf(bufPtr)
-	_, _, _, dup, ok = scanTopLevelAlg(data)
+	_, _, _, _, dup, ok = scanTopLevelAlg(data)
 	return dup, ok, nil
 }
 
@@ -287,6 +291,16 @@ func headerDuplicateAlg(segment string) (dup bool, ok bool, decodeErr error) {
 // ok=false (the caller then defers to the slow path), so the bound only
 // needs to be comfortably above legitimate depth.
 const maxHeaderWalkDepth = 100
+
+// headerKeyKind classifies a top-level header key the fast walk dispatches on.
+type headerKeyKind uint8
+
+const (
+	keyOther headerKeyKind = iota
+	keyAlg
+	keyTyp
+	keyCrit
+)
 
 // scanTopLevelAlg walks a decoded JSON header object strictly and reports:
 //   - alg: the top-level "alg" member's value bytes (nil when absent or not a
@@ -298,60 +312,69 @@ const maxHeaderWalkDepth = 100
 //   - typFound: whether a top-level "typ" member existed at all, including a
 //     present-but-non-string one (typ stays nil there) — the Processor's typ
 //     gate treats presence and value independently.
+//   - critFound: whether a top-level "crit" member existed at all, any value
+//     — the parser rejects every crit-bearing header (RFC 7515 §4.1.11: an
+//     implementation that understands none of the crit-listed extensions MUST
+//     reject the token), so only presence matters, and sticky presence makes
+//     the fast path agree with the slow path's map-key check.
 //   - dup: true when the top-level "alg" key appears more than once.
 //   - ok: false when the structure could not be verified end-to-end; callers
 //     must then treat everything as unknown.
 //
 // The walk is structure-aware: values (strings with escapes, numbers,
-// literals, nested containers) are skipped as units, so an "alg" or "typ" key
-// inside a value or nested object never counts, and keys are unescaped before
-// comparison (encoding/json unescapes keys, so "alg" names the same
-// member as "alg").
-func scanTopLevelAlg(data []byte) (alg, typ []byte, typFound bool, dup bool, ok bool) {
+// literals, nested containers) are skipped as units, so an "alg", "typ", or
+// "crit" key inside a value or nested object never counts, and keys are
+// unescaped before comparison (encoding/json unescapes keys, so "\u0061lg"
+// names the same member as "alg").
+func scanTopLevelAlg(data []byte) (alg, typ []byte, typFound, critFound bool, dup bool, ok bool) {
 	i := skipSpaceJSON(data, 0)
 	if i >= len(data) || data[i] != '{' {
-		return nil, nil, false, false, false
+		return nil, nil, false, false, false, false
 	}
 	i = skipSpaceJSON(data, i+1)
 	if i < len(data) && data[i] == '}' {
 		// Trailing content after the object is rejected by encoding/json's
 		// segment decode — stay consistent by not verifying such input.
 		if skipSpaceJSON(data, i+1) != len(data) {
-			return nil, nil, false, false, false
+			return nil, nil, false, false, false, false
 		}
-		return nil, nil, false, false, true
+		return nil, nil, false, false, false, true
 	}
 	count := 0
 	for {
 		if i >= len(data) || data[i] != '"' {
-			return nil, nil, false, false, false
+			return nil, nil, false, false, false, false
 		}
-		next, isAlg, isTyp, keyOK := jsonKeyIsAlgOrTyp(data, i)
+		next, kind, keyOK := jsonKeyKind(data, i)
 		if !keyOK {
-			return nil, nil, false, false, false
+			return nil, nil, false, false, false, false
 		}
 		i = skipSpaceJSON(data, next)
 		if i >= len(data) || data[i] != ':' {
-			return nil, nil, false, false, false
+			return nil, nil, false, false, false, false
 		}
 		i = skipSpaceJSON(data, i+1)
 		if i >= len(data) {
-			return nil, nil, false, false, false
+			return nil, nil, false, false, false, false
 		}
-		if isAlg {
+		if kind == keyAlg {
 			count++
 			if count > 1 {
-				return nil, nil, false, true, true
+				// critFound travels with the dup verdict: presence is sticky
+				// across everything seen before the duplicate, so the parser
+				// rejects a crit-bearing header before it even consults
+				// fastSafe.
+				return nil, nil, false, critFound, true, true
 			}
 			v, _, vOK := stringValueAt(data, i)
 			if !vOK {
-				return nil, nil, false, false, false
+				return nil, nil, false, false, false, false
 			}
 			alg = v
 			// Non-string values leave alg nil; the slow path's map decode then
 			// rejects the non-string alg with its canonical error.
 		}
-		if isTyp {
+		if kind == keyTyp {
 			// Presence is sticky across occurrences; the value follows the
 			// last one, mirroring the slow path's map decode: a final
 			// non-string value yields nil here (stringValueAt reports
@@ -360,28 +383,35 @@ func scanTopLevelAlg(data []byte) (alg, typ []byte, typFound bool, dup bool, ok 
 			typFound = true
 			v, _, vOK := stringValueAt(data, i)
 			if !vOK {
-				return nil, nil, false, false, false
+				return nil, nil, false, false, false, false
 			}
 			typ = v
 		}
+		if kind == keyCrit {
+			// Presence only: any crit header is rejected upstream, so the
+			// value's shape is irrelevant. Sticky across occurrences —
+			// duplicate crit keys still exist as one map key in the slow
+			// path's decode, so the two paths agree.
+			critFound = true
+		}
 		end, valOK := skipHeaderValue(data, i, 0)
 		if !valOK {
-			return nil, nil, false, false, false
+			return nil, nil, false, false, false, false
 		}
 		i = skipSpaceJSON(data, end)
 		if i >= len(data) {
-			return nil, nil, false, false, false
+			return nil, nil, false, false, false, false
 		}
 		switch data[i] {
 		case ',':
 			i = skipSpaceJSON(data, i+1)
 		case '}':
 			if skipSpaceJSON(data, i+1) != len(data) {
-				return nil, nil, false, false, false
+				return nil, nil, false, false, false, false
 			}
-			return alg, typ, typFound, false, true
+			return alg, typ, typFound, critFound, false, true
 		default:
-			return nil, nil, false, false, false
+			return nil, nil, false, false, false, false
 		}
 	}
 }
@@ -449,25 +479,42 @@ func jsonStringBounds(data []byte, i int) (start, end int, hasEscape bool, ok bo
 	return 0, 0, false, false // unterminated string
 }
 
-// jsonKeyIsAlgOrTyp reports whether the JSON string at i equals "alg" or
-// "typ" (unescaping when necessary) and returns the index just past the
-// closing quote. The escape-free path compares bytes in place — no
-// allocation; the string(bytes) comparisons against the constants are
-// compiler-optimized and allocation-free too.
-func jsonKeyIsAlgOrTyp(data []byte, i int) (next int, isAlg, isTyp, ok bool) {
+// jsonKeyKind classifies the JSON string at i (unescaping when necessary)
+// against the header keys the fast walk dispatches on and returns the index
+// just past the closing quote. The escape-free path compares bytes in place —
+// no allocation; the string(bytes) comparisons against the constants are
+// compiler-optimized and allocation-free too. Unrecognized keys yield
+// keyOther; unverifiable input yields ok=false.
+func jsonKeyKind(data []byte, i int) (next int, kind headerKeyKind, ok bool) {
 	start, end, hasEscape, boundsOK := jsonStringBounds(data, i)
 	if !boundsOK {
-		return 0, false, false, false
+		return 0, keyOther, false
 	}
 	if !hasEscape {
-		body := data[start:end]
-		return end + 1, string(body) == "alg", string(body) == "typ", true
+		body := string(data[start:end])
+		switch body {
+		case "alg":
+			return end + 1, keyAlg, true
+		case "typ":
+			return end + 1, keyTyp, true
+		case "crit":
+			return end + 1, keyCrit, true
+		}
+		return end + 1, keyOther, true
 	}
 	s, _, uOK := unescapeSlow(data, start, end)
 	if !uOK {
-		return 0, false, false, false
+		return 0, keyOther, false
 	}
-	return end + 1, s == "alg", s == "typ", true
+	switch s {
+	case "alg":
+		return end + 1, keyAlg, true
+	case "typ":
+		return end + 1, keyTyp, true
+	case "crit":
+		return end + 1, keyCrit, true
+	}
+	return end + 1, keyOther, true
 }
 
 // skipSpaceJSON advances past JSON whitespace (space, tab, newline, CR).

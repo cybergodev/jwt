@@ -1037,3 +1037,176 @@ func TestExtraNestedContainerDecodeCap(t *testing.T) {
 		}
 	})
 }
+
+// --- Crit header rejection (RFC 7515 §4.1.11) ---
+
+// TestCritHeaderRejected pins the crit policy: this package implements no
+// critical extensions, so EVERY header carrying a top-level crit parameter is
+// rejected — on the fast path (verifiable header, crit seen by the walk), the
+// slow path (crit + duplicate alg, or shapes the walk cannot verify), and
+// ParseUnverified. Tokens without crit stay accepted on both paths.
+func TestCritHeaderRejected(t *testing.T) {
+	p := newTestProcessorWithConfig(t, nil)
+	defer func() { _ = p.Close() }() // best-effort cleanup
+
+	payload := hardeningPayload
+
+	// Top-level crit — rejected on every path. Fast-path entries exercise the
+	// walker's crit detection; the duplicate-alg entry forces the slow path
+	// (the walker reports crit and the parser rejects before adjudicating the
+	// duplicate).
+	tests := []struct {
+		name   string
+		header string
+	}{
+		{"crit array fast path", `{"alg":"HS256","typ":"JWT","crit":["b64"]}`},
+		{"crit first fast path", `{"crit":["b64"],"alg":"HS256","typ":"JWT"}`},
+		{"crit non-string fast path", `{"alg":"HS256","typ":"JWT","crit":123}`},
+		{"crit null fast path", `{"alg":"HS256","typ":"JWT","crit":null}`},
+		{"crit escaped key fast path", `{"c\u0072it":["b64"],"alg":"HS256","typ":"JWT"}`},
+		{"crit and duplicate alg", `{"crit":["b64"],"alg":"HS256","alg":"HS384","typ":"JWT"}`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			token := signTestToken(t, tt.header, payload, testSecretKey)
+
+			if _, err := p.Parse(token); !errors.Is(err, ErrCritHeaderUnsupported) || !errors.Is(err, ErrInvalidToken) {
+				t.Errorf("Parse(crit header) err = %v, want ErrCritHeaderUnsupported (under ErrInvalidToken)", err)
+			}
+			claims := &Claims{}
+			if _, err := p.ParseInto(token, claims); !errors.Is(err, ErrCritHeaderUnsupported) {
+				t.Errorf("ParseInto(crit header) err = %v, want ErrCritHeaderUnsupported", err)
+			}
+			if err := p.ParseUnverified(token, &Claims{}); !errors.Is(err, ErrCritHeaderUnsupported) {
+				t.Errorf("ParseUnverified(crit header) err = %v, want ErrCritHeaderUnsupported", err)
+			}
+			if err := p.Revoke(token); !errors.Is(err, ErrCritHeaderUnsupported) {
+				t.Errorf("Revoke(crit header) err = %v, want ErrCritHeaderUnsupported", err)
+			}
+		})
+	}
+
+	// crit that is NOT a top-level member stays accepted on both paths —
+	// only the header parameter itself is reserved (RFC 7515 §4.1.11 governs
+	// the parameter, not coincidental strings inside values or nested data).
+	t.Run("non-top-level crit stays accepted", func(t *testing.T) {
+		for name, header := range map[string]string{
+			"nested in object":    `{"a":{"crit":["b64"]},"alg":"HS256","typ":"JWT"}`,
+			"inside value string": `{"x":"\"crit\":[1]","alg":"HS256","typ":"JWT"}`,
+		} {
+			token := signTestToken(t, header, payload, testSecretKey)
+			if _, err := p.Parse(token); err != nil {
+				t.Errorf("Parse(%s) err = %v, want nil", name, err)
+			}
+			if err := p.ParseUnverified(token, &Claims{}); err != nil {
+				t.Errorf("ParseUnverified(%s) err = %v, want nil", name, err)
+			}
+		}
+	})
+
+	t.Run("control token without crit still verifies", func(t *testing.T) {
+		token := signTestToken(t, `{"alg":"HS256","typ":"JWT","kid":"k1"}`, payload, testSecretKey)
+		if _, err := p.Parse(token); err != nil {
+			t.Errorf("Parse(no crit) err = %v, want nil", err)
+		}
+	})
+}
+
+// --- RequireJTI ---
+
+// jtiLessToken hand-signs a valid HS256 access token with no jti claim
+// (Create always stamps a jti, so revocation-uncovered tokens can only be
+// simulated directly).
+func jtiLessToken(t *testing.T, tokenType string) string {
+	t.Helper()
+	payload := `{"user_id":"u1","iss":"jwt-service","exp":9999999999,"token_type":"` + tokenType + `"}`
+	return signTestToken(t, `{"alg":"HS256","typ":"JWT"}`, payload, testSecretKey)
+}
+
+func TestRequireJTI(t *testing.T) {
+	t.Run("default accepts jti-less token", func(t *testing.T) {
+		p := newTestProcessorWithConfig(t, nil)
+		defer func() { _ = p.Close() }() // best-effort cleanup
+
+		if _, err := p.Parse(jtiLessToken(t, "access")); err != nil {
+			t.Errorf("Parse(jti-less) err = %v, want nil (historical default)", err)
+		}
+	})
+
+	t.Run("RequireJTI rejects jti-less token", func(t *testing.T) {
+		p := newTestProcessorWithConfig(t, func(c *Config) { c.RequireJTI = true })
+		defer func() { _ = p.Close() }() // best-effort cleanup
+
+		if _, err := p.Parse(jtiLessToken(t, "access")); !errors.Is(err, ErrTokenMissingID) {
+			t.Errorf("Parse(jti-less, RequireJTI) err = %v, want ErrTokenMissingID", err)
+		}
+		// RefreshInto enforces the same gate on the incoming refresh token.
+		claims := &TestCustomClaims{TeamID: "pre-existing"}
+		if _, err := p.RefreshInto(jtiLessToken(t, "refresh"), claims); !errors.Is(err, ErrTokenMissingID) {
+			t.Errorf("RefreshInto(jti-less, RequireJTI) err = %v, want ErrTokenMissingID", err)
+		}
+		if claims.TeamID != "" {
+			t.Errorf("claims not reset after failed RefreshInto: TeamID=%q", claims.TeamID)
+		}
+		// Revoke rejects jti-less tokens regardless of the flag (revocation
+		// is keyed on the ID).
+		if err := p.Revoke(jtiLessToken(t, "access")); !errors.Is(err, ErrTokenMissingID) {
+			t.Errorf("Revoke(jti-less) err = %v, want ErrTokenMissingID", err)
+		}
+	})
+
+	t.Run("RequireJTI accepts processor-issued token", func(t *testing.T) {
+		p := newTestProcessorWithConfig(t, func(c *Config) { c.RequireJTI = true })
+		defer func() { _ = p.Close() }() // best-effort cleanup
+
+		token, err := p.Create(&Claims{UserID: "u1"})
+		if err != nil {
+			t.Fatalf("Create() err = %v", err)
+		}
+		if _, err := p.Parse(token); err != nil {
+			t.Errorf("Parse(processor token) err = %v, want nil (Create always stamps jti)", err)
+		}
+	})
+}
+
+// --- Typed-nil interface guards ---
+
+func TestTypedNilConfigRejected(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.SecretKey = testSecretKey
+
+	t.Run("typed-nil clock", func(t *testing.T) {
+		c := cfg
+		c.Clock = (*testClock)(nil)
+		if err := c.Validate(); !errors.Is(err, ErrInvalidConfig) {
+			t.Errorf("Validate(typed-nil Clock) err = %v, want ErrInvalidConfig", err)
+		}
+	})
+	t.Run("typed-nil rate limiter", func(t *testing.T) {
+		c := cfg
+		c.RateLimiter = (*RateLimiter)(nil)
+		if err := c.Validate(); !errors.Is(err, ErrInvalidConfig) {
+			t.Errorf("Validate(typed-nil RateLimiter) err = %v, want ErrInvalidConfig", err)
+		}
+	})
+	t.Run("typed-nil blacklist store", func(t *testing.T) {
+		c := cfg
+		c.Blacklist.Store = (*testMockStore)(nil)
+		if err := c.Validate(); !errors.Is(err, ErrInvalidConfig) {
+			t.Errorf("Validate(typed-nil Blacklist.Store) err = %v, want ErrInvalidConfig", err)
+		}
+	})
+	t.Run("New fails fast on typed-nil clock", func(t *testing.T) {
+		c := cfg
+		c.Clock = (*testClock)(nil)
+		if _, err := New(c); !errors.Is(err, ErrInvalidConfig) {
+			t.Errorf("New(typed-nil Clock) err = %v, want ErrInvalidConfig", err)
+		}
+	})
+	t.Run("nil interfaces stay legal", func(t *testing.T) {
+		c := cfg
+		if err := c.Validate(); err != nil {
+			t.Errorf("Validate(unset optionals) err = %v, want nil", err)
+		}
+	})
+}

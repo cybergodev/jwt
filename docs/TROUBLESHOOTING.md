@@ -202,6 +202,51 @@ cfg.RequireExpiration = true // opt-in guard, default false
 // for new deployments) or accept the risk (flag off, historical behavior).
 ```
 
+### ErrCritHeaderUnsupported
+
+**Symptoms:**
+```
+unsupported crit header parameter
+```
+
+**Cause:** The token's header carries a top-level `crit` (critical) header
+parameter. RFC 7515 §4.1.11 requires rejecting tokens that use critical
+extensions the implementation does not understand; this library implements
+none, so every crit-bearing header is rejected — on
+Parse/ParseInto/Refresh/RefreshInto, Revoke/IsRevoked, and ParseUnverified
+alike. Tokens created by this library never carry `crit`, so this always
+concerns tokens from another issuer or a hand-crafted token.
+
+**Solution:**
+```go
+// The token cannot be accepted by this library. Either have the issuer stop
+// declaring crit extensions, or verify such tokens with a JOSE library that
+// implements the extension the crit list names (e.g. "b64", RFC 7797).
+```
+
+### ErrTokenMissingID (RequireJTI)
+
+**Symptoms:**
+```
+token missing ID
+```
+on `Parse` / `ParseInto` / `Refresh` / `RefreshInto` for a signature-valid token.
+
+**Cause:** `Config.RequireJTI` is enabled and the token carries no `jti`
+claim. Without `jti` a token bypasses every revocation check and cannot be
+revoked, so revocation-dependent deployments reject it. (The same sentinel
+appears on `Revoke` for jti-less tokens regardless of the flag — revocation
+is keyed on the ID — and on `Refresh` with `RotateRefreshTokens` when
+rotation cannot revoke the old token.)
+
+**Solution:**
+```go
+// Issue tokens through this processor (Create always stamps a random jti),
+// or have the co-issuer add jti to its tokens. Disable the flag only if you
+// accept that jti-less tokens are unrevokable.
+cfg.RequireJTI = true
+```
+
 ### ErrTypHeaderMismatch
 
 **Symptoms:**

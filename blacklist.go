@@ -17,11 +17,11 @@ import (
 //	}
 //
 //	func (s *RedisStore) Add(tokenID string, expiresAt time.Time) error {
-//	    return s.client.Set(ctx, "blacklist:"+tokenID, "1", time.Until(expiresAt)).Err()
+//	    return s.client.Set(context.Background(),
+//	        "blacklist:"+tokenID, "1", time.Until(expiresAt)).Err()
 //	}
 type BlacklistStore interface {
 	// Add adds a token ID to the blacklist with the given expiration time.
-	// Returns an error if the operation fails.
 	Add(tokenID string, expiresAt time.Time) error
 
 	// Contains checks if a token ID exists in the blacklist and has not expired.
@@ -85,8 +85,8 @@ func DefaultBlacklistConfig() BlacklistConfig {
 	}
 }
 
-// validate validates the blacklist configuration.
-// Returns an error if the configuration is invalid.
+// validate validates the blacklist configuration: MaxSize and CleanupInterval
+// must be positive when the built-in in-memory store is used.
 func (c *BlacklistConfig) validate() error {
 	// Skip validation if custom store is provided
 	if c.Store != nil {

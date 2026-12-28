@@ -25,6 +25,13 @@ entry that covers the token's remaining validity:
   entry expires; the expired-`exp` case above does NOT report the sentinel
 - Expired tokens can still be revoked; entries are cleaned up automatically
 
+A token without a `jti` cannot be revoked at all — `Revoke` rejects it with
+`ErrTokenMissingID`, and at validation time the blacklist lookup is skipped
+for the empty ID, so such a token bypasses every revocation check for its
+whole lifetime. Set `Config.RequireJTI` to reject jti-less tokens during
+validation as well; tokens issued by this processor always carry a generated
+`jti`, so the flag only gates tokens from other issuers.
+
 ## Built-in Memory Store
 
 `DefaultBlacklistConfig()` provisions a bounded in-memory store:

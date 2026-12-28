@@ -22,7 +22,7 @@ This guide covers performance characteristics, optimization techniques, and benc
 Representative figures (laptop CPUs vary ~15-20% run-to-run from thermal
 throttling; allocations are deterministic). HMAC-SHA256 (HS256), minimal claims.
 Measured via interleaved paired benchmark runs to cancel thermal drift; the
-runs used a Go 1.27 toolchain, while `go.mod` declares `go 1.25`. Figures are
+runs used a Go 1.27 toolchain, while `go.mod` declares `go 1.26`. Figures are
 taken from the paired-run artifacts archived under `bench/`; individual rows
 may originate from different build rounds, so treat each row as
 representative rather than additive.
@@ -56,10 +56,9 @@ representative rather than additive.
 | ES256 | ~100µs | Asymmetric, much faster than RSA |
 
 > HS figures come from `BenchmarkDifferentSigningMethods`, which covers the
-> HMAC family only. RS256/ES256 figures come from an equivalent Create +
-> Validate benchmark (2048-bit RSA / P-256 key) — asymmetric algorithms are
-> not part of `BenchmarkDifferentSigningMethods`, and no benchmark producing
-> these two figures is included in this repository.
+> HMAC family only. RS256/ES256 figures come from
+> `BenchmarkAsymmetricSignVerify` (2048-bit RSA / P-256 key, combined Create +
+> Validate), which covers the asymmetric families in the same shape.
 
 ---
 
@@ -98,6 +97,7 @@ go test -race -bench=. -benchmem ./...
 | `BenchmarkConcurrentTokenCreation` | Parallel token creation |
 | `BenchmarkConcurrentTokenValidation` | Parallel validation |
 | `BenchmarkDifferentSigningMethods` | Algorithm comparison (HS256/HS384/HS512 only) |
+| `BenchmarkAsymmetricSignVerify` | Algorithm comparison (RS256/PS256/ES256, combined Create+Parse) |
 | `BenchmarkLargeClaimsToken` | Performance with large claims |
 | `BenchmarkHighConcurrencyMixed` | Mixed concurrent operations |
 | `BenchmarkProcessorCreation` | Processor initialization overhead |
@@ -194,6 +194,32 @@ optimizations:
 5. **SIMD injection screening** (create path): the extra-map newline check and
    per-byte claim screening use `strings.IndexByte` and a merged flag table,
    replacing `strings.ContainsAny`'s rune-by-rune UTF-8 decode.
+6. **Single-pass string classification** (validate path): `scanJSONString`
+   reports escape-free-ASCII ("plain") in its existing validation pass; the
+   field setters (`setJSONString`, `fastStringArray`, `setExtraMap`,
+   `StringOrSlice`) consume that flag instead of re-scanning every string
+   value and key a second time — five per-string content loops removed.
+   Measured in the paired A/B suite: validation −8% to −11%
+   (1.35µs → 1.19-1.24µs), corroborated by differential tests, a 10M-exec
+   fuzz pass, and an isolated shard-hash micro-benchmark (below).
+7. **Word-wise shard hash** (blacklist lookup): `shardIndex` folds the 36-byte
+   jti 4 bytes per step (unaligned 32-bit load) instead of byte-wise —
+   14.5ns → 5.8ns in isolation, on every blacklist lookup of every parse.
+
+### Known Measured Costs (kept by design)
+
+- **Operation-scoped read lock** (`beginOp`/`endOp`): every public Processor
+  method holds the processor's `RWMutex` read lock so `Close` can guarantee
+  "wait for in-flight operations, then zero the secret key". Isolated
+  micro-benchmark: ~11ns serial, ~53ns per operation at 22-way parallelism
+  (~23% of the concurrent validate path) — the price of writer exclusion.
+  Snapshot/deferred-zero designs would remove the lock but weaken the
+  documented timely-scrubbing contract, so the lock stays.
+- **Irreducible crypto floor**: HMAC-SHA256 (~17-20% of a Create/Validate)
+  and stdlib base64 (~11-16%) dominate both hot paths after optimization; a
+  custom 16-bit-pair-table base64url encoder was prototyped and rejected —
+  it reached only parity-to-−4% against `encoding/base64` on this hardware,
+  not worth the 4 KiB table and a hand-rolled encoder.
 
 ### Create-Path Syscall Amortization
 

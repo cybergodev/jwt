@@ -199,6 +199,55 @@ func BenchmarkDifferentSigningMethods(b *testing.B) {
 	}
 }
 
+// BenchmarkAsymmetricSignVerify covers Create+Parse for the asymmetric
+// families (RSA PKCS#1 v1.5, RSA-PSS, ECDSA P-256) in the same combined shape
+// as BenchmarkDifferentSigningMethods, which covers the HMAC family only.
+// docs/PERFORMANCE.md's algorithm table quotes RS256/ES256 figures; before
+// this benchmark existed they came from out-of-repo runs. RSA signing
+// dominates its iteration; keys come from the cached testdata fixtures via
+// asymKeyFor (testing.TB), so no keygen sits in the timed loop.
+func BenchmarkAsymmetricSignVerify(b *testing.B) {
+	claims := Claims{
+		UserID:   "user123",
+		Username: "testuser",
+		Role:     "admin",
+	}
+
+	for _, method := range []SigningMethod{SigningMethodRS256, SigningMethodPS256, SigningMethodES256} {
+		b.Run(string(method), func(b *testing.B) {
+			signKey, verKey := asymKeyFor(b, method)
+			processor := newBenchProcessor(b, func(c *Config) {
+				c.SigningKey = signKey
+				c.VerificationKey = verKey
+				c.SigningMethod = method
+			})
+
+			// Round-trip once before the timer starts: it exercises the full
+			// sign/verify path so a shape the benchmark would reject on every
+			// iteration fails loudly here, not as N identical Fatalf calls.
+			token, err := processor.Create(&claims)
+			if err != nil {
+				b.Fatalf("Failed to create token: %v", err)
+			}
+			if _, err := processor.Parse(token); err != nil {
+				b.Fatalf("Failed to validate token: %v", err)
+			}
+
+			b.ResetTimer()
+			b.ReportAllocs()
+			for b.Loop() {
+				token, err := processor.Create(&claims)
+				if err != nil {
+					b.Fatalf("Failed to create token: %v", err)
+				}
+				if _, err := processor.Parse(token); err != nil {
+					b.Fatalf("Failed to validate token: %v", err)
+				}
+			}
+		})
+	}
+}
+
 // BenchmarkLargeClaimsToken measures the Create+Validate cycle at a large
 // claims size (20 permissions, 10 extra fields), isolating claims-scaling cost.
 func BenchmarkLargeClaimsToken(b *testing.B) {

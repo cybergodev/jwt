@@ -71,11 +71,16 @@ func FuzzScanTopLevelAlg(f *testing.F) {
 		`{"typ":"","alg":"HS256"}`,
 		`{"typ":"JWT","typ":123,"alg":"HS256"}`,
 		`{"typ":123,"typ":"JWT","alg":"HS256"}`,
+		`{"crit":["b64"],"alg":"HS256"}`,
+		`{"alg":"HS256","crit":123}`,
+		`{"crit":null,"typ":"JWT","alg":"HS256"}`,
+		`{"crit":["b64"],"crit":[],"alg":"HS256"}`,
+		`{"x":{"crit":[1]},"alg":"HS256"}`,
 	} {
 		f.Add(s)
 	}
 	f.Fuzz(func(t *testing.T, data string) {
-		alg, typ, typFound, dup, ok := scanTopLevelAlg([]byte(data)) // must not panic
+		alg, typ, typFound, critFound, dup, ok := scanTopLevelAlg([]byte(data)) // must not panic
 		if !ok || dup {
 			return
 		}
@@ -112,6 +117,14 @@ func FuzzScanTopLevelAlg(f *testing.F) {
 		_, typInMap := m["typ"]
 		if typFound != typInMap {
 			t.Fatalf("scanTopLevelAlg(%q) typFound = %v, encoding/json map has typ key = %v", data, typFound, typInMap)
+		}
+		// crit presence is subject to the same fast/slow agreement: the
+		// parser rejects every crit-bearing header, and it must do so on both
+		// paths (the fast path reads critFound, the slow path checks the map
+		// key). Key existence again, any value.
+		_, critInMap := m["crit"]
+		if critFound != critInMap {
+			t.Fatalf("scanTopLevelAlg(%q) critFound = %v, encoding/json map has crit key = %v", data, critFound, critInMap)
 		}
 	})
 }

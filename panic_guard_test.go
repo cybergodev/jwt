@@ -114,25 +114,17 @@ func TestNilRateLimiterNoPanic(t *testing.T) {
 	mustNotPanic(t, "Reset", func() { rl.Reset("key") })
 	mustNotPanic(t, "Close", func() { rl.Close() })
 
-	// A typed-nil *RateLimiter injected through Config.RateLimiter reaches the
-	// same guards via the Processor: the limiter interface is non-nil, so
-	// checkRateLimit calls through to the nil receiver and must fail closed
-	// (ErrRateLimitExceeded), not panic.
+	// A typed-nil *RateLimiter injected through Config.RateLimiter is now
+	// rejected at construction (Config.Validate's typed-nil guard fails fast
+	// with ErrInvalidConfig) instead of reaching the per-request fail-closed
+	// guards below — the same policy applied to Config.Clock and
+	// Blacklist.Store, where a typed-nil would panic inside the first call.
 	cfg := DefaultConfig()
 	cfg.SecretKey = testSecretKey
 	cfg.RateLimiter = rl
-	processor, err := New(cfg)
-	if err != nil {
-		t.Fatalf("New with typed-nil limiter: %v", err)
+	if _, err := New(cfg); !errors.Is(err, ErrInvalidConfig) {
+		t.Errorf("New with typed-nil limiter: want ErrInvalidConfig, got %v", err)
 	}
-	defer func() { _ = processor.Close() }() // best-effort cleanup
-
-	mustNotPanic(t, "Create via typed-nil limiter", func() {
-		_, err := processor.Create(&Claims{UserID: "rate-limited"})
-		if !errors.Is(err, ErrRateLimitExceeded) {
-			t.Errorf("Create with nil limiter: want ErrRateLimitExceeded, got %v", err)
-		}
-	})
 }
 
 // TestTypedNilClaimsNoPanic guards the typed-nil seam: a (*Claims)(nil) boxed

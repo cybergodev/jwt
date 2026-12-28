@@ -543,6 +543,27 @@ func TestWeakSecretKeys(t *testing.T) {
 	}
 }
 
+// TestDocExampleKeysAccepted pins that every key shown in the package godoc
+// and README quickstarts passes the library's own strength validation. These
+// literals previously read "your-32-byte-secret-key-here-minimum" — rejected
+// by IsWeakKey ("secret" substring), so New failed on the documented example.
+// Update this table whenever a doc example key changes.
+func TestDocExampleKeysAccepted(t *testing.T) {
+	keys := []string{
+		// processor.go package doc + New() example.
+		"Kx9#mP2$vL8@nQ5!wR7&tY3^uI6*oE4%aS1+dF0-gH9~",
+		// README / docs quickstart key.
+		"Kx9#mP2$vL8@nQ5!wR7&tY3^uI6*oE4%aS1+dF0-gH9~jK2#bN5$cM8@xZ7&vB4!",
+	}
+	for _, key := range keys {
+		cfg := DefaultConfig()
+		cfg.SecretKey = key
+		if err := cfg.Validate(); err != nil {
+			t.Errorf("doc example key %q rejected by Validate: %v", key, err)
+		}
+	}
+}
+
 // TestGlobalRateLimitDerivedDefaultCapped pins the derived-default cap: 10x a
 // subject rate near maxRateLimitRate would otherwise produce a default the
 // Validate bound rejects, failing New on inputs that are themselves valid.

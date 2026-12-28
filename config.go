@@ -5,6 +5,7 @@ import (
 	"crypto/elliptic"
 	"crypto/rsa"
 	"fmt"
+	"reflect"
 	"time"
 
 	"github.com/cybergodev/jwt/internal"
@@ -67,6 +68,17 @@ type Config struct {
 	// without it, such a token never expires (RFC 7519 makes exp optional).
 	// Default: false (historical behavior).
 	RequireExpiration bool `yaml:"require_expiration" json:"require_expiration"`
+	// RequireJTI, when true, rejects tokens that lack a jti claim during
+	// validation (Parse/ParseInto/Refresh/RefreshInto) with ErrTokenMissingID.
+	// Without it, a token without jti bypasses every revocation check
+	// (checkBlacklist skips the lookup for an empty ID) and can never be
+	// revoked — an unrevokable credential for its whole lifetime. Tokens issued
+	// by this processor always carry a generated jti, so this governs tokens
+	// from other issuers; RFC 7519 makes jti optional. Deployments that rely on
+	// revocation (RotateRefreshTokens, Revoke) SHOULD enable it. Revoke still
+	// rejects jti-less tokens with ErrTokenMissingID regardless of this flag.
+	// Default: false (historical behavior).
+	RequireJTI bool `yaml:"require_jti" json:"require_jti"`
 	// RejectRefreshAsAccess, when true, makes Parse and ParseInto reject
 	// tokens whose token_type is "refresh", mirroring Refresh's rejection of
 	// access tokens. Without it, a long-lived refresh token (RefreshTokenTTL,
@@ -110,10 +122,9 @@ type Config struct {
 	// ClockSkew is the leeway applied to exp and nbf during validation, to
 	// tolerate clock drift between the token issuer and this validator. A token
 	// is accepted up to ClockSkew after its exp, and from ClockSkew before its
-	// nbf. Zero (the default) applies no leeway and reproduces the historical
-	// strict timing checks; Validate rejects negative values and values above
-	// maxClockSkew (one hour) — a leeway that large would effectively disable
-	// expiration checking.
+	// nbf. Zero (the default) applies no leeway; Validate rejects negative
+	// values and values above maxClockSkew (one hour) — a leeway that large
+	// would effectively disable expiration checking.
 	ClockSkew time.Duration `yaml:"clock_skew" json:"clock_skew"`
 
 	// Blacklist configuration (embedded)
@@ -158,6 +169,18 @@ type Config struct {
 
 	// Clock provider for time operations (optional, defaults to SystemClock)
 	Clock ClockProvider `yaml:"-" json:"-"`
+}
+
+// typedNilPointer reports whether v is an interface value holding a nil
+// pointer (the typed-nil trap the Config doc warns about). An untyped nil or
+// a non-pointer implementation reports false — both are legitimate values.
+// Called only from Config.Validate (once per processor construction).
+func typedNilPointer(v any) bool {
+	if v == nil {
+		return false
+	}
+	rv := reflect.ValueOf(v)
+	return rv.Kind() == reflect.Pointer && rv.IsNil()
 }
 
 // DefaultConfig returns a Config with sensible defaults.
@@ -239,19 +262,29 @@ func normalizeConfig(c Config) Config {
 }
 
 // Validate validates the configuration.
-// Returns an error if the configuration is invalid.
 //
 // Note: New fills in defaults for zero-valued optional fields before
 // validating, so a Config that fails when Validate is called directly may
 // still be accepted by New. Start from DefaultConfig to match New's behavior.
 //
 // Returns errors:
-//   - [ErrInvalidConfig]: nil config, invalid TTL values, or invalid blacklist config
+//   - [ErrInvalidConfig]: nil config, a typed-nil Clock / RateLimiter /
+//     Blacklist.Store pointer, invalid TTL values, or invalid blacklist config
 //   - [ErrInvalidSecretKey]: missing key, key too short, weak key, wrong key type, or ECDSA curve mismatch
 //   - [ErrInvalidSigningMethod]: unrecognized signing method
 func (c *Config) Validate() error {
 	if c == nil {
 		return ErrInvalidConfig
+	}
+
+	// Typed-nil interface guards: a nil *T boxed into an interface field
+	// (Config.Clock, Config.RateLimiter, Config.Blacklist.Store) compares
+	// non-nil, so construction would pass and the first method call would
+	// panic inside the nil implementation — user code, beyond this library's
+	// panic-protection contract. Fail fast here instead (the Config doc
+	// already warns; this makes the mistake loud at construction time).
+	if typedNilPointer(c.Clock) || typedNilPointer(c.RateLimiter) || typedNilPointer(c.Blacklist.Store) {
+		return fmt.Errorf("%w: Clock / RateLimiter / Blacklist.Store must not be set to typed-nil pointers", ErrInvalidConfig)
 	}
 
 	// Reject an unrecognized signing method before anything else:

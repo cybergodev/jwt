@@ -1,6 +1,6 @@
 # JWT 库 - 高性能 Go JWT 解决方案
 
-[![Go 版本](https://img.shields.io/badge/Go-1.25+-blue.svg)](https://golang.org)
+[![Go 版本](https://img.shields.io/badge/Go-1.26+-blue.svg)](https://golang.org)
 [![pkg.go.dev](https://pkg.go.dev/badge/github.com/cybergodev/jwt.svg)](https://pkg.go.dev/github.com/cybergodev/jwt)
 [![许可证](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![安全性](https://img.shields.io/badge/Security-Production%20Ready-green.svg)](docs/SECURITY.md)
@@ -23,7 +23,7 @@
 
 ## 安装
 
-需要 **Go 1.25** 或更高版本。
+需要 **Go 1.26** 或更高版本。
 
 ```bash
 go get github.com/cybergodev/jwt
@@ -337,6 +337,7 @@ cfg.RefreshTokenTTL = 7 * 24 * time.Hour
 cfg.Issuer = "my-app"
 cfg.ExpectedAudience = "my-api"                              // 可选：拒绝不匹配 aud 的令牌
 cfg.RequireExpiration = true                                 // 可选：拒绝缺少 exp 的令牌（默认 false）
+cfg.RequireJTI = true                                        // 可选：拒绝缺少 jti 的令牌——无 jti 的令牌绕过吊销检查（默认 false）
 cfg.RejectRefreshAsAccess = true                             // 可选：拒绝传给 Parse 的刷新令牌（默认 false）
 cfg.RejectTypMismatch = true                                 // 可选：拒绝 typ 头存在但不是 "JWT" 的令牌（默认 false）
 cfg.RotateRefreshTokens = true                               // 可选：一次性刷新令牌；签发新令牌前撤销旧令牌（默认 false）
@@ -376,6 +377,7 @@ defer processor.Close()
 | 配置项 | 默认值 | 建议值 | 原因 |
 |--------|--------|--------|------|
 | `RequireExpiration` | `false` | `true` | 缺少 `exp` 的令牌永不过期（RFC 8725 §3.1） |
+| `RequireJTI` | `false` | `true`（依赖吊销的应用） | 缺少 `jti` 的令牌绕过所有吊销检查且无法被吊销 |
 | `RejectRefreshAsAccess` | `false` | `true` | 否则 7 天有效期的刷新令牌可通过 `Parse` 当作访问凭据使用 |
 | `RejectTypMismatch` | `false` | `true`（单一格式应用） | 拒绝 typ 头存在但不是 `JWT` 的令牌（RFC 8725 §3.11）——存在但非字符串或空字符串的 typ 视为存在；无 typ 头的令牌仍被接受 |
 | `EnableRateLimit` | `false` | `true` | 每主体限流的 key 依次取 Subject → UserID → Username |
@@ -524,6 +526,7 @@ func protectedHandler(processor *jwt.Processor) http.HandlerFunc {
 
 ### 令牌安全
 - **算法验证**：严格的签名方法验证（防止算法混淆攻击）
+- **头部加固**：拒绝重复的 `alg` 头、`crit` 参数（RFC 7515 §4.1.11）与不安全算法；忽略头部携带的密钥材料（`kid`/`jku`/`x5c`）——密钥只来自配置
 - **令牌撤销**：支持可配置清理的黑名单
 - **过期强制**：自动验证 `exp` 和 `nbf` 声明
 - **颁发者/受众验证**：可选的颁发者和受众声明验证
@@ -578,12 +581,13 @@ if err != nil {
 | `ErrInvalidToken` | 令牌格式错误或签名无效 |
 | `ErrEmptyToken` | 提供了空令牌字符串 |
 | `ErrAlgorithmMismatch` | 令牌算法与配置方法不匹配 |
+| `ErrCritHeaderUnsupported` | 令牌头部携带 `crit` 参数——一律拒绝；本库不实现任何 critical 扩展（RFC 7515 §4.1.11） |
 | `ErrTokenRevoked` | 令牌存在于黑名单中 |
 | `ErrTokenExpired` | 令牌已过期 |
 | `ErrTokenNotValidYet` | 令牌 nbf 声明在未来 |
 | `ErrTokenInvalidIssuer` | 令牌颁发者不匹配 |
 | `ErrTokenInvalidAudience` | 令牌受众不匹配 |
-| `ErrTokenMissingID` | 令牌缺少 jti 声明 |
+| `ErrTokenMissingID` | 令牌缺少 jti 声明——轮换依赖它；设置 `RequireJTI` 后验证路径也会拒绝无 jti 的令牌 |
 | `ErrTokenTypeMismatch` | 刷新操作收到错误类型的令牌 |
 | `ErrRefreshRotationFailed` | 启用旋转但撤销旧刷新令牌失败 |
 | `ErrBlacklistTTLCapped` | 令牌已加入黑名单,但其剩余有效期超过条目 TTL 上限(30 天)或没有 exp;条目已写入,条目过期后该令牌将重新变为可接受 |

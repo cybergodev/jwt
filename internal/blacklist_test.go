@@ -1074,3 +1074,41 @@ func TestMemoryStoreReRevokeSkipsEvictionScan(t *testing.T) {
 		t.Errorf("ActiveEvictions after new id = %d, want 1 (eviction scan ran)", got)
 	}
 }
+
+// TestShardIndexDistribution pins the word-wise shard hash's spread. A
+// clustered assignment would quietly serialize concurrent Contains/Add onto a
+// few shard mutexes without failing any functional test. jti-shaped hex keys
+// (the real pattern) and sequential ASCII keys (adversarial uniform pattern)
+// must land in every shard with no shard holding an outsized share.
+func TestShardIndexDistribution(t *testing.T) {
+	const keys = 16000
+	const maxShareFactor = 3 // generous slack for a non-cryptographic hash
+
+	check := func(name string, id func(i int) string) {
+		t.Helper()
+		counts := make([]int, storeShards)
+		for i := range keys {
+			idx := shardIndex(id(i))
+			if idx < 0 || idx >= storeShards {
+				t.Fatalf("%s: shardIndex(%q) = %d out of range", name, id(i), idx)
+			}
+			counts[idx]++
+		}
+		maxShare := 0
+		for _, c := range counts {
+			maxShare = max(maxShare, c)
+		}
+		if limit := keys / storeShards * maxShareFactor; maxShare > limit {
+			t.Fatalf("%s: shard distribution clustered: max shard holds %d of %d keys (limit %d, counts %v)", name, maxShare, keys, limit, counts)
+		}
+	}
+
+	// jti shape: "tok_" + 32 hex characters, sequentially generated.
+	check("jti-shaped", func(i int) string {
+		return fmt.Sprintf("tok_%08x%08x%08x%08x", i, i*2654435761, i^0x9E3779B9, i<<7)
+	})
+	// Short ASCII keys exercising the 1-3 byte tail paths of the word-wise loop.
+	check("short-ascii", func(i int) string {
+		return fmt.Sprintf("key%d", i)
+	})
+}

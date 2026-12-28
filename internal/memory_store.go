@@ -1,6 +1,7 @@
 package internal
 
 import (
+	"encoding/binary"
 	"errors"
 	"slices"
 	"sync"
@@ -82,10 +83,20 @@ type tokenEntry struct {
 	exp time.Time
 }
 
-// shardIndex maps a token ID to its shard via FNV-1a. Not cryptographic —
-// distribution across shards is all that is needed.
+// shardIndex maps a token ID to its shard via FNV-1a, folding 4 bytes per
+// step (an unaligned 32-bit load; a byte loop handles the 1-3 byte tail).
+// Not cryptographic — distribution across shards is all that is needed. The
+// word-wise form only changes WHICH shard a key maps to, never the shard
+// count; nothing persists the assignment, so no compatibility concern arises.
+// jti keys are 36 bytes: 9 load-xor-multiply rounds replace 36 byte rounds on
+// every blacklist lookup.
 func shardIndex(tokenID string) int {
 	h := uint32(2166136261)
+	for len(tokenID) >= 4 {
+		h ^= binary.LittleEndian.Uint32(stringToBytes(tokenID))
+		h *= 16777619
+		tokenID = tokenID[4:]
+	}
 	for i := 0; i < len(tokenID); i++ {
 		h ^= uint32(tokenID[i])
 		h *= 16777619
@@ -136,6 +147,9 @@ func (m *memoryStore) totalCount() int {
 	return int(m.size.Load())
 }
 
+// Add inserts or refreshes the entry for tokenID.
+// At capacity, expired entries are cleaned first, then the oldest ~10% are evicted;
+// still-active evictions are reported via onActiveEviction. A closed store reports ErrStoreClosed.
 func (m *memoryStore) Add(tokenID string, expiresAt time.Time) error {
 	s := shardIndex(tokenID)
 	m.globalMu.Lock()
@@ -203,6 +217,8 @@ func (m *memoryStore) Add(tokenID string, expiresAt time.Time) error {
 	return nil
 }
 
+// Contains reports whether tokenID has an unexpired entry.
+// An absent or expired entry reports false; a closed store reports ErrStoreClosed.
 func (m *memoryStore) Contains(tokenID string) (bool, error) {
 	sh := &m.shards[shardIndex(tokenID)]
 	sh.mu.RLock()
@@ -226,6 +242,8 @@ func (m *memoryStore) Contains(tokenID string) (bool, error) {
 	return true, nil
 }
 
+// Cleanup removes every expired entry and returns how many were removed.
+// A closed store reports ErrStoreClosed.
 func (m *memoryStore) Cleanup() (int, error) {
 	m.globalMu.Lock()
 	defer m.globalMu.Unlock()
@@ -237,6 +255,8 @@ func (m *memoryStore) Cleanup() (int, error) {
 	return m.cleanupExpiredLocked(), nil
 }
 
+// Close stops auto-cleanup, clears all entries, and is idempotent.
+// Later calls return nil without re-running the teardown.
 func (m *memoryStore) Close() error {
 	if m.closed.Swap(true) {
 		return nil
@@ -385,7 +405,7 @@ func (m *memoryStore) Stats() storeStats {
 func (m *memoryStore) startAutoCleanup(interval time.Duration) {
 	m.cleanupTicker = time.NewTicker(interval)
 
-	// WaitGroup.Go (Go 1.25) handles Add(1)/Done() around f, so the body only
+	// WaitGroup.Go (Go 1.26) handles Add(1)/Done() around f, so the body only
 	// holds the select loop. Equivalent to the prior Add+go+defer Done form.
 	m.cleanupWg.Go(func() {
 		for {

@@ -114,8 +114,8 @@ func TestDecodeHeaderAlgBufferPaths(t *testing.T) {
 
 	// Typical header: decodes to 27 bytes — well within the stack buffer.
 	typical := encode(`{"alg":"HS256","typ":"JWT"}`)
-	if got, typ, present, safe := DecodeHeaderAlg(typical); got != "HS256" || typ != "JWT" || !present || !safe {
-		t.Errorf("DecodeHeaderAlg(typical) = (%q, %q, %v), safe=%v, want (%q, %q, true) + safe", got, typ, present, safe, "HS256", "JWT")
+	if got, typ, present, crit, safe := DecodeHeaderAlg(typical); got != "HS256" || typ != "JWT" || !present || crit || !safe {
+		t.Errorf("DecodeHeaderAlg(typical) = (%q, %q, %v, %v), safe=%v, want (%q, %q, true, false) + safe", got, typ, present, crit, safe, "HS256", "JWT")
 	}
 
 	// Oversized-but-legal header: decoded size beyond headerStackBuf must
@@ -139,20 +139,20 @@ func TestDecodeHeaderAlgBufferPaths(t *testing.T) {
 		case "alg last":
 			want = "PS512"
 		}
-		got, typ, present, safe := DecodeHeaderAlg(encode(header))
-		if got != want || typ != wantTyp || !present || safe != wantSafe {
-			t.Errorf("DecodeHeaderAlg(%s) = (%q, %q, %v), safe=%v, want (%q, %q, true) + safe=%v", name, got, typ, present, safe, want, wantTyp, wantSafe)
+		got, typ, present, crit, safe := DecodeHeaderAlg(encode(header))
+		if got != want || typ != wantTyp || !present || crit || safe != wantSafe {
+			t.Errorf("DecodeHeaderAlg(%s) = (%q, %q, %v, %v), safe=%v, want (%q, %q, true, false) + safe=%v", name, got, typ, present, crit, safe, want, wantTyp, wantSafe)
 		}
 	}
 
 	// Guard rails.
-	if got, _, _, _ := DecodeHeaderAlg(strings.Repeat("A", maxSegmentLength+1)); got != "" {
+	if got, _, _, _, _ := DecodeHeaderAlg(strings.Repeat("A", maxSegmentLength+1)); got != "" {
 		t.Errorf("DecodeHeaderAlg(oversized) = %q, want empty", got)
 	}
-	if got, _, _, _ := DecodeHeaderAlg("!!!not-base64!!!"); got != "" {
+	if got, _, _, _, _ := DecodeHeaderAlg("!!!not-base64!!!"); got != "" {
 		t.Errorf("DecodeHeaderAlg(invalid base64) = %q, want empty", got)
 	}
-	if got, _, _, _ := DecodeHeaderAlg(""); got != "" {
+	if got, _, _, _, _ := DecodeHeaderAlg(""); got != "" {
 		t.Errorf("DecodeHeaderAlg(empty) = %q, want empty", got)
 	}
 }
@@ -196,9 +196,52 @@ func TestDecodeHeaderAlgDuplicateAlg(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, typ, present, safe := DecodeHeaderAlg(encode(tt.header))
-			if got != tt.wantAlg || typ != tt.wantTyp || present != tt.wantPresent || safe != tt.wantSafe {
-				t.Errorf("DecodeHeaderAlg(%s) = (%q, %q, %v, %v), want (%q, %q, %v, %v)", tt.header, got, typ, present, safe, tt.wantAlg, tt.wantTyp, tt.wantPresent, tt.wantSafe)
+			got, typ, present, crit, safe := DecodeHeaderAlg(encode(tt.header))
+			if got != tt.wantAlg || typ != tt.wantTyp || present != tt.wantPresent || crit || safe != tt.wantSafe {
+				t.Errorf("DecodeHeaderAlg(%s) = (%q, %q, %v, %v, %v), want (%q, %q, %v, false, %v)", tt.header, got, typ, present, crit, safe, tt.wantAlg, tt.wantTyp, tt.wantPresent, tt.wantSafe)
+			}
+		})
+	}
+}
+
+// TestDecodeHeaderAlgCritPresence pins the crit-presence contract: any
+// top-level crit member (any value shape, duplicates included) reports
+// critPresent and leaves fastSafe untouched — the parser rejects crit
+// outright (RFC 7515 §4.1.11), so only presence matters; keys inside values
+// or nested containers never count, and crit-free headers report false.
+func TestDecodeHeaderAlgCritPresence(t *testing.T) {
+	encode := func(json string) string {
+		return base64.RawURLEncoding.EncodeToString([]byte(json))
+	}
+	tests := []struct {
+		name        string
+		header      string
+		wantCrit    bool
+		wantSafe    bool
+		wantPresent bool // typ presence, all headers carry typ:"JWT"
+	}{
+		{"crit array", `{"crit":["b64"],"alg":"HS256","typ":"JWT"}`, true, true, true},
+		{"crit first", `{"crit":[],"typ":"JWT","alg":"HS256"}`, true, true, true},
+		{"crit last", `{"typ":"JWT","alg":"HS256","crit":["b64"]}`, true, true, true},
+		{"crit non-string value", `{"alg":"HS256","typ":"JWT","crit":123}`, true, true, true},
+		{"crit null", `{"crit":null,"alg":"HS256","typ":"JWT"}`, true, true, true},
+		{"crit object", `{"alg":"HS256","typ":"JWT","crit":{"b64":true}}`, true, true, true},
+		{"dup crit sticky", `{"crit":["b64"],"crit":[],"alg":"HS256","typ":"JWT"}`, true, true, true},
+		{"escaped crit key", `{"c\u0072it":["b64"],"alg":"HS256","typ":"JWT"}`, true, true, true},
+		{"no crit", `{"alg":"HS256","typ":"JWT"}`, false, true, true},
+		{"crit inside value string", `{"x":"\"crit\":[1]","alg":"HS256","typ":"JWT"}`, false, true, true},
+		{"crit inside nested object", `{"a":{"crit":["b64"]},"alg":"HS256","typ":"JWT"}`, false, true, true},
+		{"crit inside array", `{"a":["crit","b64"],"alg":"HS256","typ":"JWT"}`, false, true, true},
+		// dup alg short-circuits the walk before typ is reached, so typ
+		// presence is false here even though the JSON carries typ:"JWT" —
+		// harmless: the parser rejects on critPresent before consulting it.
+		{"crit and dup alg", `{"crit":["b64"],"alg":"HS256","alg":"HS384","typ":"JWT"}`, true, false, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, _, present, crit, safe := DecodeHeaderAlg(encode(tt.header))
+			if crit != tt.wantCrit || safe != tt.wantSafe || present != tt.wantPresent {
+				t.Errorf("DecodeHeaderAlg(%s) = (typPresent=%v, critPresent=%v, safe=%v), want (%v, %v, %v)", tt.header, present, crit, safe, tt.wantPresent, tt.wantCrit, tt.wantSafe)
 			}
 		})
 	}
@@ -248,7 +291,7 @@ func TestScanTopLevelAlg(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			alg, typ, _, _, ok := scanTopLevelAlg([]byte(tt.header))
+			alg, typ, _, crit, _, ok := scanTopLevelAlg([]byte(tt.header))
 			if ok != tt.wantOK {
 				t.Fatalf("ok = %v, want %v", ok, tt.wantOK)
 			}
@@ -259,6 +302,10 @@ func TestScanTopLevelAlg(t *testing.T) {
 			// fabricate one.
 			if ok && typ != nil {
 				t.Errorf("typ = %q, want none", typ)
+			}
+			// No header in this table carries crit either.
+			if ok && crit {
+				t.Error("critFound = true, want false")
 			}
 		})
 	}
@@ -337,3 +384,5 @@ func TestSanitizeEcho(t *testing.T) {
 		})
 	}
 }
+
+

@@ -1,6 +1,6 @@
 # JWT Library - High-Performance Go JWT Solution
 
-[![Go Version](https://img.shields.io/badge/Go-1.25+-blue.svg)](https://golang.org)
+[![Go Version](https://img.shields.io/badge/Go-1.26+-blue.svg)](https://golang.org)
 [![pkg.go.dev](https://pkg.go.dev/badge/github.com/cybergodev/jwt.svg)](https://pkg.go.dev/github.com/cybergodev/jwt)
 [![License](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Security](https://img.shields.io/badge/Security-Production%20Ready-green.svg)](docs/SECURITY.md)
@@ -23,7 +23,7 @@ A **production-ready Go JWT library** with a focus on security, performance, and
 
 ## Installation
 
-Requires **Go 1.25** or later.
+Requires **Go 1.26** or later.
 
 ```bash
 go get github.com/cybergodev/jwt
@@ -338,6 +338,7 @@ cfg.RefreshTokenTTL = 7 * 24 * time.Hour
 cfg.Issuer = "my-app"
 cfg.ExpectedAudience = "my-api"                              // Optional: reject tokens without matching aud
 cfg.RequireExpiration = true                                 // Optional: reject tokens missing exp (default false)
+cfg.RequireJTI = true                                        // Optional: reject tokens missing jti — without jti a token bypasses revocation (default false)
 cfg.RejectRefreshAsAccess = true                             // Optional: reject refresh tokens passed to Parse (default false)
 cfg.RejectTypMismatch = true                                 // Optional: reject tokens whose typ header is present but not "JWT" (default false)
 cfg.RotateRefreshTokens = true                               // Optional: one-time-use refresh; revoke old token before minting (default false)
@@ -378,6 +379,7 @@ deploying, review these opt-in flags:
 | Setting | Default | Recommended | Why |
 |---------|---------|-------------|-----|
 | `RequireExpiration` | `false` | `true` | Tokens without `exp` never expire (RFC 8725 §3.1) |
+| `RequireJTI` | `false` | `true` (revocation-dependent apps) | Tokens without `jti` bypass every revocation check and cannot be revoked |
 | `RejectRefreshAsAccess` | `false` | `true` | A 7-day refresh token otherwise works as an access credential via `Parse` |
 | `RejectTypMismatch` | `false` | `true` (single-format apps) | Rejects tokens whose `typ` header is present but not `JWT` (RFC 8725 §3.11) — a present-but-non-string or empty typ counts as present; typ-less tokens stay accepted |
 | `EnableRateLimit` | `false` | `true` | Per-subject limiting keys on Subject → UserID → Username |
@@ -526,6 +528,7 @@ func protectedHandler(processor *jwt.Processor) http.HandlerFunc {
 
 ### Token Security
 - **Algorithm Verification**: Strict signing method validation (prevents algorithm confusion attacks)
+- **Header Hardening**: Duplicate `alg` headers, `crit` parameters (RFC 7515 §4.1.11), and insecure algorithms are rejected; header-supplied key material (`kid`/`jku`/`x5c`) is ignored — keys come only from configuration
 - **Token Revocation**: Blacklist support with configurable cleanup
 - **Expiration Enforcement**: Automatic validation of `exp` and `nbf` claims
 - **Issuer/Audience Validation**: Optional issuer and audience claim verification
@@ -580,12 +583,13 @@ if err != nil {
 | `ErrInvalidToken` | Token is malformed or signature invalid |
 | `ErrEmptyToken` | Empty token string provided |
 | `ErrAlgorithmMismatch` | Token algorithm does not match configured method |
+| `ErrCritHeaderUnsupported` | Token header carries a `crit` parameter — never accepted; the library implements no critical extensions (RFC 7515 §4.1.11) |
 | `ErrTokenRevoked` | Token exists in blacklist |
 | `ErrTokenExpired` | Token has expired |
 | `ErrTokenNotValidYet` | Token nbf claim is in the future |
 | `ErrTokenInvalidIssuer` | Token issuer does not match |
 | `ErrTokenInvalidAudience` | Token audience does not match |
-| `ErrTokenMissingID` | Token missing jti claim |
+| `ErrTokenMissingID` | Token missing jti claim — rotation requires it; validation rejects jti-less tokens while `RequireJTI` is set |
 | `ErrTokenTypeMismatch` | Refresh received a token of the wrong type |
 | `ErrRefreshRotationFailed` | Rotation enabled and revoking the old refresh token failed |
 | `ErrBlacklistTTLCapped` | Token blacklisted, but its remaining validity exceeds the entry TTL cap (30d) or it has no exp; the entry was written and the token becomes acceptable again once the entry expires |

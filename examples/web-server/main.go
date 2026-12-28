@@ -1,5 +1,4 @@
-// Package main implements a production-ready web server with JWT
-// authentication.
+// Package main implements a web server with JWT authentication.
 //
 // Demonstrates: authentication flow, middleware, RBAC, graceful shutdown.
 //

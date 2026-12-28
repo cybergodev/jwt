@@ -98,6 +98,7 @@ func (h *hmacSigningMethod) putHasher(entry *hasherEntry) {
 	h.pool.Put(entry)
 }
 
+// Verify checks an HMAC base64url signature against the []byte key.
 func (h *hmacSigningMethod) Verify(signingString string, signature string, key any) error {
 	keyBytes, ok := key.([]byte)
 	if !ok {
@@ -149,6 +150,7 @@ func (h *hmacSigningMethod) verify(signingString string, signature string, key [
 	return nil
 }
 
+// Sign is SignTo with a stack-allocated buffer sized for the largest digest (SHA-512).
 func (h *hmacSigningMethod) Sign(signingString string, key any) (string, error) {
 	var buf [86]byte // max HS512: 64 bytes → 86 base64 chars
 	n, err := h.SignTo(buf[:], signingString, key)
@@ -158,14 +160,17 @@ func (h *hmacSigningMethod) Sign(signingString string, key any) (string, error) 
 	return string(buf[:n]), nil
 }
 
+// Alg returns the JOSE alg identifier (e.g. "HS256").
 func (h *hmacSigningMethod) Alg() string {
 	return h.Name
 }
 
+// Hash returns the digest the method signs and verifies with.
 func (h *hmacSigningMethod) Hash() crypto.Hash {
 	return h.HashFunc
 }
 
+// SignTo signs signingString and writes the base64url MAC into dst.
 func (h *hmacSigningMethod) SignTo(dst []byte, signingString string, key any) (int, error) {
 	keyBytes, ok := key.([]byte)
 	if !ok {
