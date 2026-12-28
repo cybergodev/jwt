@@ -27,10 +27,12 @@ func NewNumericDate(t time.Time) NumericDate {
 }
 
 // MarshalJSON implements json.Marshaler for NumericDate.
-// Returns the Unix timestamp as a JSON number. Returns "null" for the zero
-// time and for values outside [0, maxValidTimestamp] (pre-1970 dates and
-// far-future timestamps); UnmarshalJSON rejects such values outright, so
-// they cannot round-trip.
+// Returns the Unix timestamp as a JSON number and "null" for the zero time.
+// A non-zero out-of-range value (pre-1970 dates and far-future timestamps —
+// UnmarshalJSON rejects both, so they cannot round-trip) is a marshal ERROR,
+// not a silent null: null would decode back to the zero time, turning an
+// exp-bearing value into an absent one and — for exp — into a credential
+// that never expires.
 //
 // The receiver is a value so that marshaling a Claims value (not a pointer)
 // also emits Unix numbers: with a pointer receiver, encoding/json cannot
@@ -50,7 +52,7 @@ func (date NumericDate) MarshalJSON() ([]byte, error) {
 
 	unix := date.Unix()
 	if unix < 0 || unix > maxValidTimestamp {
-		return []byte("null"), nil
+		return nil, fmt.Errorf("numeric date out of representable range: %d", unix)
 	}
 
 	// Format into a 20-byte buffer (max int64 is 19 digits). AppendInt returns a
@@ -99,7 +101,13 @@ func parseDecimalInt64(b []byte) (int64, bool) {
 }
 
 // UnmarshalJSON implements json.Unmarshaler for NumericDate.
-// Parses a JSON number or string as a Unix timestamp.
+// Parses a JSON number or string as a Unix timestamp. Only integer timestamps
+// are accepted: a fractional second ("1700000000.5"), an exponent form
+// ("1.7e9"), or a negative value is rejected (with encoding/json's exact
+// error re-derived by the claims fallback). Fractional NumericDates are legal
+// per RFC 7519 §2 and accepted by some issuers; rejecting them here fails
+// closed — tokens from such an issuer are refused outright rather than
+// silently truncated.
 //
 // The hot path (a valid numeric timestamp) is allocation-free: quote stripping
 // and integer parsing both operate on the input bytes directly. The only string

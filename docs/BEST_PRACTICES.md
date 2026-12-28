@@ -24,7 +24,7 @@ func getSecretKey() string {
     if key == "" {
         log.Fatal("JWT_SECRET_KEY environment variable is required")
     }
-    if len(key) < 32 { // 48 for HS384, 64 for HS512 (RFC 7518 §3.0.2)
+    if len(key) < 32 { // 48 for HS384, 64 for HS512 (RFC 7518 §3.2)
         log.Fatal("JWT_SECRET_KEY must be at least 32 bytes for HS256")
     }
     return key
@@ -133,19 +133,21 @@ cfg.SigningMethod = jwt.SigningMethodES256
 
 ### Security-Relevant Defaults
 
-Three protections are opt-in for backward compatibility and **should be
+Four protections are opt-in for backward compatibility and **should be
 enabled in new deployments**:
 
 | Config field | Default | Effect when enabled |
 |--------------|---------|---------------------|
 | `RejectRefreshAsAccess` | `false` | Refresh tokens cannot serve as access credentials for their full (long) TTL |
 | `RequireExpiration` | `false` | Tokens without an `exp` claim (which would otherwise never expire) are rejected |
+| `RejectTypMismatch` | `false` | Tokens whose `typ` header is present but not exactly `"JWT"` are rejected (RFC 8725 §3.11 type-confusion guard) |
 | `RotateRefreshTokens` | `false` | Refresh tokens become one-time-use: the old token is revoked before the new one is minted |
 
 ```go
 cfg := jwt.DefaultConfig()
 cfg.RejectRefreshAsAccess = true
 cfg.RequireExpiration = true
+cfg.RejectTypMismatch = true
 cfg.RotateRefreshTokens = true
 ```
 
@@ -262,6 +264,9 @@ cfg := jwt.DefaultConfig()
 cfg.SecretKey = os.Getenv("JWT_SECRET_KEY")
 cfg.RotateRefreshTokens = true // fail-closed: revoke old token before minting
 processor, err := jwt.New(cfg)
+if err != nil {
+    return nil, err
+}
 
 func (s *AuthService) RefreshAccessToken(refreshToken string) (string, error) {
     // Refresh validates the token; with rotation enabled it also revokes it,
@@ -410,6 +415,12 @@ func (h *Handler) validateToken(token string) (*jwt.Claims, error) {
 }
 ```
 
+> **Log hygiene**: claim values parsed from an unverified token may contain
+> attacker-chosen text — a newline inside `Username` or `UserID` forges log
+> lines downstream. Escape or re-encode claim values before logging them
+> (structured loggers such as `slog`'s default handler escape strings for
+> you; raw `fmt.Printf`-style logging does not).
+
 ---
 
 ## Production Deployment
@@ -436,7 +447,10 @@ func (h *Handler) HealthCheck(w http.ResponseWriter, r *http.Request) {
 
 ```go
 func main() {
-    processor, _ := jwt.New(cfg)
+    processor, err := jwt.New(cfg)
+    if err != nil {
+        log.Fatal(err)
+    }
 
     server := &http.Server{Addr: ":8080"}
 
@@ -597,11 +611,12 @@ func (m *LoggingMiddleware) Validate(token string) (jwt.Claims, error) {
 
 ### Security Checklist
 - [ ] Secret key loaded from environment variable
-- [ ] Secret key length matches the method: 32/48/64 bytes for HS256/HS384/HS512 (RFC 7518 §3.0.2)
+- [ ] Secret key length matches the method: 32/48/64 bytes for HS256/HS384/HS512 (RFC 7518 §3.2)
 - [ ] Access token TTL ≤ 15 minutes
 - [ ] Algorithm explicitly configured
 - [ ] Rate limiting enabled in production
 - [ ] RejectRefreshAsAccess enabled (refresh tokens rejected as access credentials)
+- [ ] RejectTypMismatch enabled (typ header must be exactly "JWT" when present)
 - [ ] RequireExpiration enabled (no never-expiring tokens)
 - [ ] RotateRefreshTokens enabled, or explicit Revoke after Refresh (one-time-use refresh)
 - [ ] Token revocation implemented

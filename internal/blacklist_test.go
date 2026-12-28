@@ -164,8 +164,8 @@ func TestEvictOldestLockedGuards(t *testing.T) {
 	defer func() { _ = store.Close() }()
 
 	store.globalMu.Lock()
-	store.evictOldestLocked(0)
-	store.evictOldestLocked(5) // empty store
+	store.evictOldestLocked(0, "")
+	store.evictOldestLocked(5, "") // empty store
 	store.globalMu.Unlock()
 }
 
@@ -191,13 +191,13 @@ func TestEvictOldestLockedScratchReuse(t *testing.T) {
 	for i := range 6 {
 		seed(fmt.Sprintf("a%d", i), base.Add(time.Duration(i)*time.Minute))
 	}
-	store.evictOldestLocked(3)
+	store.evictOldestLocked(3, "")
 	// Batch 2: refill with earlier expirations and evict again on the reused
 	// scratch — the previous batch's rows must not leak into the result.
 	for i := range 3 {
 		seed(fmt.Sprintf("b%d", i), base.Add(-time.Duration(i+1)*time.Minute))
 	}
-	store.evictOldestLocked(3)
+	store.evictOldestLocked(3, "")
 	var remaining []string
 	for i := range store.shards {
 		sh := &store.shards[i]
@@ -940,5 +940,137 @@ func TestMemoryStoreConcurrentEvictionNeverRejects(t *testing.T) {
 	}
 	if size := store.Stats().Size; size > maxSize {
 		t.Errorf("final size %d exceeds capacity %d", size, maxSize)
+	}
+}
+
+// TestEvictOldestLockedSkipsIncomingReRevoke pins the skipID contract: when a
+// saturated store re-revokes an existing token ID whose entry happens to be
+// the oldest batch victim, the entry must be neither evicted nor reported —
+// the insert overwrites it in place, so a reported eviction would be false
+// (the revocation stays covered) and would corrupt ActiveEvictions.
+func TestEvictOldestLockedSkipsIncomingReRevoke(t *testing.T) {
+	var mu sync.Mutex
+	var reported []string
+	now := time.Now()
+	store := NewMemoryStore(10, time.Minute, false, func() time.Time { return now },
+		func(tokenID string, expiresAt time.Time) {
+			mu.Lock()
+			reported = append(reported, tokenID)
+			mu.Unlock()
+		})
+	defer func() { _ = store.Close() }()
+
+	// Fill to capacity with still-active entries; the re-revoked ID carries
+	// the earliest expiry so the batch victim would be exactly it.
+	target := "target-token"
+	for i := range 10 {
+		id := fmt.Sprintf("token-%02d", i)
+		exp := now.Add(time.Duration(i+1) * time.Hour)
+		if id == "token-00" {
+			id, exp = target, now.Add(30*time.Minute)
+		}
+		if err := store.Add(id, exp); err != nil {
+			t.Fatalf("seed Add(%q) failed: %v", id, err)
+		}
+	}
+	if got := store.Stats().Size; got != 10 {
+		t.Fatalf("store not at capacity: size = %d, want 10", got)
+	}
+
+	// Re-revoke the target at capacity: the oldest-expiry victim is skipped,
+	// and the new (later) expiry overwrites the old row in place.
+	if err := store.Add(target, now.Add(2*time.Hour)); err != nil {
+		t.Fatalf("re-revoke Add failed: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(reported) != 0 {
+		t.Errorf("onActiveEviction fired %d time(s) for an in-place overwrite: %v", len(reported), reported)
+	}
+	if got := store.Stats().ActiveEvictions; got != 0 {
+		t.Errorf("ActiveEvictions = %d, want 0 (false positive)", got)
+	}
+	if got := store.Stats().Size; got != 10 {
+		t.Errorf("size = %d, want 10 (in-place overwrite must not change the count)", got)
+	}
+	present, err := store.Contains(target)
+	if err != nil || !present {
+		t.Errorf("Contains(target) = (%v, %v), want (true, nil) after re-revoke", present, err)
+	}
+}
+
+// TestMemoryStoreReRevokeSkipsEvictionScan pins the existence pre-check in
+// Add: re-revoking an ID that is already present at full capacity overwrites
+// in place and needs no room, so the eviction scan must not run — under the
+// prior behavior it dropped up to ~10% unrelated entries and reported
+// still-active revocations as evicted (false fail-open telemetry).
+func TestMemoryStoreReRevokeSkipsEvictionScan(t *testing.T) {
+	var mu sync.Mutex
+	var reported []string
+	now := time.Now()
+	store := NewMemoryStore(10, time.Minute, false, func() time.Time { return now },
+		func(tokenID string, expiresAt time.Time) {
+			mu.Lock()
+			reported = append(reported, tokenID)
+			mu.Unlock()
+		})
+	defer func() { _ = store.Close() }()
+
+	ids := make([]string, 10)
+	for i := range ids {
+		ids[i] = fmt.Sprintf("token-%02d", i)
+		if err := store.Add(ids[i], now.Add(time.Hour)); err != nil {
+			t.Fatalf("seed Add(%q) failed: %v", ids[i], err)
+		}
+	}
+	if got := store.Stats().Size; got != 10 {
+		t.Fatalf("store not at capacity: size = %d, want 10", got)
+	}
+
+	// Re-revoke an existing ID at capacity: no eviction, no report, count
+	// unchanged, and every seeded entry still present (the victim here would
+	// NOT be the incoming ID — skipID alone does not explain this outcome).
+	if err := store.Add("token-05", now.Add(2*time.Hour)); err != nil {
+		t.Fatalf("re-revoke Add failed: %v", err)
+	}
+
+	// Snapshot the callback log without holding mu across an Add: the control
+	// case below fires the callback synchronously inside store.Add, so a held
+	// mu would self-deadlock the callback.
+	mu.Lock()
+	reRevokeReported := len(reported)
+	mu.Unlock()
+	if reRevokeReported != 0 {
+		t.Errorf("onActiveEviction fired %d time(s) on an in-place overwrite", reRevokeReported)
+	}
+	if got := store.Stats().ActiveEvictions; got != 0 {
+		t.Errorf("ActiveEvictions = %d, want 0", got)
+	}
+	if got := store.Stats().Size; got != 10 {
+		t.Errorf("size = %d, want 10 (overwrite must not change the count)", got)
+	}
+	for _, id := range ids {
+		if present, err := store.Contains(id); err != nil || !present {
+			t.Errorf("Contains(%q) = (%v, %v), want (true, nil) — entry must survive a re-revoke", id, present, err)
+		}
+	}
+
+	// Control: a NEW id at capacity still runs the eviction scan and reports
+	// the dropped active revocation.
+	if err := store.Add("token-new", now.Add(time.Hour)); err != nil {
+		t.Fatalf("new-id Add failed: %v", err)
+	}
+	mu.Lock()
+	controlReported := len(reported)
+	mu.Unlock()
+	if controlReported != 1 {
+		t.Errorf("onActiveEviction fired %d time(s) for the new-id eviction, want 1", controlReported)
+	}
+	if got := store.Stats().Size; got != 10 {
+		t.Errorf("size after new id = %d, want 10 (one evicted, one added)", got)
+	}
+	if got := store.Stats().ActiveEvictions; got != 1 {
+		t.Errorf("ActiveEvictions after new id = %d, want 1 (eviction scan ran)", got)
 	}
 }

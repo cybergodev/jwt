@@ -35,7 +35,7 @@ type Config struct {
 	// Signing configuration (choose one). Fields not applicable to the chosen
 	// SigningMethod are silently ignored: SecretKey applies only to HMAC
 	// methods, SigningKey/VerificationKey only to asymmetric methods.
-	SecretKey string // For HMAC algorithms (minimum 32/48/64 bytes for HS256/HS384/HS512, RFC 7518 §3.0.2)
+	SecretKey string // For HMAC algorithms (minimum 32/48/64 bytes for HS256/HS384/HS512, RFC 7518 §3.2)
 	// SecretKeyBytes is the HMAC signing key as bytes — same length and
 	// entropy requirements as SecretKey. When set it is the sole key source:
 	// Validate rejects configurations that set both fields. Prefer it when the
@@ -77,10 +77,12 @@ type Config struct {
 	// RejectTypMismatch, when true, makes Parse, ParseInto, Refresh, and
 	// RefreshInto reject tokens whose typ header parameter is present but not
 	// exactly "JWT" (RFC 8725 §3.11 type-confusion guard for applications
-	// handling multiple JOSE token formats). Tokens without a typ header are
-	// accepted — many external issuers omit it; tokens created by this
-	// library always carry typ:"JWT". Revoke, IsRevoked, and ParseUnverified
-	// are never affected. Default: false (historical behavior).
+	// handling multiple JOSE token formats). Presence includes a
+	// present-but-non-string or present-but-empty typ (both map to "" and are
+	// rejected); only a genuinely absent typ is accepted — many external
+	// issuers omit it; tokens created by this library always carry
+	// typ:"JWT". Revoke, IsRevoked, and ParseUnverified are never affected.
+	// Default: false (historical behavior).
 	RejectTypMismatch bool `yaml:"reject_typ_mismatch" json:"reject_typ_mismatch"`
 	// RotateRefreshTokens, when true, gives refresh tokens one-time-use
 	// semantics: Refresh and RefreshInto revoke the supplied refresh token
@@ -143,8 +145,9 @@ type Config struct {
 	// an injected RateLimiter keeps owning only the subject dimension — and is
 	// scoped to this process; multi-instance deployments need an edge limit of
 	// their own. Zero GlobalRateLimitRate defaults to 10x the effective subject
-	// rate (a backstop, not the primary constraint); zero GlobalRateLimitWindow
-	// defaults to the effective subject window.
+	// rate capped at the maxRateLimitRate bound (a backstop, not the primary
+	// constraint); zero GlobalRateLimitWindow defaults to the effective subject
+	// window.
 	EnableGlobalRateLimit bool `yaml:"enable_global_rate_limit" json:"enable_global_rate_limit"`
 	// GlobalRateLimitRate is the maximum number of token operations allowed
 	// per GlobalRateLimitWindow across all subjects (see EnableGlobalRateLimit).
@@ -202,12 +205,14 @@ func normalizeConfig(c Config) Config {
 	if c.EnableGlobalRateLimit {
 		if c.GlobalRateLimitRate == 0 {
 			// 10x the effective subject rate keeps the global cap a backstop
-			// rather than the primary constraint.
+			// rather than the primary constraint. Capped at maxRateLimitRate:
+			// a subject rate near the bound would otherwise derive a default
+			// that fails Validate, rejecting inputs that are themselves valid.
 			base := c.RateLimitRate
 			if base == 0 {
 				base = defaults.RateLimitRate
 			}
-			c.GlobalRateLimitRate = base * 10
+			c.GlobalRateLimitRate = min(base*10, maxRateLimitRate)
 		}
 		if c.GlobalRateLimitWindow == 0 {
 			c.GlobalRateLimitWindow = c.RateLimitWindow
@@ -312,7 +317,7 @@ func (c *Config) Validate() error {
 }
 
 // hmacMinKeyLength returns the minimum HMAC secret length for the method per
-// RFC 7518 §3.0.2, which requires the key to be at least as long as the hash
+// RFC 7518 §3.2, which requires the key to be at least as long as the hash
 // output: HS256 32 bytes, HS384 48 bytes, HS512 64 bytes.
 func hmacMinKeyLength(method SigningMethod) int {
 	switch method {
@@ -342,7 +347,7 @@ func (c *Config) validateSigningKey() error {
 		if key == nil {
 			keyLen = len(c.SecretKey)
 		}
-		// HMAC keys are sized per RFC 7518 §3.0.2 (hash output).
+		// HMAC keys are sized per RFC 7518 §3.2 (hash output).
 		minLen := hmacMinKeyLength(c.SigningMethod)
 		if keyLen < minLen {
 			return fmt.Errorf("%w: minimum %d bytes required for %s, got %d", ErrInvalidSecretKey, minLen, c.SigningMethod, keyLen)

@@ -54,6 +54,7 @@ Main configuration struct for the Processor.
 type Config struct {
     // Signing configuration (choose one)
     SecretKey       string        // For HMAC algorithms (minimum 32/48/64 bytes for HS256/HS384/HS512)
+    SecretKeyBytes  []byte        // For HMAC: bytes form of SecretKey — same length/entropy rules. Mutually exclusive with SecretKey (ErrInvalidConfig when both are set); when set it is the sole key source, copied at New and zeroed on Close, so the caller can zero the original slice afterwards
     SigningKey      any           // For asymmetric algorithms (*rsa.PrivateKey or *ecdsa.PrivateKey)
     VerificationKey any           // Optional: public key for verification only (*rsa.PublicKey or *ecdsa.PublicKey); ECDSA key's curve must match the method (ErrInvalidSecretKey)
     SigningMethod   SigningMethod // HS256, HS384, HS512, RS256, RS384, RS512, PS256, PS384, PS512, ES256, ES384, ES512
@@ -64,8 +65,8 @@ type Config struct {
     Issuer            string        // Default: "jwt-service" (supports YAML/JSON: issuer)
     ExpectedAudience  string        // Optional: reject tokens without matching aud claim (supports YAML/JSON: expected_audience)
     RequireExpiration bool          // Optional: reject tokens missing exp with ErrExpirationRequired (Default: false; supports YAML/JSON: require_expiration)
-    RejectRefreshAsAccess bool      // Optional: Parse/ParseInto reject token_type "refresh" tokens with ErrTokenTypeMismatch; Refresh/RefreshInto are unaffected (Default: false; supports YAML/JSON: reject_refresh_as_access)
-    RejectTypMismatch bool           // Optional: Parse/ParseInto/Refresh/RefreshInto reject tokens whose typ header is present but not exactly "JWT" with ErrTypHeaderMismatch; typ-less tokens stay accepted; Revoke/IsRevoked/ParseUnverified are unaffected (Default: false; supports YAML/JSON: reject_typ_mismatch)
+    RejectRefreshAsAccess bool      // Optional: Parse/ParseInto reject tokens whose token_type is exactly "refresh" with ErrTokenTypeMismatch (missing/unknown token_type accepted); Refresh/RefreshInto are unaffected (Default: false; supports YAML/JSON: reject_refresh_as_access)
+    RejectTypMismatch bool           // Optional: Parse/ParseInto/Refresh/RefreshInto reject tokens whose typ header is present but not exactly "JWT" with ErrTypHeaderMismatch — a present-but-non-string or present-but-empty typ counts as present; typ-less tokens stay accepted; Revoke/IsRevoked/ParseUnverified are unaffected (Default: false; supports YAML/JSON: reject_typ_mismatch)
     RotateRefreshTokens bool        // Optional: one-time-use refresh — Refresh/RefreshInto revoke the old jti before minting, fail-closed (Default: false; supports YAML/JSON: rotate_refresh_tokens)
     ClockSkew        time.Duration  // Optional: leeway for exp/nbf to tolerate issuer/validator clock drift; rejected if negative or above 1 hour (Default: 0; supports YAML/JSON: clock_skew)
 
@@ -78,13 +79,17 @@ type Config struct {
     RateLimitWindow time.Duration     // Default: 1 minute (supports YAML/JSON: rate_limit_window)
     RateLimiter     RateLimitProvider // Optional: custom rate limiter (not serialized)
     EnableGlobalRateLimit bool          // Default: false (supports YAML/JSON: enable_global_rate_limit)
-    GlobalRateLimitRate   int           // Default: 10x RateLimitRate (supports YAML/JSON: global_rate_limit_rate)
+    GlobalRateLimitRate   int           // Default: 10x RateLimitRate, capped at 1000000 (supports YAML/JSON: global_rate_limit_rate)
     GlobalRateLimitWindow time.Duration // Default: RateLimitWindow (supports YAML/JSON: global_rate_limit_window)
 
     // Clock provider for time operations (optional, defaults to SystemClock)
     Clock ClockProvider // Optional: inject custom clock for testing (not serialized)
 }
 ```
+
+> **Key source rule:** for HMAC methods, set exactly one of `SecretKey` /
+> `SecretKeyBytes` — a configuration that sets both is rejected with
+> `ErrInvalidConfig` by `Validate` / `New`.
 
 ### DefaultConfig
 
@@ -116,6 +121,7 @@ type BlacklistConfig struct {
     MaxSize           int            // Maximum entries (default: 100000; built-in store only)
     EnableAutoCleanup bool           // Enable automatic cleanup (default: true; effectively advisory — the built-in store always cleans up expired entries regardless of this flag, and a custom Store manages its own expiry)
     Store             BlacklistStore // Optional: custom store; when set, CleanupInterval, MaxSize, and EnableAutoCleanup are ignored
+    OnActiveEviction  func(tokenID string, expiresAt time.Time) // Optional, built-in store only: invoked once per still-active revocation dropped at saturation (the fail-open moment); expired-entry cleanup does NOT invoke it; ignored when Store is set
 }
 ```
 
@@ -207,6 +213,11 @@ func (p *Processor) Parse(tokenString string) (Claims, error)
 - `Claims` - Parsed claims (value copy; zero value on error)
 - `error` - Error if validation fails (nil means valid)
 
+Note: Parse re-checks the standard registered claims (signature, exp/nbf,
+issuer, audience, blacklist) plus the claims' `Validate` method, but does NOT
+re-run the deep creation constraints (length limits, injection patterns) —
+see [CustomClaims Interface](#customclaims-interface).
+
 **Example:**
 ```go
 claims, err := processor.Parse(token)
@@ -236,11 +247,14 @@ func (p *Processor) ParseInto(tokenString string, claims CustomClaims) (CustomCl
 
 **Parameters:**
 - `tokenString` - JWT token string
-- `claims` - Must be a pointer to a type implementing `CustomClaims`. Populated in place. On error the struct is reset to its zero value, so no unverified token data survives.
+- `claims` - Must be a pointer to a type implementing `CustomClaims`. Populated in place. On ANY error — including a closed processor or an empty token — the struct is reset to its zero value, so no unverified token data and no pre-existing field values survive.
 
 **Returns:**
 - `CustomClaims` - The same claims pointer on success
 - `error` - Error if validation fails (nil means valid)
+
+Like `Parse`, ParseInto does not re-run the deep creation constraints; only
+the standard registered-claim checks plus the claims' `Validate` method run.
 
 **Example:**
 ```go
@@ -290,6 +304,25 @@ func (p *Processor) Refresh(refreshTokenString string) (string, error)
 - `string` - New access token
 - `error` - Error if refresh fails
 
+Behavior notes:
+
+- Only tokens whose `token_type` is exactly `"access"` are rejected with
+  `ErrTokenTypeMismatch`; tokens with no `token_type` or any other value are
+  accepted as refresh tokens. The type check runs before claims-field
+  validation, so an access token reports `ErrTokenTypeMismatch` regardless
+  of its fields.
+- The deep creation constraints (length limits, injection patterns) are
+  re-checked for the built-in `*Claims`, so refresh cannot launder field
+  values `Create` would reject (relevant when sibling services share the
+  signing key); custom claims types own their field rules via `Validate`.
+- The new token inherits `NotBefore` from the refresh token; `IssuedAt`,
+  `ExpiresAt`, and `ID` are regenerated.
+- By default the supplied refresh token is NOT revoked — it remains usable
+  until it expires. For one-time-use semantics set
+  `Config.RotateRefreshTokens` (the old jti is revoked before the new token
+  is minted, fail-closed) or call `Revoke(refreshTokenString)` after a
+  successful refresh.
+
 #### RefreshInto
 
 Refreshes a custom-claims refresh token into a new access token.
@@ -300,17 +333,29 @@ func (p *Processor) RefreshInto(refreshTokenString string, claims CustomClaims) 
 
 **Parameters:**
 - `refreshTokenString` - Valid refresh token
-- `claims` - Must be a pointer to a type implementing `CustomClaims`
+- `claims` - Must be a pointer to a type implementing `CustomClaims`. On ANY error the struct is reset to its zero value.
 
 **Returns:**
 - `string` - New access token
-- `error` - Error if refresh fails
+- `error` - Error if refresh fails. For the built-in `*Claims`, the deep
+  creation constraints (length limits, injection patterns) are re-checked, so
+  refresh cannot launder field values `Create` would reject.
 
 ### Token Revocation
 
 #### Revoke
 
-Adds a token to the blacklist.
+Adds a token to the blacklist. The signature and the issuer/audience claims
+are verified before the token ID (`jti`) is extracted, so only a token with
+a valid signature can be revoked. The exp/nbf checks are deliberately
+skipped — expired tokens can still be revoked.
+
+The blacklist entry covers the token's `exp` plus the `ClockSkew` acceptance
+window, capped at 30 days; tokens without `exp` (or already expired) get a
+7-day entry. When the entry cannot cover the token's remaining validity (no
+`exp`, or `exp` + skew beyond the cap), it is still written and
+`ErrBlacklistTTLCapped` is returned — the token becomes acceptable again
+once the entry expires (see [BLACKLIST.md](BLACKLIST.md)).
 
 ```go
 func (p *Processor) Revoke(tokenString string) error
@@ -326,7 +371,9 @@ if err != nil {
 
 #### IsRevoked
 
-Checks if a token has been revoked.
+Checks if a token has been revoked. Like `Revoke`, it verifies the signature
+and issuer/audience but does not check exp/nbf; returns `(false, nil)` when
+the blacklist is not configured.
 
 ```go
 func (p *Processor) IsRevoked(tokenString string) (bool, error)
@@ -356,11 +403,21 @@ func (p *Processor) BlacklistStats() BlacklistStats
 All `*Processor` methods are nil-receiver safe: on a nil processor they report
 `ErrProcessorClosed` (`IsClosed` reports `true`) instead of panicking. The same
 guarantee covers a typed-nil `*RateLimiter` injected via `Config.RateLimiter`
-(requests are denied, fail-closed).
+(requests are denied, fail-closed). The one exception is `BlacklistStats`,
+which returns no error and reports the zero value on a nil or closed
+processor.
+
+A Processor constructed as a zero value (bypassing `New`) reports
+`ErrProcessorNotInitialized` from every operation instead of panicking —
+note that `IsClosed` still returns `false` for it, because it was never
+closed.
 
 #### Close
 
-Releases resources and securely clears sensitive data.
+Releases resources and securely clears sensitive data. Safe to call multiple
+times: the first call closes the blacklist store and rate limiters (including
+an injected `RateLimiter`), zeroes the secret key, and drains the shared HMAC
+hasher pools; every subsequent call returns `ErrProcessorClosed`.
 
 ```go
 func (p *Processor) Close() error
@@ -421,6 +478,9 @@ also owns the authoritative error values).
 func (c *Claims) MarshalJSON() ([]byte, error)
 
 // Standard library unmarshal semantics, with a fast path for common payloads.
+// One exception on both paths: a decoded array field exceeding the
+// 1000-element cap is hard-rejected with ErrClaimsArrayTooLarge — no
+// fallback decode runs.
 func (c *Claims) UnmarshalJSON(data []byte) error
 
 // Append-style encoding for allocation-sensitive callers: appends the JSON
@@ -458,6 +518,20 @@ type NumericDate struct {
 
 func NewNumericDate(t time.Time) NumericDate
 ```
+
+Wire-format contract (fail-closed):
+
+- Marshaling emits the Unix timestamp; the zero time emits `null` (an absent
+  exp/nbf/iat).
+- A non-zero date outside `[0, 253402300799]` (pre-1970 or beyond year 9999)
+  is a **marshal error**, never a silent `null` — `null` would decode to an
+  absent claim, and for `exp` that means a credential that never expires.
+  Token creation therefore refuses such dates.
+- Unmarshaling accepts integer timestamps only — as a JSON number or as a
+  JSON string containing one (`"1700000000"`, quotes stripped); fractional
+  seconds (`1700000000.5`), exponent forms (`1.7e9`), negative values, and
+  out-of-range values are rejected. JSON `null` and `"null"` unmarshal to
+  the zero time.
 
 ### CustomClaims Interface
 
@@ -559,6 +633,23 @@ if err != nil {
     return
 }
 ```
+
+### Per-method error surfaces
+
+Every method reports `ErrProcessorClosed` on a closed processor; all
+sentinels below are reachable via `errors.Is` (parse-layer sentinels arrive
+wrapped under `ErrInvalidToken`).
+
+| Method | Additional sentinels |
+|--------|----------------------|
+| `Create` / `CreateRefresh` | `ErrInvalidClaims`, `ErrRateLimitExceeded` |
+| `Parse` / `ParseInto` | `ErrEmptyToken`, `ErrInvalidToken`, `ErrClaimsArrayTooLarge` (under `ErrInvalidToken`), `ErrAlgorithmMismatch`, `ErrExpirationRequired`, `ErrTypHeaderMismatch`, `ErrTokenExpired`, `ErrTokenNotValidYet`, `ErrTokenInvalidIssuer`, `ErrTokenInvalidAudience`, `ErrTokenRevoked`, `ErrInvalidClaims`, `ErrTokenTypeMismatch` (only with `RejectRefreshAsAccess`) |
+| `Refresh` / `RefreshInto` | Same list as `Parse`/`ParseInto`, plus `ErrRefreshRotationFailed` and `ErrTokenMissingID` (only with `RotateRefreshTokens`) and `ErrRateLimitExceeded`; here `ErrTokenTypeMismatch` means an access token was supplied |
+| `Revoke` | `ErrEmptyToken`, `ErrBlacklistNotConfigured`, `ErrInvalidToken`, `ErrTokenInvalidIssuer`, `ErrTokenInvalidAudience`, `ErrTokenMissingID`, `ErrBlacklistTTLCapped` |
+| `IsRevoked` | `ErrEmptyToken`, `ErrInvalidToken`, `ErrTokenInvalidIssuer`, `ErrTokenInvalidAudience`, `ErrTokenMissingID` (returns `(false, nil)` when no blacklist is configured) |
+| `ParseUnverified` | `ErrEmptyToken`, wrapped parse error |
+| `Close` | `ErrProcessorClosed` on repeat calls |
+| `BlacklistStats` | None (zero value on nil / closed / not-configured / no-stats store) |
 
 ### ValidationError
 
@@ -686,18 +777,25 @@ The following limits are enforced internally (not exported):
 
 | Limit | Value | Description |
 |-------|-------|-------------|
-| String field max length | 256 | Maximum length for string fields |
+| String field max length | 256 | Maximum length for string fields (checked by byte count, not characters) |
 | Array max size | 100 | Maximum elements in arrays (creation) |
-| Array decode cap | 1000 | Maximum elements per claims array field at decode time (`aud`/`permissions`/`scopes`/`extra`; pre-verification DoS guard) |
+| Array decode cap | 1000 | Maximum elements per claims array field at decode time (`aud`/`permissions`/`scopes`/`extra`, nested containers inside an extra value included; pre-verification DoS guard, hard rejection on both decode paths) |
 | Extra claims max fields | 50 | Maximum keys in Extra map |
 | Token max size | 131072 | Maximum token size in bytes |
 | Segment max length | 87384 | Maximum base64 segment size (internal: `maxSegmentLength`) |
 | Decoded payload max size | 65536 | Maximum decoded segment size (internal: `maxDecodedSize`) |
 
+Key-shape rules enforced by `Config.Validate` / `New`: RSA signing and
+verification keys must be at least 2048 bits (`ErrInvalidSecretKey`), and the
+ECDSA curve must match the method (ES256 → P-256, ES384 → P-384,
+ES512 → P-521). Rate limiting bounds: `RateLimitRate` /
+`GlobalRateLimitRate` must not exceed 1,000,000 and rate-limit windows must
+not exceed 30 days; `NewRateLimiter` clamps a larger window to that bound.
+
 Additional parse-time hardening: a header declaring the top-level `alg` key
 more than once is rejected (`duplicate alg header parameter` wrapped in
 `ErrInvalidToken`), and HMAC secret keys must be at least as long as the
-method's hash output (32/48/64 bytes for HS256/HS384/HS512, RFC 7518 §3.0.2).
+method's hash output (32/48/64 bytes for HS256/HS384/HS512, RFC 7518 §3.2).
 
 ---
 
@@ -732,6 +830,10 @@ Most callers do not need this constructor: set `Config.EnableRateLimit` (with
 internally. Use `NewRateLimiter` directly only for a standalone limiter or to
 inject a pre-configured one via `Config.RateLimiter` — note that
 `Processor.Close` closes an injected limiter.
+
+The limiter tracks at most 10000 keys (override via the `MaxKeys` field
+immediately after construction, before first use); when full, stale buckets
+are evicted first, then the oldest ~10% are dropped in batches.
 
 ---
 

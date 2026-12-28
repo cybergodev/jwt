@@ -7,16 +7,22 @@ implementation of the `BlacklistStore` interface.
 ## Overview
 
 Revocation is keyed by the token's `jti` (JWT ID). `Revoke(tokenString)`
-verifies the signature first — so forged tokens cannot pollute the blacklist —
-extracts the `jti`, and stores an entry that expires with the token:
+verifies the signature and the issuer/audience claims first — so forged
+tokens cannot pollute the blacklist — extracts the `jti`, and stores an
+entry that covers the token's remaining validity:
 
-- No `exp` on the token → entry defaults to 7 days
+- Valid future `exp` → entry expires at `exp + ClockSkew` (validation
+  accepts a token up to the skew past its exp, so the entry must cover that
+  acceptance window)
+- No `exp`, or an `exp` already in the past → entry defaults to 7 days (an
+  already-expired token cannot pass validation anyway, so 7 days covers its
+  remaining acceptance window)
 - Entry TTL is capped at 30 days so a crafted `exp` cannot pin long-lived
   entries (DoS guard)
-- In both partial-coverage cases above (no `exp`, or the 30-day cap binds),
+- In the two partial-coverage cases (no `exp`, or the 30-day cap binding),
   the entry is still written but `Revoke` returns `ErrBlacklistTTLCapped`,
   so callers can detect that the token becomes acceptable again once the
-  entry expires
+  entry expires; the expired-`exp` case above does NOT report the sentinel
 - Expired tokens can still be revoked; entries are cleaned up automatically
 
 ## Built-in Memory Store

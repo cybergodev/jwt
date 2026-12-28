@@ -1,7 +1,6 @@
 package jwt
 
 import (
-	"cmp"
 	"math/bits"
 	"slices"
 	"sync"
@@ -27,7 +26,7 @@ type rlShard struct {
 
 type bucket struct {
 	tokens     int
-	lastRefill int64
+	lastRefill time.Time
 }
 
 // RateLimiter provides rate limiting for JWT operations using token bucket algorithm.
@@ -72,11 +71,14 @@ type RateLimiter struct {
 // evictEntry is one row of evictOldestLocked's sort scratch.
 type evictEntry struct {
 	key string
-	ts  int64
+	ts  time.Time
 }
 
 // NewRateLimiter creates a new rate limiter with the specified rate and window.
-// If maxRate <= 0, defaults to 100. If window <= 0, defaults to 1 minute.
+// If maxRate <= 0, defaults to 100. If window <= 0, defaults to 1 minute; a
+// window above maxRateLimitWindow (30 days) is clamped to that bound, keeping
+// the eviction-threshold Duration arithmetic overflow-free (the same ceiling
+// Config.Validate enforces for processor-built limiters).
 //
 // The limiter tracks at most defaultMaxKeys keys (override via the MaxKeys
 // field right after construction); when full, stale buckets are evicted
@@ -94,6 +96,9 @@ func NewRateLimiter(maxRate int, window time.Duration) *RateLimiter {
 	}
 	if window <= 0 {
 		window = time.Minute
+	}
+	if window > maxRateLimitWindow {
+		window = maxRateLimitWindow
 	}
 
 	rl := &RateLimiter{
@@ -157,7 +162,7 @@ func (rl *RateLimiter) AllowN(key string, n int) bool {
 		return false
 	}
 
-	nowNano := rl.nowFunc().UnixNano()
+	now := rl.nowFunc()
 	sh := &rl.shards[rlShardIndex(key)]
 
 	// Hot path: an existing bucket refills and consumes under the shard lock
@@ -168,7 +173,7 @@ func (rl *RateLimiter) AllowN(key string, n int) bool {
 			sh.mu.Unlock()
 			return false
 		}
-		allowed := rl.takeFromBucket(b, n, nowNano)
+		allowed := rl.takeFromBucket(b, n, now)
 		sh.mu.Unlock()
 		return allowed
 	}
@@ -185,7 +190,7 @@ func (rl *RateLimiter) AllowN(key string, n int) bool {
 	if int(rl.size.Load()) < rl.maxKeys() {
 		sh.mu.Lock()
 		if b, exists := sh.buckets[key]; exists {
-			allowed := rl.takeFromBucket(b, n, nowNano)
+			allowed := rl.takeFromBucket(b, n, now)
 			sh.mu.Unlock()
 			return allowed
 		}
@@ -193,24 +198,24 @@ func (rl *RateLimiter) AllowN(key string, n int) bool {
 			sh.mu.Unlock()
 			return false
 		}
-		sh.buckets[key] = &bucket{tokens: rl.maxRate - n, lastRefill: nowNano}
+		sh.buckets[key] = &bucket{tokens: rl.maxRate - n, lastRefill: now}
 		rl.size.Add(1)
 		sh.mu.Unlock()
 		return true
 	}
 
-	// At capacity: the globalMu section evicts stale buckets, then the oldest
-	// batch, then inserts — always making room (never rejecting). The eviction
-	// scans take the shard locks themselves, so they MUST run before this
-	// caller takes its own shard lock (taking sh.mu first would self-deadlock
-	// when the scan reaches this shard).
+	// At capacity: the globalMu section evicts, then inserts — always making
+	// room (never rejecting). The eviction scan takes the shard locks
+	// themselves, so it MUST run before this caller takes its own shard lock
+	// (taking sh.mu first would self-deadlock when the scan reaches this
+	// shard).
 	rl.globalMu.Lock()
 	defer rl.globalMu.Unlock()
 	if rl.closed.Load() {
 		return false
 	}
 	if int(rl.size.Load()) >= rl.maxKeys() {
-		rl.evictExpiredLocked(nowNano)
+		rl.evictExpiredLocked(now)
 		if int(rl.size.Load()) >= rl.maxKeys() {
 			// Batch-evict the oldest ~10% (at least 1) so the full store is
 			// not scanned on every insert while at capacity. Mirrors the
@@ -223,11 +228,11 @@ func (rl *RateLimiter) AllowN(key string, n int) bool {
 	if b, exists := sh.buckets[key]; exists {
 		// Another caller created this bucket while this one waited — treat
 		// the insert as a hot-path consumption.
-		allowed := rl.takeFromBucket(b, n, nowNano)
+		allowed := rl.takeFromBucket(b, n, now)
 		sh.mu.Unlock()
 		return allowed
 	}
-	sh.buckets[key] = &bucket{tokens: rl.maxRate - n, lastRefill: nowNano}
+	sh.buckets[key] = &bucket{tokens: rl.maxRate - n, lastRefill: now}
 	rl.size.Add(1)
 	sh.mu.Unlock()
 	return true
@@ -237,25 +242,34 @@ func (rl *RateLimiter) AllowN(key string, n int) bool {
 // tokens, reporting whether the bucket had enough. Called with the bucket's
 // shard lock held. The arithmetic is the single source of refill semantics
 // for all three AllowN paths (hot, cold-below-capacity, cold-at-capacity).
-func (rl *RateLimiter) takeFromBucket(b *bucket, n int, nowNano int64) bool {
-	elapsed := nowNano - b.lastRefill
+func (rl *RateLimiter) takeFromBucket(b *bucket, n int, now time.Time) bool {
+	// Monotonic when both sides carry a monotonic reading (time.Now and the
+	// default SystemClock do): a backwards wall-clock step (NTP correction, VM
+	// resume) can no longer freeze refill, nor a forward step grant an early
+	// burst. FixedClock-injected times carry no monotonic reading and fall
+	// back to wall-clock subtraction — matching the pre-monotonic behavior.
+	elapsed := now.Sub(b.lastRefill)
 	windowNano := int64(rl.window)
 
-	if elapsed >= windowNano {
+	if elapsed >= rl.window {
 		b.tokens = rl.maxRate
-		b.lastRefill = nowNano
+		b.lastRefill = now
 	} else if elapsed > 0 {
 		// Overflow guard: the int64 product maxRate*elapsed wraps negative for
 		// extreme (rate, window) configurations (e.g. rate=1<<31 with a 16s
 		// window), which permanently stalled the bucket. Compute in uint64 —
 		// products up to 2^64 are exact — and treat a 128-bit overflow as a
 		// full refill, matching the elapsed >= window branch above.
-		hi, lo := bits.Mul64(uint64(rl.maxRate), uint64(elapsed))
+		hi, lo := bits.Mul64(uint64(rl.maxRate), uint64(elapsed.Nanoseconds()))
 		if hi != 0 {
 			b.tokens = rl.maxRate
-			b.lastRefill = nowNano
+			b.lastRefill = now
 		} else {
-			tokensToAdd := int(lo / uint64(windowNano))
+			// The quotient is bounded by maxRate (this branch requires
+			// elapsed < window), so the int conversion cannot wrap on any
+			// platform; the min() keeps that bound explicit against future
+			// arithmetic changes.
+			tokensToAdd := int(min(lo/uint64(windowNano), uint64(rl.maxRate)))
 			if tokensToAdd > 0 {
 				b.tokens += tokensToAdd
 				if b.tokens > rl.maxRate {
@@ -263,11 +277,11 @@ func (rl *RateLimiter) takeFromBucket(b *bucket, n int, nowNano int64) bool {
 				}
 				// Preserve residual time instead of resetting. All math in
 				// uint64: floor(tokensToAdd*window) ≤ maxRate*elapsed < 2^64
-				// in this branch, and the quotient ≤ elapsed, so it fits int64.
-				// (The int64 form wrapped negative when maxRate*elapsed fell
-				// between 2^63 and 2^64, moving lastRefill backwards.)
-				consumedNano := int64((uint64(tokensToAdd) * uint64(windowNano)) / uint64(rl.maxRate))
-				b.lastRefill += consumedNano
+				// in this branch (the quotient is bounded by maxRate because
+				// elapsed < window here — not by elapsed itself), so the
+				// product below cannot overflow and consumedNano fits int64.
+				consumedNano := time.Duration((uint64(tokensToAdd) * uint64(windowNano)) / uint64(rl.maxRate))
+				b.lastRefill = b.lastRefill.Add(consumedNano)
 			}
 		}
 	}
@@ -330,17 +344,20 @@ func (rl *RateLimiter) Close() {
 
 // evictExpiredLocked removes all buckets whose last activity is older than
 // 2x the window duration, indicating they are stale and unlikely to be used
-// again. Called under globalMu; each shard's lock guards its structural
-// scan/deletes against concurrent shard users (below-capacity cold inserts do
-// not hold globalMu).
-func (rl *RateLimiter) evictExpiredLocked(nowNano int64) {
-	staleThreshold := nowNano - int64(rl.window)*2
+// again. The threshold is computed in Duration space and compared via
+// time.Time, so the former int64-nanos form's overflow for absurd windows
+// cannot recur (windows are additionally clamped at construction). Called
+// under globalMu; each shard's lock guards its structural scan/deletes
+// against concurrent shard users (below-capacity cold inserts do not hold
+// globalMu).
+func (rl *RateLimiter) evictExpiredLocked(now time.Time) {
+	staleThreshold := now.Add(-2 * rl.window)
 	removed := 0
 	for i := range rl.shards {
 		sh := &rl.shards[i]
 		sh.mu.Lock()
 		for key, b := range sh.buckets {
-			if b.lastRefill < staleThreshold {
+			if b.lastRefill.Before(staleThreshold) {
 				delete(sh.buckets, key)
 				removed++
 			}
@@ -387,7 +404,7 @@ func (rl *RateLimiter) evictOldestLocked(count int) {
 	rl.evictScratch = entries
 
 	slices.SortFunc(entries, func(a, b evictEntry) int {
-		return cmp.Compare(a.ts, b.ts)
+		return a.ts.Compare(b.ts)
 	})
 	for i := 0; i < count && i < len(entries); i++ {
 		e := entries[i]

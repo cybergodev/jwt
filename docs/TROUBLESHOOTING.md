@@ -23,7 +23,7 @@ Common issues, solutions, and debugging techniques for the JWT library.
 invalid secret key: minimum 32 bytes required for HS256, got 16
 ```
 
-**Cause:** Secret key is too short for the signing method (HS256 ≥32, HS384 ≥48, HS512 ≥64 bytes per RFC 7518 §3.0.2) or has insufficient entropy.
+**Cause:** Secret key is too short for the signing method (HS256 ≥32, HS384 ≥48, HS512 ≥64 bytes per RFC 7518 §3.2) or has insufficient entropy.
 
 **Solution:**
 ```go
@@ -40,7 +40,7 @@ func generateKey() (string, error) {
     if _, err := crypto_rand.Read(key); err != nil {
         return "", err
     }
-    return base64.StdEncoding.EncodeToString(key), nil
+    return base64.URLEncoding.EncodeToString(key), nil
 }
 ```
 
@@ -83,14 +83,25 @@ token revoked
 **Solutions:**
 
 1. **Expected behavior** - User logged out, token was revoked
-2. **Blacklist cleanup issue** - Blacklist not cleaning expired tokens
+2. **Saturation eviction** - When the built-in store reaches `MaxSize`, it
+   evicts entries with the earliest expiry first, which can drop
+   still-active revocations (fail-open). Detect it via
+   `processor.BlacklistStats().ActiveEvictions` or the `OnActiveEviction`
+   callback, and size the store for peak revocation volume (see
+   BLACKLIST.md).
+3. **Custom store issue** - Only with a custom `BlacklistStore`: a store
+   that fails to expire entries keeps reporting tokens as revoked. The
+   built-in store always cleans up expired entries automatically, so this
+   cause cannot occur with it.
 
 ```go
-// Check blacklist configuration
+// Size the built-in store for peak revocation volume and monitor saturation
 cfg.Blacklist = jwt.BlacklistConfig{
-    EnableAutoCleanup: true,
-    CleanupInterval:   5 * time.Minute,
-    MaxSize:           10000,
+    CleanupInterval: 5 * time.Minute,
+    MaxSize:         100000,
+}
+cfg.Blacklist.OnActiveEviction = func(tokenID string, expiresAt time.Time) {
+    log.Printf("WARNING: active revocation evicted: %s", tokenID)
 }
 ```
 
@@ -141,6 +152,208 @@ if errors.Is(err, jwt.ErrProcessorClosed) {
     // Return service unavailable
     return &ServiceUnavailableError{}
 }
+```
+
+Note: a nil `*Processor` also reports `ErrProcessorClosed`. A Processor
+constructed as a zero value (bypassing `New`) reports
+`ErrProcessorNotInitialized` instead — `IsClosed()` returns `false` for it,
+because it was never closed.
+
+### ErrProcessorNotInitialized
+
+**Symptoms:**
+```
+processor not initialized; create it with New
+```
+
+**Cause:** A `Processor` was constructed as a zero value
+(`var p jwt.Processor` or `&jwt.Processor{}`) instead of via `jwt.New(cfg)`,
+so it has no clock or signing material.
+
+**Solution:**
+```go
+// ❌ Zero value is not usable
+var processor jwt.Processor
+
+// ✅ Always construct via New
+processor, err := jwt.New(cfg)
+if err != nil {
+    log.Fatal(err)
+}
+```
+
+### ErrExpirationRequired
+
+**Symptoms:**
+```
+token missing expiration claim
+```
+
+**Cause:** `Config.RequireExpiration` is enabled and the token carries no
+`exp` claim — such a token would otherwise never expire. Tokens issued by
+this processor always carry `exp` (derived from the TTL), so this concerns
+third-party or legacy tokens.
+
+**Solution:**
+```go
+cfg.RequireExpiration = true // opt-in guard, default false
+
+// Decide explicitly: reject tokens without exp (flag on, the safe default
+// for new deployments) or accept the risk (flag off, historical behavior).
+```
+
+### ErrTypHeaderMismatch
+
+**Symptoms:**
+```
+token typ header does not match JWT
+```
+
+**Cause:** `Config.RejectTypMismatch` is enabled and the token's `typ` header
+parameter is present but not exactly `"JWT"`. Presence includes a
+present-but-non-string or present-but-empty `typ`; a genuinely absent `typ`
+is accepted (many external issuers omit it). Affects
+Parse/ParseInto/Refresh/RefreshInto; Revoke, IsRevoked, and ParseUnverified
+are never affected.
+
+**Solution:**
+```go
+// Enable only when your application handles multiple JOSE token formats
+// (RFC 8725 §3.11 type-confusion guard). Tokens created by this library
+// always carry typ:"JWT", so they are unaffected.
+cfg.RejectTypMismatch = true
+```
+
+### ErrTokenTypeMismatch
+
+**Symptoms:**
+```
+token type mismatch: refresh token presented as access token
+```
+or, on the Refresh/RefreshInto paths:
+```
+token type mismatch: expected refresh token, got access token
+```
+
+**Cause:** Wrong token type for the operation:
+
+- Parse/ParseInto saw a `token_type: "refresh"` token while
+  `RejectRefreshAsAccess` is enabled (exact string match only — tokens
+  without a `token_type` or with unknown values are unaffected).
+- Refresh/RefreshInto received an access token (only an exact `"access"`
+  token_type is rejected).
+
+**Solution:**
+```go
+// Route by endpoint: access tokens go to Parse, refresh tokens to Refresh
+newAccess, err := processor.Refresh(refreshTokenString)
+
+// Enable the access-path guard so a long-lived refresh token cannot serve
+// as an access credential for its full (long) TTL:
+cfg.RejectRefreshAsAccess = true
+```
+
+### ErrRefreshRotationFailed
+
+**Symptoms:**
+```
+refresh rotation failed: <store error>
+```
+
+**Cause:** `Config.RotateRefreshTokens` is enabled and revoking the supplied
+refresh token failed before a new token could be minted — **no new token was
+issued** (fail-closed ordering: revocation precedes minting).
+
+**Solution:**
+```go
+newToken, err := processor.Refresh(refreshToken)
+if errors.Is(err, jwt.ErrRefreshRotationFailed) {
+    // The old refresh token is already revoked; the subject must
+    // re-authenticate. Inspect the wrapped error for the root cause
+    // (e.g. a custom Redis store losing connectivity).
+    return fmt.Errorf("rotation failed, re-authentication required: %w", err)
+}
+```
+
+Related: a refresh token without a `jti` claim cannot be revoked and is
+rejected with `ErrTokenMissingID`.
+
+### ErrBlacklistTTLCapped
+
+**Symptoms:**
+```
+blacklist entry ttl capped; token outlives its revocation
+```
+
+**Cause:** A token was blacklisted, but its entry TTL was capped at 30 days
+while the token remains valid longer (remaining validity beyond 30 days, or
+no `exp` at all). The entry **was written**; the token becomes acceptable
+again once the entry expires.
+
+**Solution:**
+```go
+err := processor.Revoke(token)
+if errors.Is(err, jwt.ErrBlacklistTTLCapped) {
+    // Coverage is partial: rotate the signing key or supply a custom
+    // BlacklistStore without the cap when full coverage is required.
+    // Refresh rotation ignores this condition and proceeds.
+    log.Printf("partial revocation coverage for token")
+}
+```
+
+### ErrClaimsArrayTooLarge
+
+**Symptoms:**
+```
+invalid token: claims array exceeds decoded element limit
+```
+
+**Cause:** A decoded claims array field (`aud`, `permissions`, `scopes`, or
+a value inside `extra` — nested containers included) exceeded the
+1000-element decode cap. This is a pre-verification DoS guard against
+quote-dense payloads; the token is rejected outright with no fallback
+decode. Reachable from Parse/ParseInto/Refresh/RefreshInto and
+ParseUnverified.
+
+**Solution:**
+```go
+_, err := processor.Parse(token)
+if errors.Is(err, jwt.ErrClaimsArrayTooLarge) {
+    // Also matches ErrInvalidToken — check the specific sentinel first.
+    // Fix at the issuer: keep array claims within 1000 elements.
+}
+```
+
+### ErrRateLimitExceeded
+
+**Symptoms:**
+```
+rate limit exceeded
+```
+
+**Cause:** A token operation (Create/CreateRefresh/Refresh) hit a rate
+limit:
+
+- The **per-subject** limiter, keyed by Subject → UserID → Username (or a
+  `RateLimitKeyer` implementation on custom claims), or
+- The **processor-wide global** bucket (only when `EnableGlobalRateLimit`
+  is set), which applies across all subjects and is checked first.
+
+Two injection-related cases surface as this error as well: a typed-nil
+`*RateLimiter` set via `Config.RateLimiter` denies every request, and an
+injected limiter is closed by `Processor.Close`, after which `Allow` returns
+false.
+
+**Solution:**
+```go
+// Raise the subject limit or widen the window
+cfg.EnableRateLimit = true
+cfg.RateLimitRate = 1000
+cfg.RateLimitWindow = time.Minute
+
+// If the global bucket is the binding constraint, raise it
+cfg.EnableGlobalRateLimit = true
+cfg.GlobalRateLimitRate = 20000 // default: 10x the subject rate, capped at 1000000
 ```
 
 ---
@@ -298,9 +511,18 @@ fmt.Println(claims.TeamID) // Now accessible
 
 ### Issue: Token too large
 
-**Symptoms:** Token exceeds size limit.
+**Symptoms:**
+```
+token too large: maximum 131072 characters allowed
+```
 
-**Cause:** Too many claims or large claim values.
+**Cause:** The total token string (header.payload.signature) exceeds the
+131072-character limit — too many claims or large claim values.
+
+A related large-payload failure is
+`invalid token: claims array exceeds decoded element limit`
+(`ErrClaimsArrayTooLarge`): the token fits within the size limit but a
+decoded array claim exceeds the 1000-element cap.
 
 **Solution:**
 ```go
@@ -335,9 +557,18 @@ claims.Extra = map[string]any{
 
 1. **Blacklist growing without cleanup**
 ```go
-// Enable auto cleanup
-cfg.Blacklist.EnableAutoCleanup = true
+// The built-in store always cleans up expired entries automatically
+// (EnableAutoCleanup is forced on for it; a custom Store manages its own
+// expiry). Tune the cleanup cadence and capacity instead:
 cfg.Blacklist.CleanupInterval = 5 * time.Minute
+cfg.Blacklist.MaxSize = 100000
+
+// Monitor: if MaxSize is saturated, still-active revocations get evicted
+stats := processor.BlacklistStats()
+if stats.Size >= stats.MaxSize {
+    log.Printf("blacklist at capacity: %d/%d, dropped=%d",
+        stats.Size, stats.MaxSize, stats.ActiveEvictions)
+}
 ```
 
 2. **Creating processor per request**

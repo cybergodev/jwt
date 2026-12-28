@@ -144,21 +144,34 @@ func (m *memoryStore) Add(tokenID string, expiresAt time.Time) error {
 		return ErrStoreClosed
 	}
 
+	// A re-revocation of an existing ID overwrites in place and needs no
+	// room: skip the eviction scan entirely — evicting then overwriting
+	// would drop unrelated entries and misreport still-active revocations
+	// via onActiveEviction. The peek is sound under globalMu alone: every
+	// mutator holds it, and Contains only reads.
+	sh := &m.shards[s]
+	sh.mu.Lock()
+	_, exists := sh.tokens[tokenID]
+	sh.mu.Unlock()
+
 	var dropped []tokenEntry
 	func() {
 		// defer Unlock keeps the store panic-safe: a panic in the work below
 		// releases the mutex instead of deadlocking every future operation.
 		defer m.globalMu.Unlock()
 
-		if m.totalCount() >= m.maxSize {
+		if !exists && m.totalCount() >= m.maxSize {
 			m.cleanupExpiredLocked()
 			if m.totalCount() >= m.maxSize {
 				// Evict at least one entry so a small maxSize still makes room.
 				// Matches the RateLimiter's eviction strategy (max(count, 1));
 				// without the floor, maxSize < 10 would evict zero and reject forever.
 				// count >= 1 over a non-empty store, so eviction always frees space —
-				// there is no "store full" rejection path after this point.
-				dropped = m.evictOldestLocked(max(m.maxSize/10, 1))
+				// there is no "store full" rejection path after this point. skipID
+				// keeps the incoming ID out of eviction and the active-eviction
+				// report as defense-in-depth: the existence peek above already
+				// routes re-revocations away from this branch.
+				dropped = m.evictOldestLocked(max(m.maxSize/10, 1), tokenID)
 			}
 		}
 
@@ -167,10 +180,11 @@ func (m *memoryStore) Add(tokenID string, expiresAt time.Time) error {
 		// revocation). Re-adding an existing ID (double revoke of one token)
 		// overwrites in place: the count only covers NEW keys so size stays
 		// exactly the total entry count, matching the former single-map len
-		// semantics.
-		sh := &m.shards[s]
+		// semantics. exists was captured under globalMu and no mutator can
+		// intervene before this insert (cleanupExpiredLocked in the !exists
+		// branch cannot touch an absent ID).
 		sh.mu.Lock()
-		if _, exists := sh.tokens[tokenID]; !exists {
+		if !exists {
 			m.size.Add(1)
 		}
 		sh.tokens[tokenID] = expiresAt
@@ -273,13 +287,16 @@ func (m *memoryStore) cleanupExpiredLocked() int {
 // evictOldestLocked removes the count entries with the earliest expiry
 // (globally, across shards) and returns those whose revocation was still
 // active (expiry after now) — the entries whose dropped coverage the caller
-// must report via onActiveEviction. Evicting a batch (rather than one at a
-// time) amortizes the O(n) scan: at capacity this makes room for ~10% of
-// maxSize inserts before the next scan, turning per-insert eviction from O(n)
-// into amortized O(log n). Called under globalMu, which already excludes all
-// other mutators, so the snapshot phase needs no shard locks; the delete
-// phase takes each victim's shard lock because Contains may run concurrently.
-func (m *memoryStore) evictOldestLocked(count int) []tokenEntry {
+// must report via onActiveEviction. skipID is never evicted and never
+// reported: the caller re-inserts it immediately (in-place overwrite), so
+// evicting it would only misreport a still-covered revocation as dropped.
+// Evicting a batch (rather than one at a time) amortizes the O(n) scan: at
+// capacity this makes room for ~10% of maxSize inserts before the next scan,
+// turning per-insert eviction from O(n) into amortized O(log n). Called under
+// globalMu, which already excludes all other mutators, so the snapshot phase
+// needs no shard locks; the delete phase takes each victim's shard lock
+// because Contains may run concurrently.
+func (m *memoryStore) evictOldestLocked(count int, skipID string) []tokenEntry {
 	tokensTotal := m.totalCount()
 	if tokensTotal == 0 || count <= 0 {
 		return nil
@@ -319,6 +336,9 @@ func (m *memoryStore) evictOldestLocked(count int) []tokenEntry {
 	var active []tokenEntry
 	for i := 0; i < count && i < len(entries); i++ {
 		e := entries[i]
+		if e.id == skipID {
+			continue
+		}
 		si := shardIndex(e.id)
 		sh := &m.shards[si]
 		sh.mu.Lock()

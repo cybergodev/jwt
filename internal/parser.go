@@ -32,10 +32,10 @@ var (
 	// the token is rejected instead of being adjudicated first-match (fast
 	// path) or last-wins (map decode).
 	errDuplicateAlgHeader = errors.New("duplicate alg header parameter")
-
-	// maxAlgEcho bounds algorithm-header values echoed into error strings.
-	maxAlgEcho = 64
 )
+
+// maxAlgEcho bounds algorithm-header values echoed into error strings.
+const maxAlgEcho = 64
 
 // errFastPathFallback signals that the fast path could not complete (mismatch,
 // unresolvable or insecure method, claims decode error) and the caller should
@@ -83,6 +83,7 @@ func ReleaseCore(c *Core) {
 	c.Valid = false
 	c.Alg = ""
 	c.Typ = ""
+	c.TypPresent = false
 	corePool.Put(c)
 }
 
@@ -150,9 +151,9 @@ func ParseWithClaims(tokenString string, claims any, keyFunc func(*Core) (any, e
 		return nil, err
 	}
 
-	alg, typ, fastSafe := DecodeHeaderAlg(part1)
+	alg, typ, typPresent, fastSafe := DecodeHeaderAlg(part1)
 	if alg != "" && fastSafe {
-		if core, err := parseFastPath(part1, part2, part3, tokenString, alg, typ, claims, keyFunc, expectedAlg); err != errFastPathFallback {
+		if core, err := parseFastPath(part1, part2, part3, tokenString, alg, typ, typPresent, claims, keyFunc, expectedAlg); err != errFastPathFallback {
 			return core, err
 		}
 	}
@@ -169,9 +170,9 @@ func ParseWithClaimsHMAC(tokenString string, claims any, hmacKey []byte, expecte
 		return nil, err
 	}
 
-	alg, typ, fastSafe := DecodeHeaderAlg(part1)
+	alg, typ, typPresent, fastSafe := DecodeHeaderAlg(part1)
 	if alg != "" && fastSafe {
-		if core, err := parseFastPathHMAC(part1, part2, part3, tokenString, alg, typ, claims, hmacKey, expectedAlg); err != errFastPathFallback {
+		if core, err := parseFastPathHMAC(part1, part2, part3, tokenString, alg, typ, typPresent, claims, hmacKey, expectedAlg); err != errFastPathFallback {
 			return core, err
 		}
 	}
@@ -179,7 +180,7 @@ func ParseWithClaimsHMAC(tokenString string, claims any, hmacKey []byte, expecte
 	return parseSlowPathHMAC(part1, part2, part3, tokenString, claims, hmacKey, expectedAlg)
 }
 
-func parseFastPath(part1, part2, part3, tokenString, alg, typ string, claims any, keyFunc func(*Core) (any, error), expectedAlg string) (*Core, error) {
+func parseFastPath(part1, part2, part3, tokenString, alg, typ string, typPresent bool, claims any, keyFunc func(*Core) (any, error), expectedAlg string) (*Core, error) {
 	method, err := resolveFastClaims(alg, expectedAlg, expectedAlg != "", part2, claims)
 	if err != nil {
 		// The fast alg scan may have misread a structurally-legal header;
@@ -189,6 +190,7 @@ func parseFastPath(part1, part2, part3, tokenString, alg, typ string, claims any
 
 	token := newPooledCore(tokenString, part3, alg, claims)
 	token.Typ = typ
+	token.TypPresent = typPresent
 
 	key, err := keyFunc(token)
 	if err != nil {
@@ -199,7 +201,7 @@ func parseFastPath(part1, part2, part3, tokenString, alg, typ string, claims any
 	return verifyAndReturn(token, part1, part2, part3, method, key)
 }
 
-func parseFastPathHMAC(part1, part2, part3, tokenString, alg, typ string, claims any, hmacKey []byte, expectedAlg string) (*Core, error) {
+func parseFastPathHMAC(part1, part2, part3, tokenString, alg, typ string, typPresent bool, claims any, hmacKey []byte, expectedAlg string) (*Core, error) {
 	// HMAC always enforces alg-match (ParseWithClaimsHMAC is the sole caller and
 	// always passes the configured method), so enforceAlg is hard-coded true.
 	method, err := resolveFastClaims(alg, expectedAlg, true, part2, claims)
@@ -210,6 +212,7 @@ func parseFastPathHMAC(part1, part2, part3, tokenString, alg, typ string, claims
 
 	token := newPooledCore(tokenString, part3, alg, claims)
 	token.Typ = typ
+	token.TypPresent = typPresent
 
 	return verifyAndReturnHMAC(token, part1, part2, part3, method, hmacKey)
 }
@@ -312,8 +315,11 @@ func decodeHeaderAndClaims(token *Core, part1, part2, expectedAlg string, enforc
 	token.Alg = algVal
 	// Cache typ for the Processor's optional gate. The map decode is
 	// last-wins; a non-string typ (or its absence) yields "" — the same
-	// reading DecodeHeaderAlg's fast walk produces.
+	// reading DecodeHeaderAlg's fast walk produces. TypPresent distinguishes
+	// a genuinely absent typ from a present-but-non-string one, which both
+	// flatten to "": the gate accepts absence and rejects presence.
 	token.Typ, _ = token.Header["typ"].(string)
+	_, token.TypPresent = token.Header["typ"]
 
 	if err := DecodeSegment(part2, token.Claims); err != nil {
 		return nil, fmt.Errorf("failed to decode claims: %w", err)
@@ -441,7 +447,8 @@ func isInsecureAlgorithm(alg string) bool {
 	// essentially every real token. A single map lookup lets the common case skip
 	// the case-insensitive scan below — profiling showed that scan alone was a
 	// notable validate-path cost, because a valid alg like "HS256" misses the
-	// insecureAlgorithms map and then runs equalFoldASCII against all 10 entries.
+	// insecureAlgorithms map and then runs equalFoldASCII against the
+	// 9 non-empty entries.
 	// No insecure algorithm is ever registered, so this short-circuit cannot
 	// weaken the check.
 	if _, ok := globalMethods[alg]; ok {

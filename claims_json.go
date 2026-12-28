@@ -80,6 +80,139 @@ func jsonArrayOverLimit(v []byte) bool {
 	return countJSONArrayElements(v) > maxDecodedArrayItems
 }
 
+// jsonDeepOverLimit reports whether the JSON value v carries more than
+// maxDecodedArrayItems string tokens across ALL nesting levels (map keys
+// included — the fallback materializes each as a key or a copied string).
+// It guards the extra-map values the fast scanner declines: the encoding/json
+// fallback materializes nested containers into []any / map[string]any, so a
+// declined shape must obey the same decode cap as accepted ones. The
+// quote-pair estimate gates the exact walk exactly like jsonArrayOverLimit:
+// it can only overshoot, so values within the cap never pay the walk, and an
+// over-cap estimate is decided by the exact deep count, so the limit cannot
+// false-positive on escaped-quote-dense but small inputs.
+func jsonDeepOverLimit(v []byte) bool {
+	if bytes.Count(v, []byte{'"'})/2 <= maxDecodedArrayItems {
+		return false
+	}
+	return countJSONStringsDeep(v) > maxDecodedArrayItems
+}
+
+// countJSONStringsDeep returns the exact number of JSON string tokens in v at
+// every nesting level, or 0 when v cannot be fully verified (callers treat 0
+// as "unknown" and skip the limit — the encoding/json fallback then owns any
+// error). Escaped quotes inside strings are consumed by scanJSONString and
+// therefore never inflate the count.
+func countJSONStringsDeep(v []byte) int {
+	count, _, ok := countJSONStringsValue(v, skipJSONSpace(v, 0), 0)
+	if !ok {
+		return 0
+	}
+	return count
+}
+
+// countJSONStringsValue counts the string tokens of the JSON value starting at
+// data[i] and returns the index just past it. Mirrors scanJSONValue's grammar
+// walk (same strictness, same depth bound); any unverifiable input reports
+// ok=false.
+func countJSONStringsValue(data []byte, i, depth int) (count, end int, ok bool) {
+	if depth > maxJSONDepth {
+		return 0, 0, false
+	}
+	if i >= len(data) {
+		return 0, 0, false
+	}
+	switch c := data[i]; {
+	case c == '"':
+		e, err := scanJSONString(data, i)
+		if err != nil {
+			return 0, 0, false
+		}
+		return 1, e, true
+	case c == '{':
+		i = skipJSONSpace(data, i+1)
+		if i >= len(data) {
+			return 0, 0, false
+		}
+		if data[i] == '}' {
+			return 0, i + 1, true
+		}
+		total := 0
+		for {
+			if i >= len(data) || data[i] != '"' {
+				return 0, 0, false
+			}
+			e, err := scanJSONString(data, i)
+			if err != nil {
+				return 0, 0, false
+			}
+			total++ // the key is a string token too
+			i = skipJSONSpace(data, e)
+			if i >= len(data) || data[i] != ':' {
+				return 0, 0, false
+			}
+			i = skipJSONSpace(data, i+1)
+			sub, e2, ok2 := countJSONStringsValue(data, i, depth+1)
+			if !ok2 {
+				return 0, 0, false
+			}
+			total += sub
+			i = skipJSONSpace(data, e2)
+			if i >= len(data) {
+				return 0, 0, false
+			}
+			switch data[i] {
+			case ',':
+				i = skipJSONSpace(data, i+1)
+			case '}':
+				return total, i + 1, true
+			default:
+				return 0, 0, false
+			}
+		}
+	case c == '[':
+		i = skipJSONSpace(data, i+1)
+		if i >= len(data) {
+			return 0, 0, false
+		}
+		if data[i] == ']' {
+			return 0, i + 1, true
+		}
+		total := 0
+		for {
+			sub, e2, ok2 := countJSONStringsValue(data, i, depth+1)
+			if !ok2 {
+				return 0, 0, false
+			}
+			total += sub
+			i = skipJSONSpace(data, e2)
+			if i >= len(data) {
+				return 0, 0, false
+			}
+			switch data[i] {
+			case ',':
+				i = skipJSONSpace(data, i+1)
+			case ']':
+				return total, i + 1, true
+			default:
+				return 0, 0, false
+			}
+		}
+	case c == 't' || c == 'f' || c == 'n':
+		e, _, err := scanJSONBoolOrNull(data, i)
+		if err != nil {
+			return 0, 0, false
+		}
+		return 0, e, true
+	case c == '-' || (c >= '0' && c <= '9'):
+		e, err := scanJSONNumber(data, i)
+		if err != nil {
+			return 0, 0, false
+		}
+		return 0, e, true
+	}
+	return 0, 0, false
+}
+
 // countJSONArrayElements returns the exact number of top-level elements in
 // the JSON array v, or 0 when the structure cannot be fully verified
 // (callers treat 0 as "unknown" and skip the limit — the encoding/json
@@ -216,17 +349,26 @@ func (c *Claims) AppendJSON(dst []byte) ([]byte, error) {
 
 	// exp/nbf/iat have no omitempty: encoding/json always emits them (as
 	// null for the zero time), so the wire format stays unchanged. exp is
-	// therefore always present, and everything after it takes a comma.
+	// therefore always present, and everything after it takes a comma. A
+	// non-zero out-of-range date is a marshal error, not a silent null (see
+	// appendNumericDate).
+	var dateErr error
 	if !first {
 		dst = append(dst, ',')
 	}
 	first = false
 	dst = append(dst, `"exp":`...)
-	dst = appendNumericDate(dst, c.ExpiresAt)
+	if dst, dateErr = appendNumericDate(dst, c.ExpiresAt); dateErr != nil {
+		return dst, dateErr
+	}
 	dst = append(dst, `,"nbf":`...)
-	dst = appendNumericDate(dst, c.NotBefore)
+	if dst, dateErr = appendNumericDate(dst, c.NotBefore); dateErr != nil {
+		return dst, dateErr
+	}
 	dst = append(dst, `,"iat":`...)
-	dst = appendNumericDate(dst, c.IssuedAt)
+	if dst, dateErr = appendNumericDate(dst, c.IssuedAt); dateErr != nil {
+		return dst, dateErr
+	}
 
 	str("jti", c.ID)
 	str("token_type", c.TokenType)
@@ -412,17 +554,22 @@ func appendJSONString(dst []byte, s string) []byte {
 }
 
 // appendNumericDate appends d's JSON form: the Unix timestamp for in-range
-// values, null for the zero time and out-of-range values — the same rules as
-// NumericDate.MarshalJSON, without that method's heap-returned buffer.
-func appendNumericDate(dst []byte, d NumericDate) []byte {
+// values, null for the zero time (a legitimately absent exp/nbf/iat — the
+// struct tags carry no omitempty), and an ERROR for a non-zero out-of-range
+// value (pre-1970 or beyond year 9999). The error is deliberate: null would
+// decode back to the zero time, silently turning a timestamped claim into an
+// absent one — for exp that means a token the library reported as created is
+// a credential that never expires. Failing the marshal keeps the round-trip
+// guarantee and fails closed on the creation paths.
+func appendNumericDate(dst []byte, d NumericDate) ([]byte, error) {
 	if d.IsZero() {
-		return append(dst, `null`...)
+		return append(dst, `null`...), nil
 	}
 	unix := d.Unix()
 	if unix < 0 || unix > maxValidTimestamp {
-		return append(dst, `null`...)
+		return dst, fmt.Errorf("numeric date out of representable range: %d", unix)
 	}
-	return strconv.AppendInt(dst, unix, 10)
+	return strconv.AppendInt(dst, unix, 10), nil
 }
 
 // claimKeyBufSize is the length of the longest Claims JSON key
@@ -735,6 +882,15 @@ func fastStringArray(v []byte) ([]string, error) {
 	if jsonArrayOverLimit(v) {
 		return nil, fmt.Errorf("%w: limit %d", ErrClaimsArrayTooLarge, maxDecodedArrayItems)
 	}
+	// First-element shape check before the sized allocations below: a
+	// declined array (nested container, numbers, nulls — shapes whose
+	// materialization the fallback owns) declines at its first non-string
+	// element, so it must not pay the slab/items allocation first. The
+	// element loop below re-validates in full.
+	i := skipJSONSpace(v, 1)
+	if i >= len(v) || (v[i] != '"' && v[i] != ']') {
+		return nil, errClaimsJSONFallback
+	}
 	// Pre-size from the quote count: every element this path accepts is an
 	// unescaped string with exactly two quotes, so quotes/2 is exact for
 	// accepted input. Escaped quotes inflate the estimate (such arrays are
@@ -747,8 +903,7 @@ func fastStringArray(v []byte) ([]string, error) {
 	// content (minus quotes, commas, whitespace) is strictly less than len(v),
 	// so a full-length cap never regrows.
 	slab := make([]byte, 0, len(v))
-	i := skipJSONSpace(v, 1)
-	if i < len(v) && v[i] == ']' {
+	if v[i] == ']' {
 		return items, nil // empty array, non-nil like encoding/json's
 	}
 	for {
@@ -791,7 +946,11 @@ func fastStringArray(v []byte) ([]string, error) {
 // of strings, float64 numbers, bools, and null. It decodes into an existing
 // non-nil map (duplicate "extra" keys merge, matching encoding/json). Any
 // other value shape — nested objects, mixed arrays, escaped strings or keys,
-// non-ASCII — is declined to the payload-wide fallback.
+// non-ASCII — is declined to the payload-wide fallback. Exception: a declined
+// value whose decoded form would carry more than maxDecodedArrayItems string
+// tokens (counted through nesting — a nested container the fallback would
+// materialize wholesale) is hard-rejected with ErrClaimsArrayTooLarge, the
+// same way the flat arrays are.
 //
 // Keys and plain-string values are copied into one slab (see slabString)
 // instead of one allocation per string.
@@ -857,9 +1016,15 @@ func setExtraMap(dst *map[string]any, v []byte) error {
 			}
 			items, ferr := fastStringArray(v[i:end])
 			if ferr != nil {
-				// fallback sentinel or hard too-large rejection — the element
-				// cap is enforced inside fastStringArray for every shape, so
-				// declined shapes cannot reach the fallback unbounded
+				if errors.Is(ferr, ErrClaimsArrayTooLarge) {
+					return ferr // hard too-large rejection from the flat scan
+				}
+				// Declined shape (e.g. a nested container): the encoding/json
+				// fallback would materialize it into []any unbounded, so the
+				// element cap applies here too — counted through nesting.
+				if jsonDeepOverLimit(v[i:end]) {
+					return fmt.Errorf("%w: limit %d", ErrClaimsArrayTooLarge, maxDecodedArrayItems)
+				}
 				return ferr
 			}
 			// encoding/json decodes arrays into any as []any; build that
@@ -892,6 +1057,19 @@ func setExtraMap(dst *map[string]any, v []byte) error {
 			}
 			val = f
 			i = end
+		case c == '{':
+			// Nested object value: encoding/json owns the decode (setExtraMap
+			// only handles flat key/value shapes), but the fallback would
+			// materialize it into map[string]any unbounded — apply the same
+			// decode cap first.
+			end, serr := scanJSONValue(v, i, 0)
+			if serr != nil {
+				return errClaimsJSONFallback
+			}
+			if jsonDeepOverLimit(v[i:end]) {
+				return fmt.Errorf("%w: limit %d", ErrClaimsArrayTooLarge, maxDecodedArrayItems)
+			}
+			return errClaimsJSONFallback
 		default:
 			return errClaimsJSONFallback
 		}

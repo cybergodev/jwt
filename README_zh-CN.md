@@ -356,7 +356,7 @@ cfg.RateLimitRate = 100            // 每个窗口最大请求数（默认：100
 cfg.RateLimitWindow = time.Minute  // 每用户速率限制窗口（默认：1 * time.Minute）
 cfg.RateLimiter = nil              // 可选：自定义 RateLimitProvider 实现
 cfg.EnableGlobalRateLimit = false  // 处理器级全局限流桶（默认：false）
-cfg.GlobalRateLimitRate = 1000     // 默认：RateLimitRate 的 10 倍
+cfg.GlobalRateLimitRate = 1000     // 默认：RateLimitRate 的 10 倍（上限 1000000）
 cfg.GlobalRateLimitWindow = time.Minute
 
 // === 时钟提供器（可选，用于测试）===
@@ -377,7 +377,7 @@ defer processor.Close()
 |--------|--------|--------|------|
 | `RequireExpiration` | `false` | `true` | 缺少 `exp` 的令牌永不过期（RFC 8725 §3.1） |
 | `RejectRefreshAsAccess` | `false` | `true` | 否则 7 天有效期的刷新令牌可通过 `Parse` 当作访问凭据使用 |
-| `RejectTypMismatch` | `false` | `true`（单一格式应用） | 拒绝 typ 头存在但不是 `JWT` 的令牌（RFC 8725 §3.11）；无 typ 头的令牌仍被接受 |
+| `RejectTypMismatch` | `false` | `true`（单一格式应用） | 拒绝 typ 头存在但不是 `JWT` 的令牌（RFC 8725 §3.11）——存在但非字符串或空字符串的 typ 视为存在；无 typ 头的令牌仍被接受 |
 | `EnableRateLimit` | `false` | `true` | 每主体限流的 key 依次取 Subject → UserID → Username |
 | `EnableGlobalRateLimit` | `false` | `true` | 处理器级兜底桶，防主体轮换绕过；同时覆盖无限流 key 的自定义 claims 类型 |
 
@@ -516,7 +516,7 @@ func protectedHandler(processor *jwt.Processor) http.HandlerFunc {
 ## 安全特性
 
 ### 输入验证
-- **密钥要求**：HS256/HS384/HS512 分别最少 32/48/64 字节（RFC 7518 §3.0.2），带熵验证
+- **密钥要求**：HS256/HS384/HS512 分别最少 32/48/64 字节（RFC 7518 §3.2），带熵验证
 - **声明验证**：字符串长度限制、数组大小限制、控制字符过滤
 - **模式检测**：阻止可疑模式（XSS、SQL 注入、路径遍历）
 - **大小限制**：每个字符串字段最多 256 字节，每个数组 100 项（创建时），Extra 最多 50 个键
@@ -588,7 +588,7 @@ if err != nil {
 | `ErrRefreshRotationFailed` | 启用旋转但撤销旧刷新令牌失败 |
 | `ErrBlacklistTTLCapped` | 令牌已加入黑名单,但其剩余有效期超过条目 TTL 上限(30 天)或没有 exp;条目已写入,条目过期后该令牌将重新变为可接受 |
 | `ErrExpirationRequired` | 设置 `RequireExpiration` 但令牌缺少 exp |
-| `ErrTypHeaderMismatch` | 设置 `RejectTypMismatch` 时,令牌 typ 头存在但不是 `JWT`(缺少 typ 头的令牌仍被接受) |
+| `ErrTypHeaderMismatch` | 设置 `RejectTypMismatch` 时,令牌 typ 头存在但不是 `JWT`(非字符串与空字符串 typ 视为存在;缺少 typ 头的令牌仍被接受) |
 | `ErrInvalidClaims` | 声明验证失败 |
 | `ErrRateLimitExceeded` | 超过速率限制 |
 | `ErrBlacklistNotConfigured` | 黑名单未配置 |

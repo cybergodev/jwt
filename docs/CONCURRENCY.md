@@ -10,6 +10,7 @@ This guide covers thread safety, concurrent patterns, and best practices for usi
 - [Memory Model](#memory-model)
 - [Common Pitfalls](#common-pitfalls)
 - [Testing Concurrent Code](#testing-concurrent-code)
+- [Concurrency Checklist](#concurrency-checklist)
 
 ---
 
@@ -45,7 +46,7 @@ go func() {
 | Component | Thread-Safe | Notes |
 |-----------|-------------|-------|
 | `Processor` | ✅ Yes | All methods are concurrent-safe |
-| `Claims` | ⚠️ Caution | Safe for read, not for concurrent writes |
+| `Claims` | ⚠️ Caution | Not safe for concurrent writes, nor for reads racing a write |
 | `Config` | ❌ No | Configure before creating Processor |
 | `BlacklistStore` | ✅ Yes | Built-in implementations are thread-safe |
 | `RateLimiter` | ✅ Yes | Built-in implementation is thread-safe |
@@ -57,8 +58,9 @@ type Processor struct {
     // These fields are protected by atomic operations or mutexes:
     closed           atomic.Bool       // Atomic flag (CAS'd by Close())
     mu               sync.RWMutex      // Read-locked per operation; write-locked by Close()
-    blacklistManager *internal.Manager // Thread-safe via its store; the built-in memoryStore holds a sync.RWMutex
+    blacklistManager *internal.Manager // Thread-safe via its store; the built-in memoryStore is sharded (16 shards, each a sync.RWMutex) with a global mutex serializing mutations
     rateLimiter      RateLimitProvider // Interface requires thread-safety
+    globalRateLimiter *RateLimiter     // Processor-wide bucket (EnableGlobalRateLimit); built in New, closed by Close
 
     // These are read-only after creation:
     secretKey             []byte         // Immutable after New() (zeroed on Close)
@@ -72,6 +74,7 @@ type Processor struct {
     audience              string         // Immutable after New()
     requireExpiration     bool           // Immutable after New()
     rejectRefreshAsAccess bool           // Immutable after New()
+    rejectTypMismatch     bool           // Immutable after New()
     rotateRefreshTokens   bool           // Immutable after New()
     clockSkew             time.Duration  // Immutable after New()
     clock                 ClockProvider  // Immutable after New()
@@ -247,9 +250,10 @@ func (r *TokenRefresher) GetToken(userID string) (string, error) {
 
 The library uses these synchronization primitives:
 
-1. **sync.Pool**: Object pooling for buffers and structs
-2. **sync.RWMutex**: Blacklist store operations (built-in `memoryStore`, unexported)
-3. **atomic.Bool**: Processor closed state
+1. **sync.Pool**: Object pooling for buffers and structs (signing/encoding/parsing buffers, `Claims`, pooled HMAC hashers, parser cores)
+2. **sync.RWMutex**: One on `Processor` itself — every operation holds the read lock for its duration and `Close()` takes the write lock (see [Memory Model](#memory-model)); the built-in blacklist `memoryStore` adds 16 per-shard `RWMutex`es plus a global mutex serializing mutations
+3. **sync.Mutex**: Per-shard locks in the rate limiter (16 shards) plus a `globalMu` serializing its capacity-critical sections (at-capacity inserts, eviction scans, `Reset`, `Close`)
+4. **atomic.Bool / atomic.Int32 / atomic.Int64 / atomic.Pointer**: Closed flags (Processor, rate limiter, memory store), bucket/size counters, the cumulative dropped-active-evictions counter, and the CSPRNG chunk buffer
 
 ### Claims Synchronization
 
@@ -525,7 +529,10 @@ func TestConcurrentTokenOperations(t *testing.T) {
 ### Benchmarking Concurrency
 
 ```go
-func BenchmarkConcurrentValidation(b *testing.B) {
+// Name it distinctly from the repository's built-in
+// BenchmarkConcurrentTokenValidation (benchmark_test.go) to avoid collisions
+// if you add it to the package's own tests.
+func BenchmarkMyConcurrentValidation(b *testing.B) {
     cfg := jwt.DefaultConfig()
     cfg.SecretKey = "Kx9#mP2$vL8@nQ5!wR7&tY3^uI6*oE4%aS1+dF0-gH9~"
     processor, err := jwt.New(cfg)
@@ -535,7 +542,10 @@ func BenchmarkConcurrentValidation(b *testing.B) {
     defer processor.Close()
 
     claims := &jwt.Claims{UserID: "user123"}
-    token, _ := processor.Create(claims)
+    token, err := processor.Create(claims)
+    if err != nil {
+        b.Fatal(err)
+    }
 
     b.ResetTimer()
     b.RunParallel(func(pb *testing.PB) {

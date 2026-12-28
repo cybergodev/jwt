@@ -192,6 +192,7 @@ func (h *Handler) logout(w http.ResponseWriter, r *http.Request) {
 package main
 
 import (
+    "log"
     "strings"
 
     "github.com/gin-gonic/gin"
@@ -201,7 +202,10 @@ import (
 func main() {
     cfg := jwt.DefaultConfig()
     cfg.SecretKey = "Kx9#mP2$vL8@nQ5!wR7&tY3^uI6*oE4%aS1+dF0-gH9~"
-    processor, _ := jwt.New(cfg)
+    processor, err := jwt.New(cfg)
+    if err != nil {
+        log.Fatal(err)
+    }
     defer processor.Close()
 
     r := gin.Default()
@@ -301,8 +305,16 @@ func loginHandler(processor *jwt.Processor) gin.HandlerFunc {
             Role:     getUserRole(req.Username),
         }
 
-        accessToken, _ := processor.Create(claims)
-        refreshToken, _ := processor.CreateRefresh(claims)
+        accessToken, err := processor.Create(claims)
+        if err != nil {
+            c.JSON(500, gin.H{"error": "Failed to issue token"})
+            return
+        }
+        refreshToken, err := processor.CreateRefresh(claims)
+        if err != nil {
+            c.JSON(500, gin.H{"error": "Failed to issue refresh token"})
+            return
+        }
 
         c.JSON(200, gin.H{
             "access_token":  accessToken,
@@ -350,6 +362,7 @@ func listUsersHandler(c *gin.Context) {
 package main
 
 import (
+    "log"
     "strings"
 
     "github.com/labstack/echo/v4"
@@ -360,7 +373,10 @@ import (
 func main() {
     cfg := jwt.DefaultConfig()
     cfg.SecretKey = "Kx9#mP2$vL8@nQ5!wR7&tY3^uI6*oE4%aS1+dF0-gH9~"
-    processor, _ := jwt.New(cfg)
+    processor, err := jwt.New(cfg)
+    if err != nil {
+        log.Fatal(err)
+    }
     defer processor.Close()
 
     e := echo.New()
@@ -426,8 +442,14 @@ func loginHandler(processor *jwt.Processor) echo.HandlerFunc {
             Username: req.Username,
         }
 
-        accessToken, _ := processor.Create(claims)
-        refreshToken, _ := processor.CreateRefresh(claims)
+        accessToken, err := processor.Create(claims)
+        if err != nil {
+            return echo.NewHTTPError(500, "Failed to issue token")
+        }
+        refreshToken, err := processor.CreateRefresh(claims)
+        if err != nil {
+            return echo.NewHTTPError(500, "Failed to issue refresh token")
+        }
 
         return c.JSON(200, map[string]interface{}{
             "access_token":  accessToken,
@@ -507,7 +529,10 @@ const claimsKey contextKey = "claims"
 func main() {
     cfg := jwt.DefaultConfig()
     cfg.SecretKey = "Kx9#mP2$vL8@nQ5!wR7&tY3^uI6*oE4%aS1+dF0-gH9~"
-    processor, _ := jwt.New(cfg)
+    processor, err := jwt.New(cfg)
+    if err != nil {
+        log.Fatal(err)
+    }
     defer processor.Close()
 
     r := chi.NewRouter()
@@ -681,7 +706,10 @@ type server struct {
 func main() {
     cfg := jwt.DefaultConfig()
     cfg.SecretKey = "Kx9#mP2$vL8@nQ5!wR7&tY3^uI6*oE4%aS1+dF0-gH9~"
-    processor, _ := jwt.New(cfg)
+    processor, err := jwt.New(cfg)
+    if err != nil {
+        log.Fatal(err)
+    }
     defer processor.Close()
 
     lis, _ := net.Listen("tcp", ":50051")
@@ -698,7 +726,8 @@ func main() {
 
 func AuthInterceptor(processor *jwt.Processor) grpc.UnaryServerInterceptor {
     return func(ctx context.Context, req interface{}, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (interface{}, error) {
-        // Skip auth for certain methods
+        // Skip auth for certain methods. FullMethod is "/<proto package>.<Service>/<RPC>"
+        // and derives from the .proto package declaration, not the Go import alias.
         if info.FullMethod == "/pb.UserService/Login" {
             return handler(ctx, req)
         }
@@ -763,7 +792,10 @@ const claimsKey contextKey = "claims"
 func main() {
     cfg := jwt.DefaultConfig()
     cfg.SecretKey = "Kx9#mP2$vL8@nQ5!wR7&tY3^uI6*oE4%aS1+dF0-gH9~"
-    processor, _ := jwt.New(cfg)
+    processor, err := jwt.New(cfg)
+    if err != nil {
+        log.Fatal(err)
+    }
     defer processor.Close()
 
     // Schema definition
@@ -858,7 +890,10 @@ type WSClient struct {
 func main() {
     cfg := jwt.DefaultConfig()
     cfg.SecretKey = "Kx9#mP2$vL8@nQ5!wR7&tY3^uI6*oE4%aS1+dF0-gH9~"
-    processor, _ := jwt.New(cfg)
+    processor, err := jwt.New(cfg)
+    if err != nil {
+        log.Fatal(err)
+    }
     defer processor.Close()
 
     http.HandleFunc("/ws", wsHandler(processor))

@@ -10,22 +10,28 @@ This guide covers performance characteristics, optimization techniques, and benc
 - [Optimization Techniques](#optimization-techniques)
 - [Profiling](#profiling)
 - [Best Practices](#best-practices)
+- [Performance Anti-Patterns](#performance-anti-patterns)
+- [Performance Tuning Checklist](#performance-tuning-checklist)
 
 ---
 
 ## Performance Characteristics
 
-### Benchmark Results (Go 1.27, Intel Ultra 9 185H)
+### Benchmark Results (Intel Ultra 9 185H)
 
 Representative figures (laptop CPUs vary ~15-20% run-to-run from thermal
 throttling; allocations are deterministic). HMAC-SHA256 (HS256), minimal claims.
-Measured via interleaved paired benchmark runs to cancel thermal drift.
+Measured via interleaved paired benchmark runs to cancel thermal drift; the
+runs used a Go 1.27 toolchain, while `go.mod` declares `go 1.25`. Figures are
+taken from the paired-run artifacts archived under `bench/`; individual rows
+may originate from different build rounds, so treat each row as
+representative rather than additive.
 
 | Operation | Time | Memory | Allocations |
 |-----------|------|--------|-------------|
 | Token Creation | ~0.9µs | ~417 B | 2 allocs |
 | Token Validation | ~1.3µs | ~96 B | 1 alloc |
-| Create + Validate | ~2.2µs | ~513 B | 3 allocs |
+| Create + Validate | ~2.2µs | ~516 B | 3 allocs |
 | Concurrent Creation | ~390ns | ~423 B | 2 allocs |
 | Concurrent Validation | ~290ns | ~97 B | 1 alloc |
 | Blacklist Validation | ~1.3µs | ~96 B | 1 alloc |
@@ -68,12 +74,13 @@ go test -bench=. -benchmem ./...
 # Run specific benchmarks
 go test -bench=BenchmarkTokenCreation -benchmem ./...
 
-# Run with CPU profiling
-go test -bench=. -cpuprofile=cpu.out ./...
+# Run with CPU profiling (profile flags require a single package — all
+# benchmarks live in the root package, so run against `.`)
+go test -bench=. -cpuprofile=cpu.out .
 go tool pprof cpu.out
 
 # Run with memory profiling
-go test -bench=. -memprofile=mem.out ./...
+go test -bench=. -memprofile=mem.out .
 go tool pprof mem.out
 
 # Race detection + benchmarks
@@ -101,7 +108,10 @@ go test -race -bench=. -benchmem ./...
 func BenchmarkMyUseCase(b *testing.B) {
     cfg := jwt.DefaultConfig()
     cfg.SecretKey = "Kx9#mP2$vL8@nQ5!wR7&tY3^uI6*oE4%aS1+dF0-gH9~"
-    processor, _ := jwt.New(cfg)
+    processor, err := jwt.New(cfg)
+    if err != nil {
+        b.Fatal(err)
+    }
     defer processor.Close()
 
     claims := &jwt.Claims{
@@ -160,11 +170,12 @@ optimizations:
 
 1. **SIMD token split**: `fastSplit3` uses `strings.IndexByte` (vectorized on
    amd64/arm64) instead of a byte-by-byte loop to find the two `.` separators —
-   ~2.3x faster in isolation.
+   ~2.3x faster in isolation (historical micro-benchmark; the `bench/`
+   artifacts hold the current end-to-end figures).
 2. **Insecure-algorithm fast path**: `isInsecureAlgorithm` short-circuits on the
    read-only method registry (`globalMethods`), so the common case — a valid
-   standard algorithm — returns in one O(1) lookup instead of a 10-entry
-   case-insensitive scan on every validation.
+   standard algorithm — returns in one O(1) lookup instead of a case-insensitive
+   scan over the nine non-empty entries of the insecure-algorithm table.
 3. **Specialized claims decoder** (`claims_json.go`): a strict, allocation-light
    JSON scanner fills the known `Claims` fields directly, replacing
    `encoding/json`'s reflection decode on the payload hot path. Any input the
@@ -172,12 +183,14 @@ optimizations:
    garbage, ... — falls back to `encoding/json`, which owns the authoritative
    decoded values and error messages (pinned by differential tests and fuzzing).
    Decoded strings pack into one shared slab, leaving **one allocation per
-   validated token** (the slab itself; 11 → 1 allocs/op over the life of these
-   optimizations).
+   validated token** (the slab itself; 11 → 1 allocs/op across the historical
+   optimization rounds that produced these fast paths).
 4. **Allocation-free header walk**: the `alg` header is extracted by a
    structure-aware scanner that validates values by bounds without
    materializing them, so parsing a standard escape-free header allocates
-   nothing (validation 3 → 1 allocs/op; −13% validation latency).
+   nothing (historical micro-measurement: validation 3 → 1 allocs/op,
+   −13% validation latency; the table above shows the current end-to-end
+   figures).
 5. **SIMD injection screening** (create path): the extra-map newline check and
    per-byte claim screening use `strings.IndexByte` and a merged flag table,
    replacing `strings.ContainsAny`'s rune-by-rune UTF-8 decode.
@@ -208,7 +221,11 @@ var processor *jwt.Processor
 func init() {
     cfg := jwt.DefaultConfig()
     cfg.SecretKey = os.Getenv("JWT_SECRET")
-    processor, _ = jwt.New(cfg)
+    p, err := jwt.New(cfg)
+    if err != nil {
+        log.Fatal(err) // the service cannot start without a valid key
+    }
+    processor = p
 }
 
 // BAD: Creating processor per request

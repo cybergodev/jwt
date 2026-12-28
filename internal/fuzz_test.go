@@ -66,11 +66,16 @@ func FuzzScanTopLevelAlg(f *testing.F) {
 		`{"aalg":"HS256","alg":"HS384"}`,
 		`{"alg":123}`,
 		`{"alg":"HS256"} `,
+		`{"typ":123,"alg":"HS256"}`,
+		`{"typ":null,"alg":"HS256"}`,
+		`{"typ":"","alg":"HS256"}`,
+		`{"typ":"JWT","typ":123,"alg":"HS256"}`,
+		`{"typ":123,"typ":"JWT","alg":"HS256"}`,
 	} {
 		f.Add(s)
 	}
 	f.Fuzz(func(t *testing.T, data string) {
-		alg, typ, dup, ok := scanTopLevelAlg([]byte(data)) // must not panic
+		alg, typ, typFound, dup, ok := scanTopLevelAlg([]byte(data)) // must not panic
 		if !ok || dup {
 			return
 		}
@@ -98,6 +103,15 @@ func FuzzScanTopLevelAlg(f *testing.F) {
 		}
 		if gotTyp != wantTyp {
 			t.Fatalf("scanTopLevelAlg(%q) typ = %q, encoding/json map typ = %q", data, gotTyp, wantTyp)
+		}
+		// Presence must match the map decode's key existence exactly — the
+		// Processor's typ gate (RejectTypMismatch) keys off it: a fast/slow
+		// disagreement would make the gate accept on one path and reject on
+		// the other. Key existence (not non-nil value) is the test: a JSON
+		// null typ still puts the key in the map.
+		_, typInMap := m["typ"]
+		if typFound != typInMap {
+			t.Fatalf("scanTopLevelAlg(%q) typFound = %v, encoding/json map has typ key = %v", data, typFound, typInMap)
 		}
 	})
 }

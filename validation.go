@@ -247,8 +247,8 @@ var dangerousPatterns = []string{
 // whose first character matches (case-insensitive). This enables O(1) filtering:
 // for each position in the input, only patterns whose first byte matches the
 // current character are checked. For typical alphanumeric JWT claims, almost
-// every position has zero candidate patterns, reducing work from O(n*39) to
-// near O(n).
+// every position has zero candidate patterns, reducing work from
+// O(n·len(dangerousPatterns)) to near O(n).
 var patternMask [256]uint64
 
 // Bit flags stored in claimByteFlags.

@@ -60,15 +60,18 @@ var (
 	// RequireExpiration is enabled. Such tokens would otherwise never expire.
 	ErrExpirationRequired = errors.New("token missing expiration claim")
 	// ErrTypHeaderMismatch indicates that the token's typ header parameter is
-	// present but not "JWT" while Config.RejectTypMismatch is enabled. Tokens
-	// without a typ header are accepted; see the field's documentation.
+	// present but not "JWT" while Config.RejectTypMismatch is enabled. A
+	// present-but-non-string or present-but-empty typ counts as present.
+	// Tokens without a typ header are accepted; see the field's
+	// documentation.
 	ErrTypHeaderMismatch = errors.New("token typ header does not match JWT")
 
 	// ErrInvalidClaims indicates that the claims failed validation (missing required fields, injection patterns, etc.).
 	ErrInvalidClaims = errors.New("invalid claims")
 	// ErrClaimsArrayTooLarge indicates that a decoded claims array field
-	// (aud, permissions, scopes, extra values) exceeded the 1000-element decode
-	// cap — a pre-verification DoS guard against quote-dense payloads. The
+	// (aud, permissions, scopes, extra values — nested containers inside an
+	// extra value included) exceeded the 1000-element decode cap — a
+	// pre-verification DoS guard against quote-dense payloads. The
 	// rejection is authoritative on both decode paths: the token is rejected
 	// outright, no fallback decode runs. Reachable via errors.Is from
 	// Parse/ParseInto/Refresh/RefreshInto and ParseUnverified. Aliased to the

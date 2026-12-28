@@ -24,4 +24,11 @@ type Core struct {
 	// non-string). Same set-by-both-paths contract as Alg; ReleaseCore clears
 	// it so pooled reuse cannot leak a stale value.
 	Typ string
+	// TypPresent reports whether the header carried a top-level typ parameter
+	// at all, including a present-but-non-string one (which Typ maps to "").
+	// The Processor's optional typ gate distinguishes "absent" (accepted) from
+	// "present but not exactly JWT" (rejected, RFC 8725 §3.11), so presence
+	// must survive the string flattening. Set by both parse paths; cleared by
+	// ReleaseCore like Typ.
+	TypPresent bool
 }

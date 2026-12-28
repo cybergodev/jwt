@@ -114,8 +114,8 @@ func TestDecodeHeaderAlgBufferPaths(t *testing.T) {
 
 	// Typical header: decodes to 27 bytes — well within the stack buffer.
 	typical := encode(`{"alg":"HS256","typ":"JWT"}`)
-	if got, typ, safe := DecodeHeaderAlg(typical); got != "HS256" || typ != "JWT" || !safe {
-		t.Errorf("DecodeHeaderAlg(typical) = (%q, %q), safe=%v, want (%q, %q) + safe", got, typ, safe, "HS256", "JWT")
+	if got, typ, present, safe := DecodeHeaderAlg(typical); got != "HS256" || typ != "JWT" || !present || !safe {
+		t.Errorf("DecodeHeaderAlg(typical) = (%q, %q, %v), safe=%v, want (%q, %q, true) + safe", got, typ, present, safe, "HS256", "JWT")
 	}
 
 	// Oversized-but-legal header: decoded size beyond headerStackBuf must
@@ -139,20 +139,20 @@ func TestDecodeHeaderAlgBufferPaths(t *testing.T) {
 		case "alg last":
 			want = "PS512"
 		}
-		got, typ, safe := DecodeHeaderAlg(encode(header))
-		if got != want || typ != wantTyp || safe != wantSafe {
-			t.Errorf("DecodeHeaderAlg(%s) = (%q, %q), safe=%v, want (%q, %q) + safe=%v", name, got, typ, safe, want, wantTyp, wantSafe)
+		got, typ, present, safe := DecodeHeaderAlg(encode(header))
+		if got != want || typ != wantTyp || !present || safe != wantSafe {
+			t.Errorf("DecodeHeaderAlg(%s) = (%q, %q, %v), safe=%v, want (%q, %q, true) + safe=%v", name, got, typ, present, safe, want, wantTyp, wantSafe)
 		}
 	}
 
 	// Guard rails.
-	if got, _, _ := DecodeHeaderAlg(strings.Repeat("A", maxSegmentLength+1)); got != "" {
+	if got, _, _, _ := DecodeHeaderAlg(strings.Repeat("A", maxSegmentLength+1)); got != "" {
 		t.Errorf("DecodeHeaderAlg(oversized) = %q, want empty", got)
 	}
-	if got, _, _ := DecodeHeaderAlg("!!!not-base64!!!"); got != "" {
+	if got, _, _, _ := DecodeHeaderAlg("!!!not-base64!!!"); got != "" {
 		t.Errorf("DecodeHeaderAlg(invalid base64) = %q, want empty", got)
 	}
-	if got, _, _ := DecodeHeaderAlg(""); got != "" {
+	if got, _, _, _ := DecodeHeaderAlg(""); got != "" {
 		t.Errorf("DecodeHeaderAlg(empty) = %q, want empty", got)
 	}
 }
@@ -167,34 +167,38 @@ func TestDecodeHeaderAlgDuplicateAlg(t *testing.T) {
 		return base64.RawURLEncoding.EncodeToString([]byte(json))
 	}
 	tests := []struct {
-		name     string
-		header   string
-		wantAlg  string
-		wantTyp  string
-		wantSafe bool
+		name        string
+		header      string
+		wantAlg     string
+		wantTyp     string
+		wantPresent bool
+		wantSafe    bool
 	}{
-		{"unique", `{"alg":"HS256","typ":"JWT"}`, "HS256", "JWT", true},
-		{"unique reversed", `{"typ":"JWT","alg":"HS256"}`, "HS256", "JWT", true},
-		{"no typ", `{"alg":"HS256"}`, "HS256", "", true},
-		{"dup typ last wins", `{"typ":"at+jwt","typ":"JWT","alg":"HS256"}`, "HS256", "JWT", true},
-		{"dup typ non-string clears", `{"typ":"JWT","typ":123,"alg":"HS256"}`, "HS256", "", true},
-		{"typ escaped value", `{"alg":"HS256","typ":"\u004aWT"}`, "HS256", "JWT", true},
-		{"dup plain", `{"alg":"HS256","alg":"HS384"}`, "", "", false},
-		{"dup reversed", `{"alg":"HS384","alg":"HS256"}`, "", "", false},
-		{"dup escaped key", `{"a\u006Cg":"HS256","alg":"HS384","typ":"JWT"}`, "", "", false},
-		{"alg inside value", `{"x":"\"alg\":\"HS384\"","alg":"HS256"}`, "HS256", "", true},
-		{"alg inside nested object", `{"a":{"alg":"HS384"},"alg":"HS256"}`, "HS256", "", true},
-		{"alg inside array", `{"a":["alg","HS384"],"alg":"HS256"}`, "HS256", "", true},
-		{"case differs not dup", `{"ALG":"HS384","alg":"HS256"}`, "HS256", "", true},
-		{"trailing garbage", `{"alg":"HS256"} x`, "", "", false},
-		{"missing colon", `{"alg" "HS256"}`, "", "", false},
-		{"unterminated", `{"alg":"HS256"`, "", "", false},
+		{"unique", `{"alg":"HS256","typ":"JWT"}`, "HS256", "JWT", true, true},
+		{"unique reversed", `{"typ":"JWT","alg":"HS256"}`, "HS256", "JWT", true, true},
+		{"no typ", `{"alg":"HS256"}`, "HS256", "", false, true},
+		{"dup typ last wins", `{"typ":"at+jwt","typ":"JWT","alg":"HS256"}`, "HS256", "JWT", true, true},
+		{"dup typ non-string clears", `{"typ":"JWT","typ":123,"alg":"HS256"}`, "HS256", "", true, true},
+		{"typ non-string only", `{"alg":"HS256","typ":123}`, "HS256", "", true, true},
+		{"typ null", `{"alg":"HS256","typ":null}`, "HS256", "", true, true},
+		{"typ empty string", `{"alg":"HS256","typ":""}`, "HS256", "", true, true},
+		{"typ escaped value", `{"alg":"HS256","typ":"\u004aWT"}`, "HS256", "JWT", true, true},
+		{"dup plain", `{"alg":"HS256","alg":"HS384"}`, "", "", false, false},
+		{"dup reversed", `{"alg":"HS384","alg":"HS256"}`, "", "", false, false},
+		{"dup escaped key", `{"a\u006Cg":"HS256","alg":"HS384","typ":"JWT"}`, "", "", false, false},
+		{"alg inside value", `{"x":"\"alg\":\"HS384\"","alg":"HS256"}`, "HS256", "", false, true},
+		{"alg inside nested object", `{"a":{"alg":"HS384"},"alg":"HS256"}`, "HS256", "", false, true},
+		{"alg inside array", `{"a":["alg","HS384"],"alg":"HS256"}`, "HS256", "", false, true},
+		{"case differs not dup", `{"ALG":"HS384","alg":"HS256"}`, "HS256", "", false, true},
+		{"trailing garbage", `{"alg":"HS256"} x`, "", "", false, false},
+		{"missing colon", `{"alg" "HS256"}`, "", "", false, false},
+		{"unterminated", `{"alg":"HS256"`, "", "", false, false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, typ, safe := DecodeHeaderAlg(encode(tt.header))
-			if got != tt.wantAlg || typ != tt.wantTyp || safe != tt.wantSafe {
-				t.Errorf("DecodeHeaderAlg(%s) = (%q, %q, %v), want (%q, %q, %v)", tt.header, got, typ, safe, tt.wantAlg, tt.wantTyp, tt.wantSafe)
+			got, typ, present, safe := DecodeHeaderAlg(encode(tt.header))
+			if got != tt.wantAlg || typ != tt.wantTyp || present != tt.wantPresent || safe != tt.wantSafe {
+				t.Errorf("DecodeHeaderAlg(%s) = (%q, %q, %v, %v), want (%q, %q, %v, %v)", tt.header, got, typ, present, safe, tt.wantAlg, tt.wantTyp, tt.wantPresent, tt.wantSafe)
 			}
 		})
 	}
@@ -244,7 +248,7 @@ func TestScanTopLevelAlg(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			alg, typ, _, ok := scanTopLevelAlg([]byte(tt.header))
+			alg, typ, _, _, ok := scanTopLevelAlg([]byte(tt.header))
 			if ok != tt.wantOK {
 				t.Fatalf("ok = %v, want %v", ok, tt.wantOK)
 			}

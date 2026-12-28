@@ -266,8 +266,8 @@ func TestAllowNRefillOverflow(t *testing.T) {
 	// The residual-time update must stay exact: tokensToAdd*window ≈ 1.7e19
 	// exceeds MaxInt64, and the int64 form of the computation wrapped negative
 	// and moved lastRefill backwards (observed as a past timestamp).
-	if got := rawBucket(rl, key).lastRefill; got != now.UnixNano() {
-		t.Fatalf("lastRefill = %d, want %d (residual time corrupted)", got, now.UnixNano())
+	if got := rawBucket(rl, key).lastRefill; !got.Equal(now) {
+		t.Fatalf("lastRefill = %s, want %s (residual time corrupted)", got, now)
 	}
 }
 
@@ -883,4 +883,27 @@ func BenchmarkRateLimiterConcurrentHotKeys(b *testing.B) {
 			i++
 		}
 	})
+}
+
+// TestRateLimiterWindowClampedToMax pins the construction-time window clamp:
+// a window above maxRateLimitWindow is clamped to 30 days, both bounding the
+// stale-eviction Duration arithmetic (the old int64-nanos form overflowed for
+// windows beyond ~146 years) and matching the ceiling Config.Validate enforces
+// for processor-built limiters. Observable discriminator: after exactly 30
+// days of elapsed time a clamped window fully refills the bucket, while an
+// unclamped 200-year window would refill a sub-token fraction (Allow fails).
+func TestRateLimiterWindowClampedToMax(t *testing.T) {
+	rl := NewRateLimiter(10, 200*365*24*time.Hour)
+	defer rl.Close()
+	now := time.Unix(1_700_000_000, 0)
+	rl.nowFunc = func() time.Time { return now }
+
+	const key = "clamp-user"
+	if !rl.AllowN(key, 10) {
+		t.Fatal("initial burst should drain the whole bucket")
+	}
+	now = now.Add(maxRateLimitWindow + time.Nanosecond)
+	if !rl.Allow(key) {
+		t.Fatal("window must be clamped to maxRateLimitWindow: full refill expected after 30d")
+	}
 }

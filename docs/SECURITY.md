@@ -14,7 +14,7 @@ The JWT library implements multiple security layers including input validation, 
 | **Timing Attacks**      | Constant-time comparison (`hmac.Equal`) |
 | **Injection Attacks**   | Input validation — injection patterns are rejected |
 | **DoS Attacks**         | Rate limiting and resource limits    |
-| **Replay Attacks**      | Token blacklist with unique IDs; optional one-time-use refresh rotation |
+| **Replay Attacks**      | Token blacklist with CSPRNG unique IDs (`tok_` + 32 hex characters); optional one-time-use refresh rotation (fail-closed — the old jti is revoked before the new token is minted) |
 | **Brute Force**         | Per-subject rate limiting on token creation |
 
 ### Security Testing
@@ -35,7 +35,7 @@ go test -fuzz=FuzzParseWithClaimsHMAC -fuzztime=30s ./internal
 
 The library enforces strict secret key requirements:
 
-- **Minimum Length**: 32/48/64 bytes for HS256/HS384/HS512 (RFC 7518 §3.0.2 — the key must be at least as long as the hash output)
+- **Minimum Length**: 32/48/64 bytes for HS256/HS384/HS512 (RFC 7518 §3.2 — the key must be at least as long as the hash output)
 - **Entropy**: Must have sufficient character diversity
 - **Pattern Detection**: Rejects common weak patterns
 
@@ -92,6 +92,8 @@ The library uses `hmac.Equal` for constant-time signature comparison internally.
 
 Signature mismatch errors return the same generic message (`"signature verification failed"`) in every algorithm family, so the failure reason does not leak information about the expected signature. A signature that is not valid base64 is rejected earlier with a distinct decode-error message; it reveals only the encoding problem, not the expected value.
 
+Error text that echoes attacker-influenced input (algorithm headers, claim keys, malformed timestamp values) is sanitized and truncated (`internal.SanitizeEcho`) before it reaches an error string — control characters are escaped and content is bounded, closing log-injection (CWE-117) and log-flooding channels.
+
 ## Memory Security
 
 ### Secure Memory Clearing
@@ -108,6 +110,8 @@ func ZeroBytes(data []byte) {
 
 When `Processor.Close()` is called, the secret key bytes are cleared from memory using `ZeroBytes` to minimize the window of exposure.
 
+Rejected tokens cannot leave claims data in the caller's struct either: `ParseInto` and `RefreshInto` reset the claims struct to its zero value on ANY error — including a closed processor or an empty token, before any decoding begins — so no unverified token data and no pre-existing field values survive in it.
+
 ### Processor Cleanup
 
 ```go
@@ -120,7 +124,9 @@ defer processor.Close() // Clears secret key from memory
 // After Close():
 // - Secret key bytes are zeroed
 // - Blacklist resources are released
-// - Rate limiter is shut down
+// - Rate limiters are shut down (including an injected one)
+// - Shared HMAC hasher pools are drained (pooled key copies zeroed; other
+//   processors rebuild their hashers transparently on next use)
 // - Further operations return ErrProcessorClosed
 ```
 
@@ -183,6 +189,16 @@ if err != nil {
 }
 ```
 
+Revocation is keyed by the token's `jti`, generated from `crypto/rand`
+(`tok_` + 32 hex characters). The blacklist entry covers the token's `exp`
+plus the `ClockSkew` acceptance window, capped at 30 days; tokens without
+`exp` (or already expired) get a 7-day entry. When the entry cannot cover
+the token's remaining validity (no `exp`, or `exp` + skew beyond the cap),
+the entry is still written and `Revoke` returns `ErrBlacklistTTLCapped` —
+the token becomes acceptable again once the entry expires, so rotate the
+signing key or supply a custom store without the cap when full coverage is
+required.
+
 ### Blacklist Configuration
 
 ```go
@@ -233,12 +249,18 @@ if err != nil {
 
 ### Field Limits
 
-- Maximum field length: 256 characters
+- Maximum field length: 256 bytes (strings are length-checked by byte count; a multi-byte UTF-8 character counts per byte)
 - Maximum array size: 100 elements (creation)
-- Maximum decoded array elements: 1000 per claims array field (parse; pre-verification DoS guard)
+- Maximum decoded array elements: 1000 per claims array field (parse; pre-verification DoS guard — a decode-time hard rejection, distinct from the creation-side 100-element cap)
 - Maximum extra claims: 50 entries
-- Null bytes and control characters are rejected (Extra keys additionally reject `\r`/`\n`)
+- Null bytes and control characters are rejected in string values — `tab`, `\n`, and `\r` are the legitimate exceptions (escape claim values before writing them to logs); Extra keys additionally reject `\r`/`\n`
 - Duplicate `alg` header keys are rejected (RFC 8259 §8.2: duplicate names are ambiguous)
+- Out-of-range timestamps (`exp`/`nbf`/`iat` before 1970 or beyond year 9999) fail closed:
+  marshaling is an error, so token creation refuses them instead of minting a silent
+  `null` claim (for `exp`, a credential that never expires)
+- Refresh re-checks the deep creation constraints (length limits, injection patterns)
+  for the built-in `*Claims`, so refresh cannot launder field values `Create` would
+  reject (relevant when sibling services share the signing key)
 
 ## Algorithm Validation
 

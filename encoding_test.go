@@ -23,8 +23,6 @@ func TestNumericDateMarshalJSON(t *testing.T) {
 	}{
 		{"zero time returns null", NumericDate{}, "null"},
 		{"valid timestamp", NewNumericDate(time.Unix(1609459200, 0)), "1609459200"},
-		{"negative timestamp returns null", NumericDate{Time: time.Unix(-100, 0)}, "null"},
-		{"large timestamp returns null", NumericDate{Time: time.Unix(999999999999, 0)}, "null"},
 		{"max valid timestamp", NewNumericDate(time.Unix(253402300799, 0)), "253402300799"},
 	}
 
@@ -38,6 +36,32 @@ func TestNumericDateMarshalJSON(t *testing.T) {
 				t.Errorf("Marshal() = %s, want %s", string(data), tt.expected)
 			}
 		})
+	}
+}
+
+// TestNumericDateMarshalJSONOutOfRange pins the fail-closed contract for
+// non-zero out-of-range dates: they are marshal errors, never a silent
+// "null". Null would decode back to the zero time — for an exp claim that
+// means a created token would silently never expire.
+func TestNumericDateMarshalJSONOutOfRange(t *testing.T) {
+	outOfRange := []NumericDate{
+		{Time: time.Unix(-100, 0)},                 // pre-1970
+		{Time: time.Unix(999999999999, 0)},         // far future
+		NewNumericDate(time.Unix(253402300800, 0)), // one second past max
+	}
+	for _, date := range outOfRange {
+		data, err := json.Marshal(&date)
+		if err == nil {
+			t.Errorf("Marshal(%v) = %s, want an out-of-range error", date, data)
+		}
+		if data != nil {
+			t.Errorf("Marshal(%v) returned bytes %s alongside the error", date, data)
+		}
+	}
+	// The zero time keeps emitting null (absent exp/nbf/iat on the wire).
+	data, err := json.Marshal(&NumericDate{})
+	if err != nil || string(data) != "null" {
+		t.Errorf("Marshal(zero) = (%s, %v), want (null, nil)", data, err)
 	}
 }
 
@@ -365,16 +389,6 @@ func TestClaimsMarshalDifferential(t *testing.T) {
 			Scopes:      nil,
 			Extra:       map[string]any{},
 		}},
-		{"dates needing null", Claims{
-			RegisteredClaims: RegisteredClaims{
-				ExpiresAt: NewNumericDate(time.Unix(-100, 0).UTC()), // pre-1970 → null
-			},
-		}},
-		{"far future date", Claims{
-			RegisteredClaims: RegisteredClaims{
-				ExpiresAt: NewNumericDate(time.Unix(maxValidTimestamp+1, 0).UTC()),
-			},
-		}},
 		{"strings needing escapes", Claims{
 			UserID:    `quote"backslash\less<greater>amp&`,
 			Username:  "tab\tnl\ncr\rctl\x01",
@@ -407,6 +421,44 @@ func TestClaimsMarshalDifferential(t *testing.T) {
 				t.Fatalf("marshal mismatch:\n fast: %s\n  ref: %s", fast, want)
 			}
 		})
+	}
+}
+
+// TestClaimsMarshalOutOfRangeDateErrors pins the fail-closed date contract at
+// the Claims level: a non-zero out-of-range exp/nbf/iat must fail BOTH the
+// fast appender and the reflection path with the range error, never emit a
+// silent "null" (which would decode to an absent claim — for exp, a token
+// that never expires).
+func TestClaimsMarshalOutOfRangeDateErrors(t *testing.T) {
+	outOfRange := func() NumericDate {
+		return NewNumericDate(time.Unix(maxValidTimestamp+1, 0).UTC())
+	}
+	for _, tc := range []struct {
+		name   string
+		claims Claims
+	}{
+		{"exp", Claims{RegisteredClaims: RegisteredClaims{ExpiresAt: outOfRange()}}},
+		{"nbf", Claims{RegisteredClaims: RegisteredClaims{NotBefore: outOfRange()}}},
+		{"iat", Claims{RegisteredClaims: RegisteredClaims{IssuedAt: outOfRange()}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := json.Marshal(&tc.claims); err == nil || !strings.Contains(err.Error(), "out of representable range") {
+				t.Errorf("AppendJSON path: err = %v, want out-of-range error", err)
+			}
+			if _, err := marshalViaReflection(&tc.claims); err == nil || !strings.Contains(err.Error(), "out of representable range") {
+				t.Errorf("reflection path: err = %v, want out-of-range error", err)
+			}
+		})
+	}
+	// And the end-to-end security consequence: Create must reject the claims
+	// rather than mint a token with a null exp (a never-expiring credential).
+	p := newTestProcessorWithConfig(t, nil)
+	defer func() { _ = p.Close() }() // best-effort cleanup
+	if _, err := p.Create(&Claims{
+		UserID:           "u1",
+		RegisteredClaims: RegisteredClaims{ExpiresAt: outOfRange()},
+	}); err == nil {
+		t.Error("Create with out-of-range ExpiresAt must fail")
 	}
 }
 

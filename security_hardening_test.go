@@ -20,7 +20,7 @@ import (
 //     reject newlines
 //   - SEC-m2: duplicate "alg" header keys are rejected
 //   - SEC-m3: claims array fields are capped at decode time
-//   - SEC-m4: HMAC key minimums follow RFC 7518 §3.0.2 per hash size
+//   - SEC-m4: HMAC key minimums follow RFC 7518 §3.2 per hash size
 //   - A4: attacker-influenced values echoed into errors are truncated
 
 const hardeningPayload = `{"user_id":"u1","iss":"jwt-service","exp":9999999999}`
@@ -220,7 +220,7 @@ func TestDecodedArrayLimitRejected(t *testing.T) {
 	}
 }
 
-// --- SEC-m4: HMAC key length tiering (RFC 7518 §3.0.2) ---
+// --- SEC-m4: HMAC key length tiering (RFC 7518 §3.2) ---
 
 func TestHMACKeyLengthTiering(t *testing.T) {
 	tests := []struct {
@@ -723,4 +723,317 @@ func TestRejectTypMismatchGate(t *testing.T) {
 	if err != nil || !revoked {
 		t.Errorf("IsRevoked(foreign typ) = (%v, %v), want (true, nil)", revoked, err)
 	}
+}
+
+// --- SEC-A1: out-of-range NumericDate fails closed (never-expiring credential guard) ---
+
+// TestNumericDateOutOfRangeFailsClosed pins the end-to-end consequences of
+// the out-of-range date contract: Create refuses claims whose exp cannot be
+// represented on the wire (previously it minted "exp":null — a token the
+// library reported as created but that never expires), and an absurd TTL is
+// rejected at mint time for the same reason.
+func TestNumericDateOutOfRangeFailsClosed(t *testing.T) {
+	p := newTestProcessorWithConfig(t, nil)
+	defer func() { _ = p.Close() }()
+
+	// Caller-supplied far-future exp on otherwise-valid claims.
+	if _, err := p.Create(&Claims{
+		UserID:           "u1",
+		RegisteredClaims: RegisteredClaims{ExpiresAt: NewNumericDate(time.Unix(maxValidTimestamp+1, 0).UTC())},
+	}); err == nil {
+		t.Error("Create with far-future ExpiresAt must fail")
+	}
+	// Pre-1970 nbf.
+	if _, err := p.Create(&Claims{
+		UserID:           "u1",
+		RegisteredClaims: RegisteredClaims{NotBefore: NewNumericDate(time.Unix(-100, 0).UTC())},
+	}); err == nil {
+		t.Error("Create with pre-1970 NotBefore must fail")
+	}
+	// Note: a Config TTL cannot reach the out-of-range branch — time.Duration
+	// tops out around 292 years, so now+TTL stays representable for every
+	// accepted config. The exposure is caller-supplied dates only, covered above.
+}
+
+// --- SEC-A2: RejectTypMismatch covers present-but-non-string/empty typ ---
+
+func TestRejectTypMismatchNonStringAndEmptyTyp(t *testing.T) {
+	key := testSecretKey
+	payload := hardeningPayload
+
+	nonString := signTestToken(t, `{"alg":"HS256","typ":123}`, payload, key)
+	empty := signTestToken(t, `{"alg":"HS256","typ":""}`, payload, key)
+	absent := signTestToken(t, `{"alg":"HS256"}`, payload, key)
+	foreign := signTestToken(t, `{"alg":"HS256","typ":"at+jwt"}`, payload, key)
+
+	// Flag off: historical acceptance on every shape.
+	p := newTestProcessorWithConfig(t, nil)
+	for name, tok := range map[string]string{"non-string": nonString, "empty": empty, "absent": absent, "foreign": foreign} {
+		if _, err := p.Parse(tok); err != nil {
+			t.Errorf("gate off: Parse(%s typ) = %v, want accepted", name, err)
+		}
+	}
+	_ = p.Close()
+
+	// Flag on: any present-but-not-JWT typ — non-string, empty string, or a
+	// foreign media type — is rejected; a genuinely absent typ is accepted.
+	p = newTestProcessorWithConfig(t, func(c *Config) { c.RejectTypMismatch = true })
+	defer func() { _ = p.Close() }()
+	for name, tok := range map[string]string{"non-string": nonString, "empty": empty, "foreign": foreign} {
+		if _, err := p.Parse(tok); !errors.Is(err, ErrTypHeaderMismatch) {
+			t.Errorf("gate on: Parse(%s typ) err = %v, want ErrTypHeaderMismatch", name, err)
+		}
+	}
+	if _, err := p.Parse(absent); err != nil {
+		t.Errorf("gate on: Parse(absent typ) err = %v, want accepted", err)
+	}
+	// The fast path (unique alg, verifiable header — escaped keys stay fast;
+	// the walker unescapes them) must reject the same shapes as the slow
+	// path, which this genuinely exercises via a header the walker declines
+	// (nesting beyond maxHeaderWalkDepth) while encoding/json still decodes.
+	escaped := signTestToken(t, `{"typ":123,"a\u006Cg":"HS256"}`, payload, key)
+	if _, err := p.Parse(escaped); !errors.Is(err, ErrTypHeaderMismatch) {
+		t.Errorf("gate on: Parse(escaped-key non-string typ) err = %v, want ErrTypHeaderMismatch", err)
+	}
+	deep := strings.Repeat("[", 150) + strings.Repeat("]", 150)
+	deepHeader := `{"typ":123,"a":` + deep + `,"alg":"HS256"}`
+	if _, err := p.Parse(signTestToken(t, deepHeader, payload, key)); !errors.Is(err, ErrTypHeaderMismatch) {
+		t.Errorf("gate on: Parse(deep-nested header, slow path) err = %v, want ErrTypHeaderMismatch", err)
+	}
+	// Same slow-path header but with typ absent: accepted.
+	deepHeaderAbsent := `{"a":` + deep + `,"alg":"HS256"}`
+	if _, err := p.Parse(signTestToken(t, deepHeaderAbsent, payload, key)); err != nil {
+		t.Errorf("gate on: Parse(deep-nested header, typ absent) err = %v, want accepted", err)
+	}
+}
+
+// --- SEC-A3: ParseInto/RefreshInto zero the struct on early errors ---
+
+func TestParseIntoResetsClaimsOnEarlyErrors(t *testing.T) {
+	stale := &Claims{
+		UserID: "PREVIOUS", Role: "admin",
+		Permissions: []string{"read", "write"},
+	}
+	stale.ID = "tok_stale"
+
+	checkReset := func(t *testing.T, err error) {
+		t.Helper()
+		if !errors.Is(err, ErrEmptyToken) && !errors.Is(err, ErrProcessorClosed) {
+			t.Fatalf("ParseInto(empty) err = %v, want an early guard error", err)
+		}
+		if stale.UserID != "" || stale.Role != "" || stale.Permissions != nil || stale.ID != "" {
+			t.Errorf("claims not reset after early-error ParseInto: %+v", *stale)
+		}
+	}
+
+	p := newTestProcessorWithConfig(t, nil)
+	_, err := p.ParseInto("", stale)
+	checkReset(t, err)
+	_ = p.Close()
+
+	// Closed processor: the earliest possible error path must still zero.
+	stale.UserID, stale.Role, stale.Permissions, stale.ID = "PREVIOUS", "admin", []string{"read"}, "tok_stale"
+	_, err = p.ParseInto("", stale)
+	checkReset(t, err)
+}
+
+func TestRefreshIntoResetsClaimsOnEarlyErrors(t *testing.T) {
+	stale := &Claims{UserID: "PREVIOUS", Role: "admin"}
+	stale.ID = "tok_stale"
+
+	p := newTestProcessorWithConfig(t, nil)
+	defer func() { _ = p.Close() }()
+
+	if _, err := p.RefreshInto("", stale); !errors.Is(err, ErrEmptyToken) {
+		t.Fatalf("RefreshInto(empty) err = %v, want ErrEmptyToken", err)
+	}
+	if stale.UserID != "" || stale.Role != "" || stale.ID != "" {
+		t.Errorf("claims not reset after empty-token RefreshInto: %+v", *stale)
+	}
+}
+
+// --- SEC-A4: Refresh re-checks deep creation constraints for built-in claims ---
+
+func TestRefreshReValidatesDeepConstraints(t *testing.T) {
+	p := newTestProcessorWithConfig(t, func(c *Config) { c.RejectRefreshAsAccess = true })
+	defer func() { _ = p.Close() }()
+
+	// Craft a refresh token whose Role violates the 256-byte creation limit
+	// (simulating a sibling service sharing the signing key, or a legacy
+	// token minted before the limit existed). It carries token_type refresh.
+	hostilePayload := `{"user_id":"u1","role":"` + strings.Repeat("x", 300) + `","token_type":"refresh","iss":"jwt-service","exp":9999999999}`
+	hostile := signTestToken(t, `{"alg":"HS256","typ":"JWT"}`, hostilePayload, testSecretKey)
+
+	if _, err := p.Refresh(hostile); !errors.Is(err, ErrInvalidClaims) {
+		t.Errorf("Refresh(hostile role) err = %v, want ErrInvalidClaims", err)
+	}
+
+	// Control: a conforming refresh token still refreshes.
+	good := signTestToken(t, `{"alg":"HS256","typ":"JWT"}`,
+		`{"user_id":"u1","token_type":"refresh","iss":"jwt-service","exp":9999999999}`, testSecretKey)
+	if _, err := p.Refresh(good); err != nil {
+		t.Errorf("Refresh(conforming token) err = %v, want accepted", err)
+	}
+
+	// RefreshInto applies the same re-check on the built-in claims type.
+	hostileInto := &Claims{}
+	if _, err := p.RefreshInto(hostile, hostileInto); !errors.Is(err, ErrInvalidClaims) {
+		t.Errorf("RefreshInto(hostile role) err = %v, want ErrInvalidClaims", err)
+	}
+}
+
+// TestExtraNestedContainerDecodeCap pins the decode element cap against
+// nested containers inside an extra value (SEC-A5 follow-up): the fast
+// scanner declines nested shapes to the encoding/json fallback, which
+// materializes them into []any/map[string]any — exactly the pre-verification
+// amplification maxDecodedArrayItems exists to bound. A declined value whose
+// decoded form exceeds the cap must be hard-rejected like the flat arrays;
+// shapes at or under the cap keep decoding (behavior unchanged).
+func TestExtraNestedContainerDecodeCap(t *testing.T) {
+	stringArray := func(n int) string {
+		var b strings.Builder
+		b.WriteByte('[')
+		for i := range n {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			b.WriteString(`"aaa"`)
+		}
+		b.WriteByte(']')
+		return b.String()
+	}
+	escapedArray := func(n int) string {
+		var b strings.Builder
+		b.WriteByte('[')
+		for i := range n {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			b.WriteString(`"a\u0041"`) // escaped content: flat scanner declines
+		}
+		b.WriteByte(']')
+		return b.String()
+	}
+
+	t.Run("nested array over cap is hard-rejected", func(t *testing.T) {
+		payload := `{"user_id":"u","extra":{"k":[` + stringArray(1500) + `]}}`
+		var c Claims
+		err := c.UnmarshalJSON([]byte(payload))
+		if !errors.Is(err, ErrClaimsArrayTooLarge) {
+			t.Fatalf("nested 1500-element array err = %v, want ErrClaimsArrayTooLarge", err)
+		}
+	})
+
+	t.Run("nested array at cap still decodes", func(t *testing.T) {
+		payload := `{"user_id":"u","extra":{"k":[` + stringArray(1000) + `]}}`
+		var c Claims
+		if err := c.UnmarshalJSON([]byte(payload)); err != nil {
+			t.Fatalf("nested 1000-element array err = %v, want nil (at-cap shapes keep decoding)", err)
+		}
+		outer, ok := c.Extra["k"].([]any)
+		if !ok || len(outer) != 1 {
+			t.Fatalf("Extra[k] shape = %T, want []any with 1 element", c.Extra["k"])
+		}
+		if inner, ok := outer[0].([]any); !ok || len(inner) != 1000 {
+			t.Fatalf("nested element len = %d, want 1000", len(inner))
+		}
+	})
+
+	t.Run("one string over cap is rejected (boundary)", func(t *testing.T) {
+		payload := `{"user_id":"u","extra":{"k":[` + stringArray(1001) + `]}}`
+		var c Claims
+		if err := c.UnmarshalJSON([]byte(payload)); !errors.Is(err, ErrClaimsArrayTooLarge) {
+			t.Fatalf("nested 1001-element array err = %v, want ErrClaimsArrayTooLarge", err)
+		}
+	})
+
+	t.Run("array inside nested object value is hard-rejected", func(t *testing.T) {
+		payload := `{"user_id":"u","extra":{"k":{"v":[` + stringArray(1500) + `]}}}`
+		var c Claims
+		if err := c.UnmarshalJSON([]byte(payload)); !errors.Is(err, ErrClaimsArrayTooLarge) {
+			t.Fatalf("object-held nested array err = %v, want ErrClaimsArrayTooLarge", err)
+		}
+	})
+
+	t.Run("escaped strings counted exactly, not by quote estimate", func(t *testing.T) {
+		// 1200 escaped elements: the exact deep count is 1200 strings — over
+		// the cap, rejected.
+		payload := `{"user_id":"u","extra":{"k":[` + escapedArray(1200) + `]}}`
+		var c Claims
+		if err := c.UnmarshalJSON([]byte(payload)); !errors.Is(err, ErrClaimsArrayTooLarge) {
+			t.Fatalf("escaped 1200-element array err = %v, want ErrClaimsArrayTooLarge", err)
+		}
+		// 600 escaped elements: estimate (600) under the cap, exact walk never
+		// runs, the fallback decodes — behavior unchanged.
+		payload = `{"user_id":"u","extra":{"k":[` + escapedArray(600) + `]}}`
+		if err := c.UnmarshalJSON([]byte(payload)); err != nil {
+			t.Fatalf("escaped 600-element array err = %v, want nil", err)
+		}
+	})
+
+	t.Run("quote-dense small array does not false-positive", func(t *testing.T) {
+		// 260 elements of five \" escapes each: 2600 quote chars push the
+		// estimate to 1300 (> cap) but the exact deep count is 260 strings —
+		// the exact walk must overrule the estimate, not reject.
+		var b strings.Builder
+		b.WriteString(`{"user_id":"u","extra":{"k":{"v":[`)
+		for i := range 260 {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			b.WriteString(`"a\"b\"c\"d\"e"`)
+		}
+		b.WriteString(`]}}}`)
+		var c Claims
+		if err := c.UnmarshalJSON([]byte(b.String())); err != nil {
+			t.Fatalf("quote-dense 260-element array err = %v, want nil (no false positive)", err)
+		}
+	})
+
+	t.Run("flat extra array value stays hard-rejected", func(t *testing.T) {
+		payload := `{"user_id":"u","extra":{"k":` + stringArray(1500) + `}}`
+		var c Claims
+		if err := c.UnmarshalJSON([]byte(payload)); !errors.Is(err, ErrClaimsArrayTooLarge) {
+			t.Fatalf("flat 1500-element extra array err = %v, want ErrClaimsArrayTooLarge", err)
+		}
+	})
+
+	t.Run("small nested shapes decode unchanged", func(t *testing.T) {
+		payload := `{"user_id":"u","extra":{"k":{"v":[["a","b"],"c"]},"j":[1,true,null]}}`
+		var c Claims
+		if err := c.UnmarshalJSON([]byte(payload)); err != nil {
+			t.Fatalf("small nested shapes err = %v, want nil (fallback owns the decode)", err)
+		}
+	})
+
+	t.Run("keys-heavy nested object over cap is hard-rejected", func(t *testing.T) {
+		// 1200 keys + 1200 string values inside a nested object value: the
+		// exact deep count includes map keys — the fallback materializes
+		// each one.
+		var b strings.Builder
+		b.WriteString(`{"user_id":"u","extra":{"k":{`)
+		for i := range 1200 {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			b.WriteString(`"kk":"vv"`)
+		}
+		b.WriteString(`}}}`)
+		var c Claims
+		if err := c.UnmarshalJSON([]byte(b.String())); !errors.Is(err, ErrClaimsArrayTooLarge) {
+			t.Fatalf("keys-heavy nested object err = %v, want ErrClaimsArrayTooLarge", err)
+		}
+	})
+
+	t.Run("deep nesting with few strings does not false-positive", func(t *testing.T) {
+		// 2500 levels of single-element nesting around one string: far past
+		// the fast scanner's structural walk needs, and both the exact deep
+		// count (1 string) and the decode must succeed — depth alone never
+		// trips the element cap.
+		payload := `{"user_id":"u","extra":{"k":` + strings.Repeat("[", 2500) + `"s"` + strings.Repeat("]", 2500) + `}}`
+		var c Claims
+		if err := c.UnmarshalJSON([]byte(payload)); err != nil {
+			t.Fatalf("deep-nested single string err = %v, want nil", err)
+		}
+	})
 }

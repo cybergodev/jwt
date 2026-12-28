@@ -542,3 +542,34 @@ func TestWeakSecretKeys(t *testing.T) {
 		})
 	}
 }
+
+// TestGlobalRateLimitDerivedDefaultCapped pins the derived-default cap: 10x a
+// subject rate near maxRateLimitRate would otherwise produce a default the
+// Validate bound rejects, failing New on inputs that are themselves valid.
+func TestGlobalRateLimitDerivedDefaultCapped(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.SecretKey = testSecretKey
+	cfg.RateLimitRate = 200000 // valid: <= maxRateLimitRate (1e6)
+	cfg.RateLimitWindow = time.Minute
+	cfg.EnableRateLimit = true
+	cfg.EnableGlobalRateLimit = true // GlobalRateLimitRate left unset -> derived
+
+	p, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New(derived global rate) error = %v, want accepted", err)
+	}
+	defer func() { _ = p.Close() }() // best-effort cleanup
+
+	if p.globalRateLimiter == nil {
+		t.Fatal("globalRateLimiter is nil, want built from the derived default")
+	}
+	if got := p.globalRateLimiter.maxRate; got != maxRateLimitRate {
+		t.Errorf("derived GlobalRateLimitRate = %d, want capped at %d", got, maxRateLimitRate)
+	}
+
+	// Small subject rates keep the plain 10x derivation (no clamping).
+	cfg.RateLimitRate = 100
+	if got := normalizeConfig(cfg).GlobalRateLimitRate; got != 1000 {
+		t.Errorf("derived GlobalRateLimitRate = %d, want 1000 (uncapped 10x)", got)
+	}
+}

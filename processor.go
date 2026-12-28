@@ -37,7 +37,8 @@ import (
 // All methods are goroutine-safe. Call Close() when done to zero the secret key
 // and release pooled resources.
 // Methods are nil-receiver safe: calling any of them on a nil *Processor
-// reports ErrProcessorClosed (IsClosed reports true) rather than panicking.
+// reports ErrProcessorClosed (IsClosed reports true) rather than panicking;
+// BlacklistStats, which returns no error, reports the zero value instead.
 // A Processor constructed as a zero value (bypassing New) reports
 // ErrProcessorNotInitialized from every operation rather than panicking.
 type Processor struct {
@@ -287,12 +288,15 @@ func (p *Processor) checkRefreshAsAccess(tokenType string) error {
 
 // checkTypHeader enforces the opt-in RejectTypMismatch rule shared by every
 // verification path (Parse/ParseInto/Refresh/RefreshInto): a typ header that
-// is present but not exactly "JWT" is rejected (RFC 8725 §3.11). An absent
-// typ is accepted — external issuers commonly omit it; this library's tokens
-// always carry it. Exact, case-sensitive comparison keeps the flag's meaning
-// crisp; the flag's godoc states the absent-typ acceptance.
-func (p *Processor) checkTypHeader(typ string) error {
-	if p.rejectTypMismatch && typ != "" && typ != "JWT" {
+// is present but not exactly "JWT" is rejected (RFC 8725 §3.11). typPresent
+// distinguishes a genuinely absent typ (accepted — external issuers commonly
+// omit it; this library's tokens always carry it) from a present-but-empty or
+// present-but-non-string one (rejected: presence means the issuer declared a
+// type, and it is not the expected one). Exact, case-sensitive comparison
+// keeps the flag's meaning crisp; the flag's godoc states the absent-typ
+// acceptance.
+func (p *Processor) checkTypHeader(typ string, typPresent bool) error {
+	if p.rejectTypMismatch && typPresent && typ != "JWT" {
 		return ErrTypHeaderMismatch
 	}
 	return nil
@@ -382,7 +386,10 @@ func (p *Processor) CreateRefresh(claims CustomClaims) (string, error) {
 //   - [ErrTokenInvalidIssuer]: token issuer does not match configured issuer
 //   - [ErrTokenInvalidAudience]: token audience does not match configured audience
 //   - [ErrTokenRevoked]: refresh token has been revoked
-//   - [ErrInvalidClaims]: claims failed validation
+//   - [ErrInvalidClaims]: claims failed validation — including the deep
+//     creation constraints (length limits, injection patterns) re-checked for
+//     the built-in *Claims so refresh cannot launder field values Create
+//     would reject (relevant when sibling services share the signing key)
 //   - [ErrTokenTypeMismatch]: token is an access token, not a refresh token
 //   - [ErrRefreshRotationFailed]: rotation enabled (Config.RotateRefreshTokens) and revoking the old token failed; no new token was issued
 //   - [ErrTokenMissingID]: rotation enabled and the token lacks a jti claim
@@ -390,8 +397,12 @@ func (p *Processor) CreateRefresh(claims CustomClaims) (string, error) {
 //
 // Security note: Claims from the refresh token are validated for standard
 // JWT fields (exp, nbf, iss, aud, blacklist) and basic structural validity
-// (UserID or Username must be present). Deep field constraints (length limits,
-// injection patterns) are not re-checked, trusting they were validated at creation.
+// (UserID or Username must be present). For the built-in *Claims, the deep
+// creation constraints (length limits, injection patterns) are re-checked:
+// a refresh token from another service sharing the key, a legacy token, or
+// a foreign issuer with a matching iss otherwise gets those values minted
+// into a fresh access token. Custom claims types own their field rules via
+// their Validate method, which always runs.
 //
 // Rotation: by default Refresh does NOT revoke the supplied refresh token —
 // the original remains valid until it expires or is explicitly revoked, so it
@@ -421,6 +432,17 @@ func (p *Processor) Refresh(refreshTokenString string) (string, error) {
 		return "", fmt.Errorf("%w: expected refresh token, got access token", ErrTokenTypeMismatch)
 	}
 
+	// Deep creation constraints re-check for the built-in claims: the refresh
+	// token's payload may originate from an issuer this processor does not
+	// control (shared-key sibling service, legacy token); minting it into a
+	// pristine access token would bypass every Create-time field rule for
+	// the token's remaining lifetime. Runs after the type-routing check above
+	// so an access token reports ErrTokenTypeMismatch regardless of its
+	// fields.
+	if err := validateBuiltinClaims(&claims); err != nil {
+		return "", fmt.Errorf("%w: %w", ErrInvalidClaims, err)
+	}
+
 	if err := p.rotateRevoke(&claims.RegisteredClaims); err != nil {
 		return "", err
 	}
@@ -448,9 +470,9 @@ func (p *Processor) Refresh(refreshTokenString string) (string, error) {
 // The original claims object is not modified; timing fields (IssuedAt, ExpiresAt, ID)
 // are temporarily reset during token creation and restored afterward (NotBefore
 // is inherited from the refresh token), even if an error or panic occurs.
-// On error the claims struct is reset to its zero value, so no token data
-// survives in it (decoding precedes signature verification); any pre-existing
-// field values are also gone once the error is returned.
+// On ANY error — including a closed processor or an empty token, before any
+// decoding begins — the claims struct is reset to its zero value, so no token
+// data and no pre-existing field values survive in it.
 //
 // Tokens with token_type "access" are rejected to prevent access tokens from
 // being used to obtain new tokens. Any other token_type value — including no
@@ -470,7 +492,9 @@ func (p *Processor) Refresh(refreshTokenString string) (string, error) {
 //   - [ErrTokenInvalidIssuer]: token issuer does not match configured issuer
 //   - [ErrTokenInvalidAudience]: token audience does not match configured audience
 //   - [ErrTokenRevoked]: refresh token has been revoked
-//   - [ErrInvalidClaims]: claims failed validation
+//   - [ErrInvalidClaims]: claims failed validation — including the deep
+//     creation constraints (length limits, injection patterns) re-checked for
+//     the built-in *Claims, mirroring Refresh
 //   - [ErrTokenTypeMismatch]: token is an access token, not a refresh token
 //   - [ErrRefreshRotationFailed]: rotation enabled (Config.RotateRefreshTokens) and revoking the old token failed; no new token was issued
 //   - [ErrTokenMissingID]: rotation enabled and the token lacks a jti claim
@@ -478,38 +502,38 @@ func (p *Processor) Refresh(refreshTokenString string) (string, error) {
 //
 // Security note: Claims from the refresh token are validated for standard
 // JWT fields (exp, nbf, iss, aud, blacklist) and basic structural validity.
-// Rotation: when Config.RotateRefreshTokens is set, the supplied token's jti
-// is revoked before the new token is minted (fail-closed; see the field's
-// documentation).
-// Deep field constraints (length limits, injection patterns) are not re-checked,
-// trusting they were validated at creation.
+// For the built-in *Claims, the deep creation constraints are re-checked (see
+// Refresh). Rotation: when Config.RotateRefreshTokens is set, the supplied
+// token's jti is revoked before the new token is minted (fail-closed; see the
+// field's documentation). Custom claims types own their field rules via their
+// Validate method, which always runs.
 //
 // Example:
 //
 //	claims := &MyClaims{}
 //	newToken, err := processor.RefreshInto(refreshToken, claims)
 func (p *Processor) RefreshInto(refreshTokenString string, claims CustomClaims) (token string, err error) {
-	if err := p.beginOp(); err != nil {
-		return "", err
-	}
-	defer p.endOp()
-	if err := requireToken(refreshTokenString); err != nil {
-		return "", err
-	}
-	if err := requireNonNilClaims(claims); err != nil {
-		return "", err
-	}
-
-	// Reset the caller's struct to zero on any error below (SEC-M1): the
-	// payload is decoded before signature verification, so a rejected
-	// token's claims may already have landed in the struct. Registered
-	// BEFORE the restore-defer below, this handler runs AFTER it (LIFO),
-	// so the zeroed state wins over the restored values.
+	// Reset the caller's struct to zero on ANY error — including the guards
+	// below (closed processor, empty token, nil claims), before decoding
+	// begins (SEC-M1): the payload is decoded before signature verification,
+	// so a rejected token's claims may already have landed in the struct.
+	// Registered BEFORE the restore-defer further down, this handler runs
+	// AFTER it (LIFO), so the zeroed state wins over the restored values.
 	defer func() {
 		if err != nil {
 			resetClaimsOnFailure(claims)
 		}
 	}()
+	if err = p.beginOp(); err != nil {
+		return "", err
+	}
+	defer p.endOp()
+	if err = requireToken(refreshTokenString); err != nil {
+		return "", err
+	}
+	if err = requireNonNilClaims(claims); err != nil {
+		return "", err
+	}
 
 	rc, err := p.validateCustomTokenFully(refreshTokenString, claims)
 	if err != nil {
@@ -518,6 +542,16 @@ func (p *Processor) RefreshInto(refreshTokenString string, claims CustomClaims) 
 	if rc.TokenType == TokenTypeAccess {
 		err = fmt.Errorf("%w: expected refresh token, got access token", ErrTokenTypeMismatch)
 		return "", err
+	}
+	// Deep creation constraints re-check for the built-in claims (see
+	// Refresh): custom types own their field rules via Validate, already run
+	// by validateCustomTokenFully. Runs after the type-routing check above so
+	// an access token reports ErrTokenTypeMismatch regardless of its fields.
+	if c, ok := claims.(*Claims); ok {
+		if verr := validateBuiltinClaims(c); verr != nil {
+			err = fmt.Errorf("%w: %w", ErrInvalidClaims, verr)
+			return "", err
+		}
 	}
 
 	if err := p.rotateRevoke(rc); err != nil {
@@ -649,10 +683,11 @@ func (p *Processor) ParseUnverified(tokenString string, claims any) error {
 // ParseInto verifies a token and populates the provided custom claims.
 // The claims parameter must be a pointer to a type implementing CustomClaims.
 // Returns the same claims pointer on success; a nil error means the token is
-// valid. On error the claims struct is reset to its zero value, so no
-// unverified token data survives in it (decoding precedes signature
-// verification); any pre-existing field values are also gone once the error
-// is returned.
+// valid. On ANY error — including a closed processor or an empty token, before
+// any decoding begins — the claims struct is reset to its zero value, so no
+// unverified token data and no pre-existing field values survive in it (this
+// makes a reused claims struct safe: stale authorization state from a previous
+// call cannot leak past a failed parse).
 // Deep creation constraints (length limits, injection patterns) are not
 // re-checked on parse; only the claims' Validate method runs (see
 // [CustomClaims]).
@@ -683,25 +718,32 @@ func (p *Processor) ParseUnverified(tokenString string, claims any) error {
 //		log.Fatal(err)
 //	}
 //	fmt.Println(result.(*MyClaims).UserID)
-func (p *Processor) ParseInto(tokenString string, claims CustomClaims) (CustomClaims, error) {
-	if err := p.beginOp(); err != nil {
+func (p *Processor) ParseInto(tokenString string, claims CustomClaims) (out CustomClaims, err error) {
+	// Registered before the guards so EVERY error path — closed processor,
+	// empty token, nil claims — zeroes the struct, matching the documented
+	// contract. Runs after endOp (LIFO), outside the read lock.
+	defer func() {
+		if err != nil {
+			resetClaimsOnFailure(claims)
+		}
+	}()
+	if err = p.beginOp(); err != nil {
 		return nil, err
 	}
 	defer p.endOp()
-	if err := requireToken(tokenString); err != nil {
+	if err = requireToken(tokenString); err != nil {
 		return nil, err
 	}
-	if err := requireNonNilClaims(claims); err != nil {
+	if err = requireNonNilClaims(claims); err != nil {
 		return nil, err
 	}
 
-	rc, err := p.validateCustomTokenFully(tokenString, claims)
+	var rc *RegisteredClaims
+	rc, err = p.validateCustomTokenFully(tokenString, claims)
 	if err != nil {
-		resetClaimsOnFailure(claims)
 		return nil, err
 	}
-	if err := p.checkRefreshAsAccess(rc.TokenType); err != nil {
-		resetClaimsOnFailure(claims)
+	if err = p.checkRefreshAsAccess(rc.TokenType); err != nil {
 		return nil, err
 	}
 
@@ -744,9 +786,11 @@ func requireToken(tokenString string) error {
 	return nil
 }
 
-// globalRateLimitKey keys the processor-wide bucket inside the dedicated
-// global limiter. The NUL prefix cannot collide with subject keys: control
-// characters are rejected from subject strings during claims validation.
+// globalRateLimitKey keys the processor-wide bucket. Collision with subject
+// keys is structurally impossible: this constant is the only key ever passed
+// to globalRateLimiter (a dedicated instance built in New), while subject
+// keys — validated claim fields, or unvalidated RateLimitKeyer output — only
+// ever reach the subject limiter.
 const globalRateLimitKey = "\x00:global"
 
 // checkRateLimit enforces the global bucket first, then the per-subject
@@ -901,7 +945,7 @@ func (p *Processor) validateTokenInternal(tokenString string) (Claims, error) {
 		return Claims{}, ErrInvalidToken
 	}
 
-	if err := p.checkTypHeader(token.Typ); err != nil {
+	if err := p.checkTypHeader(token.Typ, token.TypPresent); err != nil {
 		return Claims{}, err
 	}
 

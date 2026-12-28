@@ -54,7 +54,10 @@ type CustomClaims interface {
 // to provide a rate limit key when the Subject field is empty. (The built-in
 // *Claims does not need it: its key resolves Subject → UserID → Username.)
 // If not implemented, rate limiting is skipped for requests whose custom claims
-// carry an empty Subject.
+// carry an empty Subject. The returned string is used verbatim as the subject
+// limiter's key — it does not go through claims-field validation, so keep it
+// a stable identifier (the built-in fields reject control characters;
+// RateLimitKey output is trusted to do the same).
 //
 // Example:
 //
@@ -233,7 +236,7 @@ func validateTokenIntoCustomClaims(p *Processor, tokenString string, claims Cust
 		return ErrInvalidToken
 	}
 
-	if err := p.checkTypHeader(token.Typ); err != nil {
+	if err := p.checkTypHeader(token.Typ, token.TypPresent); err != nil {
 		return err
 	}
 

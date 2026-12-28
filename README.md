@@ -357,7 +357,7 @@ cfg.RateLimitRate = 100            // Max requests per subject per window (Defau
 cfg.RateLimitWindow = time.Minute  // Per-user rate limit window (Default: 1 * time.Minute)
 cfg.RateLimiter = nil              // Optional: custom RateLimitProvider implementation
 cfg.EnableGlobalRateLimit = false  // Processor-wide bucket over all operations (Default: false)
-cfg.GlobalRateLimitRate = 1000     // Default: 10x RateLimitRate
+cfg.GlobalRateLimitRate = 1000     // Default: 10x RateLimitRate (capped at 1000000)
 cfg.GlobalRateLimitWindow = time.Minute
 
 // === Clock provider (optional, for testing) ===
@@ -379,7 +379,7 @@ deploying, review these opt-in flags:
 |---------|---------|-------------|-----|
 | `RequireExpiration` | `false` | `true` | Tokens without `exp` never expire (RFC 8725 §3.1) |
 | `RejectRefreshAsAccess` | `false` | `true` | A 7-day refresh token otherwise works as an access credential via `Parse` |
-| `RejectTypMismatch` | `false` | `true` (single-format apps) | Rejects tokens whose `typ` header is present but not `JWT` (RFC 8725 §3.11); typ-less tokens stay accepted |
+| `RejectTypMismatch` | `false` | `true` (single-format apps) | Rejects tokens whose `typ` header is present but not `JWT` (RFC 8725 §3.11) — a present-but-non-string or empty typ counts as present; typ-less tokens stay accepted |
 | `EnableRateLimit` | `false` | `true` | Per-subject limiting keys on Subject → UserID → Username |
 | `EnableGlobalRateLimit` | `false` | `true` | Processor-wide backstop for subject rotation; also covers custom claims types that resolve no rate-limit key |
 
@@ -518,7 +518,7 @@ func protectedHandler(processor *jwt.Processor) http.HandlerFunc {
 ## Security Features
 
 ### Input Validation
-- **Secret Key Requirements**: Minimum 32/48/64 bytes for HS256/HS384/HS512 (RFC 7518 §3.0.2) with entropy validation
+- **Secret Key Requirements**: Minimum 32/48/64 bytes for HS256/HS384/HS512 (RFC 7518 §3.2) with entropy validation
 - **Claims Validation**: String length limits, array size limits, control character filtering
 - **Pattern Detection**: Blocks suspicious patterns (XSS, SQL injection, path traversal)
 - **Size Limits**: Maximum 256 bytes per string field, 100 items per array (creation), 50 keys in Extra
@@ -590,7 +590,7 @@ if err != nil {
 | `ErrRefreshRotationFailed` | Rotation enabled and revoking the old refresh token failed |
 | `ErrBlacklistTTLCapped` | Token blacklisted, but its remaining validity exceeds the entry TTL cap (30d) or it has no exp; the entry was written and the token becomes acceptable again once the entry expires |
 | `ErrExpirationRequired` | Token missing exp while `RequireExpiration` set |
-| `ErrTypHeaderMismatch` | Token `typ` header is present but not `JWT` while `RejectTypMismatch` set (typ-less tokens stay accepted) |
+| `ErrTypHeaderMismatch` | Token `typ` header is present but not `JWT` while `RejectTypMismatch` set — non-string and empty typ count as present (typ-less tokens stay accepted) |
 | `ErrInvalidClaims` | Claims validation failed |
 | `ErrRateLimitExceeded` | Rate limit exceeded |
 | `ErrBlacklistNotConfigured` | Blacklist operation without configuration |
