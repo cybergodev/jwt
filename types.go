@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strconv"
 	"sync"
 	"time"
 
@@ -26,58 +25,45 @@ func NewNumericDate(t time.Time) NumericDate {
 	return NumericDate{Time: t}
 }
 
-// MarshalJSON implements json.Marshaler for NumericDate.
-// Returns the Unix timestamp as a JSON number. Returns "null" for the zero
-// time and for values outside [0, maxValidTimestamp] (pre-1970 dates and
-// far-future timestamps); UnmarshalJSON rejects such values outright, so
-// they cannot round-trip.
-//
-// The receiver is a value so that marshaling a Claims value (not a pointer)
-// also emits Unix numbers: with a pointer receiver, encoding/json cannot
-// find the method on non-addressable values and would fall back to
-// time.Time's RFC3339 string format, breaking interoperability. The library
-// itself always marshals claims through pointers, so its output is unchanged.
-//
-// The "null" results are freshly allocated per call: a shared pre-allocated
-// slice handed to callers would let one mutation of the returned buffer
-// corrupt every future "null" emitted package-wide. This method is off the
-// library's hot paths (AppendJSON emits the literal directly), so the cost
-// is confined to reflection-driven marshaling of user types.
+// MarshalJSON implements json.Marshaler for NumericDate. A zero time emits "null";
+// any other value emits its Unix timestamp as a JSON number.
+// A non-zero out-of-range value (pre-1970, or beyond the maximum representable timestamp —
+// UnmarshalJSON rejects both, so they cannot round-trip) is a marshal error, not a silent null:
+// null would decode back to the zero time,
+// turning an exp-bearing value into a credential that never expires.
+// The receiver is a value so that marshaling a Claims value (not a pointer) also emits Unix numbers:
+// with a pointer receiver,
+// encoding/json cannot find the method on non-addressable values and would fall back to time.Time's RFC3339 string format,
+// breaking interoperability. The library itself always marshals claims through pointers,
+// so its own output is unchanged.
 func (date NumericDate) MarshalJSON() ([]byte, error) {
-	if date.IsZero() {
-		return []byte("null"), nil
-	}
-
-	unix := date.Unix()
-	if unix < 0 || unix > maxValidTimestamp {
-		return []byte("null"), nil
-	}
-
-	// Format into a 20-byte buffer (max int64 is 19 digits). AppendInt returns a
-	// slice over buf; buf escapes to the heap as the return value, but this still
-	// avoids the extra string→[]byte copy that strconv.FormatInt would require.
-	var buf [20]byte
-	return strconv.AppendInt(buf[:0], unix, 10), nil
+	// Single source of truth with appendNumericDate (claims_json.go):
+	// same range check, same encoding, same error text.
+	// appendNumericDate(nil, ...) builds fresh output per call,
+	// so no shared "null" slice can be mutated by one caller and corrupt later ones.
+	// AppendJSON emits the literal directly, so this path is off the library's hot paths.
+	return appendNumericDate(nil, date)
 }
 
-// maxInt64Div10 and maxInt64Mod10 together form the standard int64 overflow
-// guard for base-10 parsing. Used by parseDecimalInt64.
+// maxInt64Div10 and maxInt64Mod10 together form the standard int64 overflow guard for base-10 parsing.
+// Used by parseDecimalInt64.
 const (
 	maxInt64Div10 = (1<<63 - 1) / 10
 	maxInt64Mod10 = (1<<63 - 1) % 10 // == 7
 )
 
-// parseDecimalInt64 parses a non-negative base-10 integer from b without
-// allocating a string. Returns the value and true on success, or 0 and false
-// if b is empty or contains any byte outside '0'..'9' — which also rejects
-// negative numbers, decimals, and trailing characters (matching strconv.ParseInt
-// for these cases). Values that would overflow int64 are rejected; this MUST be
-// detected here rather than by a post-parse range check, because a wrapped
-// (negative) result would silently bypass such a check.
+// parseDecimalInt64 parses a non-negative base-10 integer from b without allocating a string.
+// Returns the value and true on success,
+// or 0 and false if b is empty or contains any byte outside '0'..'9' —
+// which also rejects negative numbers, decimals,
+// and trailing characters (matching strconv.ParseInt for these cases).
+// Values that would overflow int64 are rejected;
+// this MUST be detected here rather than by a post-parse range check,
+// because a wrapped (negative) result would silently bypass such a check.
 //
-// It exists so NumericDate.UnmarshalJSON can avoid the string(b) allocation
-// that strconv.ParseInt would require on the hot validation path (profiling
-// showed NumericDate.UnmarshalJSON accounting for ~18% of validation allocations).
+// It exists so NumericDate.UnmarshalJSON can avoid the string(b) allocation,
+// which strconv.ParseInt would require on the hot validation path;
+// profiling showed it at ~18% of validation allocations.
 func parseDecimalInt64(b []byte) (int64, bool) {
 	if len(b) == 0 {
 		return 0, false
@@ -88,8 +74,8 @@ func parseDecimalInt64(b []byte) (int64, bool) {
 			return 0, false
 		}
 		digit := int64(c - '0')
-		// Reject before the multiply would overflow int64. When n equals
-		// maxInt64Div10 exactly, only digits <= maxInt64Mod10 (7) are safe.
+		// Reject before the multiply would overflow int64. When n equals maxInt64Div10 exactly,
+		// only digits <= maxInt64Mod10 (7) are safe.
 		if n > maxInt64Div10 || (n == maxInt64Div10 && digit > maxInt64Mod10) {
 			return 0, false
 		}
@@ -99,12 +85,19 @@ func parseDecimalInt64(b []byte) (int64, bool) {
 }
 
 // UnmarshalJSON implements json.Unmarshaler for NumericDate.
-// Parses a JSON number or string as a Unix timestamp.
-//
-// The hot path (a valid numeric timestamp) is allocation-free: quote stripping
-// and integer parsing both operate on the input bytes directly. The only string
-// conversion happens in the error branch, which is cold.
+// Parses a JSON number or string as a Unix timestamp; only integer timestamps are accepted.
+// Fractional seconds, exponent forms, and negative values are rejected:
+// they are legal per RFC 7519 §2 and accepted by some issuers, and rejecting them fails closed —
+// tokens from such an issuer are refused outright rather than silently truncated.
+// null and the empty string ("") both set the zero time — an absent claim,
+// so RequireExpiration still fails closed on a missing exp.
+// On the claims decode paths a rejection routes the field back to encoding/json,
+// whose error and decoded value are authoritative.
+// A nil receiver reports an error (encoding/json itself never invokes Unmarshaler on a nil pointer).
 func (date *NumericDate) UnmarshalJSON(b []byte) error {
+	if date == nil {
+		return errors.New("numeric date: unmarshal into nil receiver")
+	}
 	if len(b) == 0 {
 		date.Time = time.Time{}
 		return nil
@@ -116,8 +109,7 @@ func (date *NumericDate) UnmarshalJSON(b []byte) error {
 		return nil
 	}
 
-	// Strip surrounding quotes (some JWTs encode dates as JSON strings) by
-	// reslicing the input bytes rather than converting to a string.
+	// Strip surrounding quotes (some JWTs encode dates as JSON strings) by reslicing the input bytes rather than converting to a string.
 	d := b
 	if len(d) >= 2 && d[0] == '"' && d[len(d)-1] == '"' {
 		d = d[1 : len(d)-1]
@@ -134,12 +126,14 @@ func (date *NumericDate) UnmarshalJSON(b []byte) error {
 		return nil
 	}
 
+	// Hot path (a valid numeric timestamp):
+	// quote stripping and integer parsing operate on the input bytes directly;
+	// only the cold error branch converts to a string.
 	unix, ok := parseDecimalInt64(d)
 	if !ok {
-		// Cold path: allocate only to report the offending value. The echo is
-		// sanitized/truncated — b is attacker-influenced payload bytes and
-		// must not carry control characters or unbounded content into error
-		// text (log-injection / log-flooding guard).
+		// Cold path: allocate only to report the offending value.
+		// The echo is sanitized/truncated — b is attacker-influenced payload bytes,
+		// and must not carry control characters or unbounded content into error text (log-injection / log-flooding guard).
 		return fmt.Errorf("invalid time format: expected unix timestamp, got %s", internal.SanitizeEcho(string(b), 64))
 	}
 
@@ -157,28 +151,38 @@ type SigningMethod string
 
 // Supported signing methods.
 const (
-	// HMAC signing methods (symmetric)
+	// SigningMethodHS256 is HMAC-SHA256 (symmetric); requires a 32-byte key (RFC 7518 §3.2).
 	SigningMethodHS256 SigningMethod = "HS256"
+	// SigningMethodHS384 is HMAC-SHA384 (symmetric); requires a 48-byte key.
 	SigningMethodHS384 SigningMethod = "HS384"
+	// SigningMethodHS512 is HMAC-SHA512 (symmetric); requires a 64-byte key.
 	SigningMethodHS512 SigningMethod = "HS512"
 
-	// RSA signing methods (asymmetric, PKCS#1 v1.5)
+	// SigningMethodRS256 is RSA PKCS#1 v1.5 with SHA-256 (asymmetric).
 	SigningMethodRS256 SigningMethod = "RS256"
+	// SigningMethodRS384 is RSA PKCS#1 v1.5 with SHA-384 (asymmetric).
 	SigningMethodRS384 SigningMethod = "RS384"
+	// SigningMethodRS512 is RSA PKCS#1 v1.5 with SHA-512 (asymmetric).
 	SigningMethodRS512 SigningMethod = "RS512"
 
-	// RSA-PSS signing methods (asymmetric, recommended over PKCS#1 v1.5)
-	// SigningMethodPS256 uses RSA-PSS with SHA-256.
+	// SigningMethodPS256 is RSA-PSS with SHA-256 (asymmetric; recommended over PKCS#1 v1.5).
 	SigningMethodPS256 SigningMethod = "PS256"
-	// SigningMethodPS384 uses RSA-PSS with SHA-384.
+	// SigningMethodPS384 is RSA-PSS with SHA-384 (asymmetric).
 	SigningMethodPS384 SigningMethod = "PS384"
-	// SigningMethodPS512 uses RSA-PSS with SHA-512.
+	// SigningMethodPS512 is RSA-PSS with SHA-512 (asymmetric).
 	SigningMethodPS512 SigningMethod = "PS512"
 
-	// ECDSA signing methods (asymmetric)
+	// SigningMethodES256 is ECDSA with SHA-256 over the P-256 curve (asymmetric).
 	SigningMethodES256 SigningMethod = "ES256"
+	// SigningMethodES384 is ECDSA with SHA-384 over the P-384 curve (asymmetric).
 	SigningMethodES384 SigningMethod = "ES384"
+	// SigningMethodES512 is ECDSA with SHA-512 over the P-521 curve (asymmetric).
 	SigningMethodES512 SigningMethod = "ES512"
+
+	// SigningMethodEdDSA is EdDSA (Ed25519, RFC 8032 pure signing) — asymmetric.
+	// Signing requires *ed25519.PrivateKey; verification accepts *ed25519.PublicKey (or the private key).
+	// Ed25519 signs deterministically (no randomness) with a fixed 64-byte signature.
+	SigningMethodEdDSA SigningMethod = "EdDSA"
 )
 
 // Token type constants used in the RegisteredClaims TokenType field.
@@ -200,12 +204,13 @@ func (m SigningMethod) isHMAC() bool {
 	return false
 }
 
-// isAsymmetric returns true if the signing method uses asymmetric algorithms (RSA/ECDSA).
+// isAsymmetric returns true if the signing method uses asymmetric algorithms (RSA/ECDSA/Ed25519).
 func (m SigningMethod) isAsymmetric() bool {
 	switch m {
 	case SigningMethodRS256, SigningMethodRS384, SigningMethodRS512,
 		SigningMethodPS256, SigningMethodPS384, SigningMethodPS512,
-		SigningMethodES256, SigningMethodES384, SigningMethodES512:
+		SigningMethodES256, SigningMethodES384, SigningMethodES512,
+		SigningMethodEdDSA:
 		return true
 	}
 	return false
@@ -224,7 +229,9 @@ type RegisteredClaims struct {
 	// Subject (sub) identifies the principal that is the subject of the token.
 	Subject string `json:"sub,omitempty"`
 	// Audience (aud) identifies the recipients the token is intended for.
-	// Validated against Config.ExpectedAudience when that field is set.
+	// Validated against Config.ExpectedAudience when that field is set;
+	// token creation never fills it automatically —
+	// set it explicitly or a processor configured with ExpectedAudience rejects its own tokens.
 	Audience StringOrSlice `json:"aud,omitempty"`
 	// ExpiresAt (exp) is the time after which the token must no longer be accepted.
 	ExpiresAt NumericDate `json:"exp"`
@@ -238,35 +245,32 @@ type RegisteredClaims struct {
 	TokenType string `json:"token_type,omitempty"`
 }
 
-// StringOrSlice holds a []string that can be unmarshaled from either
-// a JSON string or a JSON array of strings, per RFC 7519 §4.1.3.
+// StringOrSlice holds a []string that can be unmarshaled from either a JSON string or a JSON array of strings,
+// per RFC 7519 §4.1.3.
 type StringOrSlice []string
 
-// UnmarshalJSON implements json.Unmarshaler for StringOrSlice.
-// The common shapes — a plain unescaped-ASCII string, or an array of them —
-// decode via the same strict scanner the Claims fast path uses (see
-// claims_json.go), skipping encoding/json's machinery. Any other input
-// (escapes, non-ASCII, other JSON types) falls back to encoding/json, which
-// owns the authoritative result including error values.
+// UnmarshalJSON implements json.Unmarshaler for StringOrSlice. The common shapes —
+// a plain unescaped-ASCII string, or an array of them —
+// decode via the same strict scanner the Claims fast path uses (see claims_json.go),
+// skipping encoding/json's machinery. Any other input (escapes, non-ASCII,
+// other JSON types) falls back to encoding/json,
+// which owns the authoritative result including error values.
+// A nil receiver reports an error (encoding/json itself never invokes Unmarshaler on a nil pointer).
 func (s *StringOrSlice) UnmarshalJSON(b []byte) error {
+	if s == nil {
+		return errors.New("string or slice: unmarshal into nil receiver")
+	}
 	if len(b) == 0 {
 		*s = nil
 		return nil
 	}
 	if b[0] == '"' {
-		if end, err := scanJSONString(b, 0); err == nil && jsonTailIsSpace(b, end) == nil {
-			inner := b[1 : end-1]
-			plain := true
-			for k := range inner {
-				if inner[k] == '\\' || inner[k] >= 0x80 {
-					plain = false
-					break
-				}
-			}
-			if plain {
-				*s = []string{string(inner)}
-				return nil
-			}
+		// plain comes from scanJSONString's classified pass:
+		// true means the string is escape-free ASCII and can be copied verbatim;
+		// anything else falls to encoding/json, which owns unquoting and its errors.
+		if end, plain, err := scanJSONString(b, 0); err == nil && jsonTailIsSpace(b, end) == nil && plain {
+			*s = []string{string(b[1 : end-1])}
+			return nil
 		}
 		var single string
 		if err := json.Unmarshal(b, &single); err != nil {
@@ -275,9 +279,8 @@ func (s *StringOrSlice) UnmarshalJSON(b []byte) error {
 		*s = []string{single}
 		return nil
 	}
-	// Decode-side element cap: enforced inside fastStringArray for every
-	// shape, so declined shapes cannot reach the encoding/json fallback below
-	// unbounded (pre-verification DoS amplification guard).
+	// Decode-side element cap: enforced inside fastStringArray for every shape,
+	// so declined shapes cannot reach the encoding/json fallback below unbounded (pre-verification DoS amplification guard).
 	if items, err := fastStringArray(b); err == nil {
 		*s = items
 		return nil
@@ -314,13 +317,13 @@ func (c *RegisteredClaims) reset() {
 
 // Claims represents JWT claims with custom application-specific fields.
 //
-// String field values may legitimately contain tab, newline, and carriage
-// return (every other control character is rejected at creation); escape
-// claim values before writing them to logs — a newline inside Username or
-// Role forges log lines downstream.
+// String field values may legitimately contain tab, newline,
+// and carriage return (every other control character is rejected at creation);
+// escape claim values before writing them to logs —
+// a newline inside Username or Role forges log lines downstream.
 type Claims struct {
-	// UserID is the application-specific user identifier. Either UserID or
-	// Username must be non-empty for a claim set to pass validation.
+	// UserID is the application-specific user identifier.
+	// Either UserID or Username must be non-empty for a claim set to pass validation.
 	UserID string `json:"user_id,omitempty"`
 	// Username is a human-readable user name.
 	Username string `json:"username,omitempty"`
@@ -330,11 +333,11 @@ type Claims struct {
 	Permissions []string `json:"permissions,omitempty"`
 	// Scopes is a list of OAuth-style scope strings granted to the subject.
 	Scopes []string `json:"scopes,omitempty"`
-	// Extra holds arbitrary additional claim fields. Accepted value types are
-	// the JSON scalars (nil, bool, int, int64, float64), string, []string,
-	// and a flat []any of those — exactly the shapes token decoding produces —
-	// so parsed claims round-trip through Create. Nested maps and arrays are
-	// rejected by validation.
+	// Extra holds arbitrary additional claim fields.
+	// Accepted value types are the JSON scalars (nil, bool, int, int64, float64), string,
+	// []string, and a flat []any of those — exactly the shapes token decoding produces —
+	// so parsed claims round-trip through Create.
+	// Nested maps and arrays are rejected by validation.
 	Extra map[string]any `json:"extra,omitempty"`
 	// SessionID associates the token with a server-side session.
 	SessionID string `json:"session_id,omitempty"`
@@ -366,10 +369,8 @@ var claimsPool = sync.Pool{
 }
 
 func getClaims() *Claims {
-	// No reset here: putClaims zeroes every *Claims before pooling it, and the
-	// pool's New returns a zero value, so a recycled object is already clean.
-	// The second reset this function used to perform was pure dead work on
-	// every parse (a full ~300-byte struct clear).
+	// No reset here: putClaims zeroes every *Claims before pooling it,
+	// and the pool's New returns a zero value, so a recycled object is already clean.
 	return claimsPool.Get().(*Claims)
 }
 

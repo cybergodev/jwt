@@ -4,6 +4,63 @@ All notable changes to the cybergodev/jwt library will be documented in this fil
 
 ---
 
+## v1.3.1 - Hardened Defaults, EdDSA & Key Rotation, Parse Hardening (2026-12-31)
+
+### Breaking
+
+- `DefaultConfig()` flips four security flags to true — `RequireExpiration`, `RequireJTI`, `RejectRefreshAsAccess`, `RejectTypMismatch`; foreign tokens without `exp`/`jti`, refresh-as-access reuse, or `typ` mismatches are now rejected (tokens this library mints are unaffected; opt out per flag by setting it back to false)
+- `BlacklistConfig.EnableAutoCleanup` removed — the field was inert (the built-in store always auto-cleans); delete it from config literals
+
+### Added
+
+- EdDSA signing — `SigningMethodEdDSA` (Ed25519, RFC 8037) with fixed 64-byte signatures and key-shape validation
+- `Config.VerificationKeys` — kid-keyed public keys for verification-side rotation; kid-bearing headers select the key (`ErrUnknownKeyID` when unmatched)
+- `Config.ExpectedSubject` — exact-match `sub` gate on every verification path including `Revoke`/`IsRevoked` (`ErrTokenInvalidSubject`)
+- `Config.RejectFutureIat` — opt-in future-`iat` rejection (RFC 8725 §3.6; `ErrTokenInvalidIssuedAt`)
+- `Config.StrictTokenTypes` — opt-in exact `token_type` matching for Parse/Refresh (RFC 8725 §3.5)
+- `Config.RequireJTI` — reject jti-less tokens with `ErrTokenMissingID`, closing the revocation-bypass gap (default on — see Breaking)
+- crit-header policy: any `crit` header parameter rejected on every parse path (RFC 7515 §4.1.11) with `ErrCritHeaderUnsupported`
+- `ErrClaimsTooLarge` — `Create` fails closed when JSON escape expansion would mint a token that `Parse` rejects as oversized
+- Typed-nil `Clock`/`RateLimiter`/blacklist `Store` rejected at `New` with `ErrInvalidConfig` (previously panicked at first use)
+
+### Changed
+
+- `typ` presence semantics: a present-but-non-string or empty `typ` counts as present and is rejected under `RejectTypMismatch` (RFC 8725 §3.11)
+- `Refresh`/`RefreshInto` re-run creation constraints on the refresh token — shared-key issuers can no longer launder field values `Create` would reject into fresh access tokens
+- Refresh error precedence: an access token always reports `ErrTokenTypeMismatch` regardless of field validity
+- Rate-limited refresh no longer burns the old token — the rate-limit gate now precedes rotation revocation
+- Rate limiter refills on the monotonic clock: wall-clock steps can no longer freeze or early-refill buckets; window clamped to 30 days, `MaxKeys` to `MaxInt32`
+- `NumericDate` fails closed: out-of-range dates error on marshal instead of emitting `null` (which decoded to a token without expiration); decode stays integer-only
+- Header structural policy (crit/duplicate-alg/depth) runs before map materialization — hostile headers cost zero allocations to reject; nesting capped at 9999 levels
+- Token size bounds widened so documented-max claims round-trip (`maxDecodedSize` 64→128 KiB, `maxTokenLength` 128→192 KiB); `[]string` extra values capped at 100 elements
+- Over-cap merged `extra` maps hard-reject with `ErrClaimsArrayTooLarge` instead of silently decoding
+- Background-path panic containment: GC-fallback store `Close` panics and cleanup-goroutine panics can no longer crash the process
+- Example programs numbered 01–08 as a simple-to-complex learning path (`go run ./examples/<NN_name>`)
+- Docs suite and godoc audited end-to-end against the source; README error tables, limits and defaults re-verified
+
+### Fixed
+
+- SECURITY: decode-cap bypass via Unicode fold aliases (`ſcopes` → `Scopes`) and unbounded key-declined segments — forged payloads no longer materialize 10k+ elements pre-verification
+- SECURITY: `Close` no longer abandons its write lock when user code (custom store/limiter `Close`) panics — subsequent operations previously deadlocked
+- Nil-receiver guards: `(*Claims)(nil)` `Validate`/`GetRegisteredClaims` and `NumericDate`/`StringOrSlice` `UnmarshalJSON` report errors instead of panicking
+- Re-revoking an existing ID at capacity no longer evicts unrelated entries or fires false `OnActiveEviction` callbacks
+- Derived global-rate-limit default capped at the bound — subject rates near the limit previously failed at `New`
+- Refill grant overflow for direct `NewRateLimiter` users with extreme `maxRate` (bucket previously stalled until full refill)
+- `ParseInto`/`RefreshInto` zero the caller's claims struct even when a panicking `Validate` unwinds
+- `ParseUnverified` rejects empty signature segments, matching the verified paths
+- kid-bearing headers now route through key selection — previously the fast path silently fell back to `VerificationKey`
+- Zero-time `FixedClock` (value, pointer, or wrapper form) rejected at `New` — it previously disabled expiration checks
+
+### Performance
+
+- Validation −4–8% across paired A/B rounds: SWAR claims scanning, copy-free HMAC verify, canonical-header fast path, empty-blacklist fast path
+- Operation lock sharded into 16 cache-line-padded RWMutexes: concurrent validation −3–6%, concurrent creation −4–5%
+- Batched base64url encoder on every sign path (~15% faster at JWT sizes; output byte-identical)
+- Word-wise shard hashing for blacklist/limiter keys: 36-byte jti lookup 14.5→5.8 ns
+- Test suite consolidated (259→221 functions); coverage 94.4%→96.9% (root), 96.5% (internal)
+
+---
+
 ## v1.3.0 - Security Hardening, Sharded Concurrency & Performance (2026-12-09)
 
 ### Breaking

@@ -1,12 +1,10 @@
-# JWT 库 - 高性能 Go JWT 解决方案
+# Go JWT 库
 
-[![Go 版本](https://img.shields.io/badge/Go-1.25+-blue.svg)](https://golang.org)
+[![Go 版本](https://img.shields.io/github/go-mod/go-version/cybergodev/jwt)](https://github.com/cybergodev/jwt/blob/main/go.mod)
 [![pkg.go.dev](https://pkg.go.dev/badge/github.com/cybergodev/jwt.svg)](https://pkg.go.dev/github.com/cybergodev/jwt)
 [![许可证](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
-[![安全性](https://img.shields.io/badge/Security-Production%20Ready-green.svg)](docs/SECURITY.md)
-[![线程安全](https://img.shields.io/badge/thread%20safe-yes-brightgreen.svg)](https://github.com/cybergodev/jwt)
 
-一个**生产就绪的 Go JWT 库**，专注于安全性、性能和易用性。提供清晰的结构化配置 API，内置令牌撤销和速率限制功能。
+仅依赖 Go 标准库的 JWT 库：支持 HMAC、RSA、RSA-PSS、ECDSA 与 EdDSA（Ed25519）签名，内置令牌撤销、速率限制与加固的验证默认值，提供结构化配置 API。
 
 **[English Documentation](README.md)** | **[www.cybergo.dev/jwt](https://www.cybergo.dev/jwt)**
 
@@ -14,16 +12,16 @@
 
 ## 核心特性
 
-- **精简 API** - 用最少的代码创建、验证和撤销令牌
-- **安全优先** - 输入验证、速率限制、令牌撤销和安全密钥处理
-- **性能优化** - 对象池和高效内存管理
-- **零依赖** - 完全基于 Go 标准库构建
-- **生产就绪** - 线程安全操作、可配置黑名单和全面的错误处理
-- **多种算法** - 支持 HMAC、RSA、RSA-PSS 和 ECDSA 签名方法
+- **精简 API** —— 几行代码即可创建、验证和撤销令牌
+- **输入验证** —— 长度限制、控制字符过滤、注入模式检测、解码侧 DoS 上限
+- **性能** —— 热路径上的对象池与单遍声明编码（见[性能指南](docs/PERFORMANCE.md)）
+- **零依赖** —— 完全基于 Go 标准库构建
+- **线程安全** —— 所有 `Processor` 操作均 goroutine 安全（见[并发指南](docs/CONCURRENCY.md)）
+- **多种算法** —— HMAC、RSA、RSA-PSS、ECDSA 和 EdDSA（Ed25519）签名方法
 
 ## 安装
 
-需要 **Go 1.25** 或更高版本。
+需要 **Go 1.26** 或更高版本。
 
 ```bash
 go get github.com/cybergodev/jwt
@@ -110,18 +108,19 @@ func main() {
     cfg.AccessTokenTTL = 15 * time.Minute
     cfg.RefreshTokenTTL = 7 * 24 * time.Hour
     cfg.Issuer = "my-app"
-    cfg.SigningMethod = jwt.SigningMethodHS512
+    // HMAC 密钥下限：HS256/HS384/HS512 分别为 32/48/64 字节。示例密钥为
+    // 44 字节，满足 HS256；使用 HS384/HS512 时请换更长的密钥。
+    cfg.SigningMethod = jwt.SigningMethodHS256
 
     // 可选：启用速率限制
     cfg.EnableRateLimit = true
     cfg.RateLimitRate = 100
     cfg.RateLimitWindow = time.Minute
 
-    // 可选：配置黑名单
+    // 可选：配置黑名单（以下为默认值；内置存储始终自动清理）
     cfg.Blacklist = jwt.BlacklistConfig{
-        MaxSize:           100000,
-        CleanupInterval:   5 * time.Minute,
-        EnableAutoCleanup: true,
+        MaxSize:         100000,
+        CleanupInterval: 5 * time.Minute,
     }
 
     processor, err := jwt.New(cfg)
@@ -246,7 +245,22 @@ cfg.SigningMethod = jwt.SigningMethodES256
 
 并在 import 中加入 `"crypto/ecdsa"` 和 `"crypto/elliptic"`。
 
-> **VerificationKey**：对于仅验证的服务，可将 `cfg.VerificationKey` 设置为公钥。设置后，验证使用 `VerificationKey` 而非从 `SigningKey` 派生公钥。完整示例参见 [非对称签名示例](examples/asymmetric/main.go)。
+Ed25519（EdDSA——确定性签名，固定 64 字节签名）：
+
+```go
+pub, priv, err := ed25519.GenerateKey(rand.Reader)
+if err != nil {
+    log.Fatal(err)
+}
+cfg.SigningKey = &priv // *ed25519.PrivateKey
+cfg.SigningMethod = jwt.SigningMethodEdDSA
+```
+
+并在 import 中加入 `"crypto/ed25519"`。
+
+> **VerificationKey**：对于仅验证的服务，可将 `cfg.VerificationKey` 设置为公钥。设置后，验证使用 `VerificationKey` 而非从 `SigningKey` 派生公钥。完整示例参见 [非对称签名示例](examples/04_asymmetric/main.go)。
+>
+> **VerificationKeys（kid 轮换）**：将 `cfg.VerificationKeys` 设置为 key-ID → 公钥 的映射，即可接受 `kid` 头命中条目的令牌——适用于验证密钥轮换期。无 `kid` 的令牌仍按 `VerificationKey` 验证。仅非对称算法；未知的 `kid` 以 `ErrUnknownKeyID` 拒绝。
 
 ### 自定义声明类型
 
@@ -327,36 +341,42 @@ cfg := jwt.DefaultConfig()
 
 // === 签名配置（选择其一）===
 cfg.SecretKey = "Kx9#mP2$vL8@nQ5!wR7&tY3^uI6*oE4%aS1+dF0-gH9~"  // 用于 HMAC 算法
-cfg.SigningKey = privateKey                                  // 用于 RSA/ECDSA (*rsa.PrivateKey 或 *ecdsa.PrivateKey)
-cfg.VerificationKey = publicKey                              // 可选：仅用于验证的公钥
+// cfg.SecretKeyBytes = keyBytes                              // []byte 形式——两者只能设其一；New 后可自行清零原切片
+cfg.SigningKey = privateKey                                  // 用于 RSA/ECDSA/Ed25519 (*rsa.PrivateKey、*ecdsa.PrivateKey 或 *ed25519.PrivateKey)
+cfg.VerificationKey = publicKey                              // 可选：仅用于验证的公钥（无 kid 的令牌）
+// cfg.VerificationKeys = map[string]any{"new-key-id": pub}  // 可选：按 kid 索引的验证密钥（密钥轮换；仅非对称算法）
 cfg.SigningMethod = jwt.SigningMethodHS256                   // 见下表
 
 // === 令牌设置 ===
 cfg.AccessTokenTTL = 15 * time.Minute
 cfg.RefreshTokenTTL = 7 * 24 * time.Hour
 cfg.Issuer = "my-app"
-cfg.ExpectedAudience = "my-api"                              // 可选：拒绝不匹配 aud 的令牌
-cfg.RequireExpiration = true                                 // 可选：拒绝缺少 exp 的令牌（默认 false）
-cfg.RejectRefreshAsAccess = true                             // 可选：拒绝传给 Parse 的刷新令牌（默认 false）
-cfg.RejectTypMismatch = true                                 // 可选：拒绝 typ 头存在但不是 "JWT" 的令牌（默认 false）
+cfg.ExpectedAudience = "my-api"                              // 可选：验证 aud 必须包含此值，留空则不验证
+cfg.ExpectedSubject = "svc-a"                                // 可选：验证 sub 必须精确等于此值，留空则不验证
+cfg.RequireExpiration = true                                 // 默认 true：验证令牌必须携带 exp，false 则不验证
+cfg.RequireJTI = true                                        // 默认 true：验证令牌必须携带 jti，false 则不验证
+cfg.RejectRefreshAsAccess = true                             // 默认 true：验证令牌不是刷新令牌，false 则不验证
+cfg.RejectTypMismatch = true                                 // 默认 true：验证 typ 头（存在时）必须是 JWT，false 则不验证
+cfg.RejectFutureIat = false                                  // 可选（默认 false）：拒绝 iat 超前 ClockSkew 以上的未来时间戳
+// cfg.StrictTokenTypes = true                               // 可选（默认 false）：token_type 必须精确为 "access"（Parse）/ "refresh"（Refresh）
 cfg.RotateRefreshTokens = true                               // 可选：一次性刷新令牌；签发新令牌前撤销旧令牌（默认 false）
-cfg.ClockSkew = 30 * time.Second                             // 可选：exp/nbf 时钟漂移容忍（默认 0）
+cfg.ClockSkew = 30 * time.Second                             // 可选：exp/nbf/iat 时钟漂移容忍（默认 0）
 
 // === 黑名单设置（嵌入在 Config 中）===
 cfg.Blacklist = jwt.BlacklistConfig{
-    MaxSize:           100000,        // 默认：100000
-    CleanupInterval:   5 * time.Minute,  // 默认：5 * time.Minute
-    EnableAutoCleanup: true,          // 默认：true
-    Store:             nil,           // 可选：自定义 BlacklistStore 实现
+    MaxSize:          100000,           // 默认：100000
+    CleanupInterval:  5 * time.Minute,  // 默认：5 * time.Minute
+    OnActiveEviction: nil,              // 可选：仅内置存储生效——饱和逐出导致仍活跃的撤销被丢弃时触发一次（fail-open 时刻）；设置 Store 后忽略
+    Store:            nil,              // 可选：自定义 BlacklistStore 实现
 }
 
 // === 速率限制 ===
 cfg.EnableRateLimit = true
-cfg.RateLimitRate = 100            // 每个窗口最大请求数（默认：100）
+cfg.RateLimitRate = 100            // 每主体每窗口的最大请求数（默认：100）
 cfg.RateLimitWindow = time.Minute  // 每用户速率限制窗口（默认：1 * time.Minute）
 cfg.RateLimiter = nil              // 可选：自定义 RateLimitProvider 实现
 cfg.EnableGlobalRateLimit = false  // 处理器级全局限流桶（默认：false）
-cfg.GlobalRateLimitRate = 1000     // 默认：RateLimitRate 的 10 倍
+cfg.GlobalRateLimitRate = 1000     // 默认：RateLimitRate 的 10 倍（上限 1000000）
 cfg.GlobalRateLimitWindow = time.Minute
 
 // === 时钟提供器（可选，用于测试）===
@@ -371,32 +391,39 @@ defer processor.Close()
 
 ### 生产环境安全清单
 
-`DefaultConfig()` 以向后兼容为先，而非安全加固。部署前请检查以下可选开关：
+四个加固开关默认**开启**——本库铸造的每个令牌都携带 `exp`、`jti`、`token_type` 与 `typ:"JWT"`，签发与验证均使用本库的部署不受影响。这些开关约束的是外部签发的令牌；消费第三方令牌时请复核，将开关设为 `false` 即可恢复历史验收行为：
 
-| 配置项 | 默认值 | 建议值 | 原因 |
-|--------|--------|--------|------|
-| `RequireExpiration` | `false` | `true` | 缺少 `exp` 的令牌永不过期（RFC 8725 §3.1） |
-| `RejectRefreshAsAccess` | `false` | `true` | 否则 7 天有效期的刷新令牌可通过 `Parse` 当作访问凭据使用 |
-| `RejectTypMismatch` | `false` | `true`（单一格式应用） | 拒绝 typ 头存在但不是 `JWT` 的令牌（RFC 8725 §3.11）；无 typ 头的令牌仍被接受 |
-| `EnableRateLimit` | `false` | `true` | 每主体限流的 key 依次取 Subject → UserID → Username |
-| `EnableGlobalRateLimit` | `false` | `true` | 处理器级兜底桶，防主体轮换绕过；同时覆盖无限流 key 的自定义 claims 类型 |
+| 配置项 | 默认值 | 为何默认开启 | 何时关闭 |
+|--------|--------|--------------|----------|
+| `RequireExpiration` | `true` | 缺少 `exp` 的令牌永不过期（RFC 8725 §3.1） | 消费遗留签发方的无 exp 令牌 |
+| `RequireJTI` | `true` | 缺少 `jti` 的令牌绕过所有撤销检查且无法被撤销 | 不使用撤销且消费无 jti 的令牌 |
+| `RejectRefreshAsAccess` | `true` | 否则 7 天有效期的刷新令牌可通过 `Parse` 当作访问凭据使用 | 存在将刷新令牌投递到访问端点的遗留流程 |
+| `RejectTypMismatch` | `true` | 拒绝 typ 头存在但不是 `JWT` 的令牌（RFC 8725 §3.11）——存在但非字符串或空字符串的 typ 视为存在；无 typ 头的令牌仍被接受 | 消费 RFC 9068 风格令牌（`typ: "at+jwt"`）或其他非 JWT typ 约定；注意旧版本铸造的令牌携带截断的 `typ: "JW"`，在该默认值下需重新签发 |
+
+仍为可选开启（默认 `false`）：
+
+| 配置项 | 建议值 | 原因 |
+|--------|--------|------|
+| `EnableRateLimit` | `true` | 每主体限流的 key 依次取 Subject → UserID → Username |
+| `EnableGlobalRateLimit` | `true` | 处理器级兜底桶，防主体轮换绕过；同时覆盖无限流 key 的自定义 claims 类型 |
 
 ### 支持的签名方法
 
 | 方法 | 类型 | 描述 |
 |------|------|------|
-| `SigningMethodHS256` | HMAC | SHA-256（默认，推荐 HMAC） |
-| `SigningMethodHS384` | HMAC | SHA-384 |
-| `SigningMethodHS512` | HMAC | SHA-512 |
+| `SigningMethodHS256` | HMAC | SHA-256（默认；密钥 ≥ 32 字节） |
+| `SigningMethodHS384` | HMAC | SHA-384（密钥 ≥ 48 字节） |
+| `SigningMethodHS512` | HMAC | SHA-512（密钥 ≥ 64 字节） |
 | `SigningMethodRS256` | RSA | SHA-256（2048+ 位密钥） |
-| `SigningMethodRS384` | RSA | SHA-384 |
-| `SigningMethodRS512` | RSA | SHA-512 |
+| `SigningMethodRS384` | RSA | SHA-384（2048+ 位密钥） |
+| `SigningMethodRS512` | RSA | SHA-512（2048+ 位密钥） |
 | `SigningMethodPS256` | RSA-PSS | SHA-256（2048+ 位密钥，推荐优于 RS*） |
-| `SigningMethodPS384` | RSA-PSS | SHA-384 |
-| `SigningMethodPS512` | RSA-PSS | SHA-512 |
+| `SigningMethodPS384` | RSA-PSS | SHA-384（2048+ 位密钥） |
+| `SigningMethodPS512` | RSA-PSS | SHA-512（2048+ 位密钥） |
 | `SigningMethodES256` | ECDSA | SHA-256（P-256 曲线） |
 | `SigningMethodES384` | ECDSA | SHA-384（P-384 曲线） |
 | `SigningMethodES512` | ECDSA | SHA-512（P-521 曲线） |
+| `SigningMethodEdDSA` | EdDSA | Ed25519（确定性签名，固定 64 字节签名；用 `*ed25519.PrivateKey` 签名，`*ed25519.PublicKey` 验证） |
 
 ## 声明结构
 
@@ -497,6 +524,10 @@ func protectedHandler(processor *jwt.Processor) http.HandlerFunc {
     return func(w http.ResponseWriter, r *http.Request) {
         authHeader := r.Header.Get("Authorization")
         tokenString := strings.TrimPrefix(authHeader, "Bearer ")
+        if tokenString == authHeader {
+            http.Error(w, "无效的授权格式", http.StatusUnauthorized)
+            return
+        }
 
         claims, err := processor.Parse(tokenString)
         if err != nil {
@@ -504,7 +535,7 @@ func protectedHandler(processor *jwt.Processor) http.HandlerFunc {
             return
         }
 
-        json.NewEncoder(w).Encode(map[string]interface{}{
+        json.NewEncoder(w).Encode(map[string]string{
             "message": "访问已授权",
             "user":    claims.Username,
             "role":    claims.Role,
@@ -516,17 +547,18 @@ func protectedHandler(processor *jwt.Processor) http.HandlerFunc {
 ## 安全特性
 
 ### 输入验证
-- **密钥要求**：HS256/HS384/HS512 分别最少 32/48/64 字节（RFC 7518 §3.0.2），带熵验证
+- **密钥要求**：HS256/HS384/HS512 分别最少 32/48/64 字节（RFC 7518 §3.2），带熵验证
 - **声明验证**：字符串长度限制、数组大小限制、控制字符过滤
 - **模式检测**：阻止可疑模式（XSS、SQL 注入、路径遍历）
 - **大小限制**：每个字符串字段最多 256 字节，每个数组 100 项（创建时），Extra 最多 50 个键
-- **解析加固**：拒绝重复的 `alg` 头字段；声明数组在解码时最多 1000 个元素；`ParseInto`/`RefreshInto` 失败时调用方声明结构体会被重置为零值，不残留未验证数据
+- **解析加固**：拒绝重复的 `alg` 头字段；声明数组在解码时最多 1000 个元素，Extra 映射合并后最多 1000 个条目；`ParseInto`/`RefreshInto` 失败时调用方声明结构体会被重置为零值，不残留未验证数据
 
 ### 令牌安全
 - **算法验证**：严格的签名方法验证（防止算法混淆攻击）
+- **头部加固**：拒绝重复的 `alg` 头、`crit` 参数（RFC 7515 §4.1.11）与不安全算法；忽略头部携带的密钥材料（`jku`/`x5c`）——密钥只来自配置。`kid` 头仅作为运维配置的 `VerificationKeys` 映射的索引使用（验证侧密钥轮换）；默认配置下 `kid` 同样被忽略
 - **令牌撤销**：支持可配置清理的黑名单
-- **过期强制**：自动验证 `exp` 和 `nbf` 声明
-- **颁发者/受众验证**：可选的颁发者和受众声明验证
+- **过期强制**：自动验证 `exp` 和 `nbf` 声明；可选 `RejectFutureIat` 拒绝荒谬的未来 `iat` 时间戳（RFC 8725 §3.6）
+- **颁发者/主体/受众验证**：颁发者验证始终开启（`Issuer` 为空时取默认值 `jwt-service`，无法关闭）；主体（`ExpectedSubject`）与受众（`ExpectedAudience`）验证可选
 
 ### 运营安全
 - **速率限制**：令牌桶算法，每用户限制
@@ -547,9 +579,8 @@ if err != nil {
     case errors.Is(err, jwt.ErrTokenRevoked):
         // 令牌已被撤销
     case errors.Is(err, jwt.ErrInvalidToken):
-        // 令牌格式错误或签名无效
-    case errors.Is(err, jwt.ErrRateLimitExceeded):
-        // 超过速率限制
+        // 令牌格式错误或签名无效（解析路径还会在此哨兵下包装
+        // ErrAlgorithmMismatch / ErrCritHeaderUnsupported / ErrClaimsArrayTooLarge）
     case errors.Is(err, jwt.ErrTokenNotValidYet):
         // 令牌 nbf 声明在未来
     case errors.Is(err, jwt.ErrTokenInvalidIssuer):
@@ -572,25 +603,31 @@ if err != nil {
 
 | 错误 | 描述 |
 |------|------|
-| `ErrInvalidConfig` | 配置验证失败 |
-| `ErrInvalidSecretKey` | 密钥太短或太弱 |
+| `ErrInvalidConfig` | 配置验证失败（包括 `SecretKey` 与 `SecretKeyBytes` 同时设置） |
+| `ErrInvalidSecretKey` | 密钥缺失、过短或过弱——还包括密钥类型错误、ECDSA 曲线不匹配 |
 | `ErrInvalidSigningMethod` | 不支持的签名方法 |
-| `ErrInvalidToken` | 令牌格式错误或签名无效 |
+| `ErrInvalidToken` | 令牌格式错误或签名无效（解析路径的包装哨兵：`ErrAlgorithmMismatch`、`ErrCritHeaderUnsupported`、`ErrClaimsArrayTooLarge` 可经 `errors.Is` 命中） |
+| `ErrClaimsArrayTooLarge` | 解码后的声明数组或 `Extra` map 超过 1000 元素解码上限（验签前 DoS 防护） |
+| `ErrClaimsTooLarge` | 声明负载的 JSON 编码超过签名侧大小上限（解码后约 128 KiB）——不铸造令牌（Create/CreateRefresh/Refresh/RefreshInto） |
 | `ErrEmptyToken` | 提供了空令牌字符串 |
 | `ErrAlgorithmMismatch` | 令牌算法与配置方法不匹配 |
+| `ErrCritHeaderUnsupported` | 令牌头部携带 `crit` 参数——一律拒绝；本库不实现任何 critical 扩展（RFC 7515 §4.1.11） |
 | `ErrTokenRevoked` | 令牌存在于黑名单中 |
 | `ErrTokenExpired` | 令牌已过期 |
 | `ErrTokenNotValidYet` | 令牌 nbf 声明在未来 |
 | `ErrTokenInvalidIssuer` | 令牌颁发者不匹配 |
+| `ErrTokenInvalidSubject` | 令牌主体不匹配配置的主体（`ExpectedSubject`） |
 | `ErrTokenInvalidAudience` | 令牌受众不匹配 |
-| `ErrTokenMissingID` | 令牌缺少 jti 声明 |
-| `ErrTokenTypeMismatch` | 刷新操作收到错误类型的令牌 |
-| `ErrRefreshRotationFailed` | 启用旋转但撤销旧刷新令牌失败 |
-| `ErrBlacklistTTLCapped` | 令牌已加入黑名单,但其剩余有效期超过条目 TTL 上限(30 天)或没有 exp;条目已写入,条目过期后该令牌将重新变为可接受 |
-| `ErrExpirationRequired` | 设置 `RequireExpiration` 但令牌缺少 exp |
-| `ErrTypHeaderMismatch` | 设置 `RejectTypMismatch` 时,令牌 typ 头存在但不是 `JWT`(缺少 typ 头的令牌仍被接受) |
+| `ErrTokenInvalidIssuedAt` | 设置 `RejectFutureIat` 时令牌 `iat` 超前 `ClockSkew` 以上（默认关闭） |
+| `ErrUnknownKeyID` | 令牌 `kid` 未命中 `VerificationKeys` 中的任何密钥（验证路径下包装在 `ErrInvalidToken` 内） |
+| `ErrTokenMissingID` | 令牌缺少 jti 声明——轮换依赖它；设置 `RequireJTI` 后验证路径也会拒绝无 jti 的令牌（默认开启） |
+| `ErrTokenTypeMismatch` | 刷新操作收到非刷新令牌；或 `RejectRefreshAsAccess`（默认开启）下刷新令牌被投递给 Parse/ParseInto；或 `StrictTokenTypes`（可选）下验证路径收到任何非精确 token_type 值 |
+| `ErrRefreshRotationFailed` | 启用轮换但撤销旧刷新令牌失败 |
+| `ErrBlacklistTTLCapped` | 令牌已加入黑名单，但其剩余有效期超过条目 TTL 上限（30 天）或没有 exp；条目已写入，条目过期后该令牌将重新变为可接受 |
+| `ErrExpirationRequired` | 设置 `RequireExpiration` 但令牌缺少 exp（默认开启） |
+| `ErrTypHeaderMismatch` | 设置 `RejectTypMismatch` 时，令牌 typ 头存在但不是 `JWT`（非字符串与空字符串 typ 视为存在；缺少 typ 头的令牌仍被接受）（默认开启） |
 | `ErrInvalidClaims` | 声明验证失败 |
-| `ErrRateLimitExceeded` | 超过速率限制 |
+| `ErrRateLimitExceeded` | 超过速率限制（仅 Create/CreateRefresh/Refresh/RefreshInto——验证路径不会返回该错误） |
 | `ErrBlacklistNotConfigured` | 黑名单未配置 |
 | `ErrProcessorClosed` | 处理器已关闭 |
 | `ErrProcessorNotInitialized` | Processor 为零值构造而未经 `New` 初始化 |
@@ -622,9 +659,9 @@ processor, err := jwt.New(cfg)
 ```go
 // 完整配置 — 只覆盖需要的字段
 cfg := jwt.DefaultConfig()
-cfg.SecretKey = "Kx9#mP2$vL8@nQ5!wR7&tY3^uI6*oE4%aS1+dF0-gH9~"
+cfg.SecretKey = "Kx9#mP2$vL8@nQ5!wR7&tY3^uI6*oE4%aS1+dF0-gH9~" // 44 字节：满足 HS256（HS384/HS512 需 48/64）
 cfg.Issuer = "my-app"
-cfg.SigningMethod = jwt.SigningMethodHS512
+cfg.SigningMethod = jwt.SigningMethodHS256
 processor, err := jwt.New(cfg)
 ```
 
@@ -666,7 +703,7 @@ type RateLimitKeyer interface {
 }
 ```
 
-内置 `*Claims` 无需实现该接口:其限流 key 依次取 Subject → UserID → Username,因此仅含 Username 的声明同样受限流约束。
+内置 `*Claims` 无需实现该接口：其限流 key 依次取 Subject → UserID → Username，因此仅含 Username 的声明同样受限流约束。
 
 ### 可扩展接口
 
@@ -686,7 +723,7 @@ type RedisStore struct {
 }
 
 func (s *RedisStore) Add(tokenID string, expiresAt time.Time) error {
-    return s.client.Set(ctx, "blacklist:"+tokenID, "1", time.Until(expiresAt)).Err()
+    return s.client.Set(context.Background(), "blacklist:"+tokenID, "1", time.Until(expiresAt)).Err()
 }
 
 func (s *RedisStore) Contains(tokenID string) (bool, error) {
@@ -710,6 +747,8 @@ cfg.Blacklist = jwt.BlacklistConfig{
 |------|------|
 | `NumericDate` | JSON 数值日期（Unix 时间戳），用于 JWT 时间声明 |
 | `NewNumericDate(t time.Time) NumericDate` | 从 time.Time 创建 NumericDate |
+
+> **NumericDate 互操作说明**：解码只接受整数 Unix 时间戳——小数（`1.5`）、指数（`1e3`）与负数一律拒绝（fail-closed），尽管 RFC 7519 §2 技术上允许它们；使用此类时间戳的签发方所签令牌会被拒绝。编码写入 Unix 秒（亚秒精度被静默截断），仅在超出范围时（早于 1970、超过 9999 年）报错。
 | `StringOrSlice` | 受众声明类型 — 符合 RFC 7519，接受字符串或数组 |
 | `RateLimiter` | 内置令牌桶速率限制器（实现 `RateLimitProvider`） |
 | `NewRateLimiter(maxRate int, window time.Duration) *RateLimiter` | 创建新的速率限制器 |
@@ -729,7 +768,7 @@ rl.Close()
 
 // 默认黑名单配置
 blCfg := jwt.DefaultBlacklistConfig()
-// MaxSize: 100000, CleanupInterval: 5 * time.Minute, EnableAutoCleanup: true
+// MaxSize: 100000, CleanupInterval: 5 * time.Minute
 ```
 
 ## 详细文档
@@ -748,7 +787,3 @@ blCfg := jwt.DefaultBlacklistConfig()
 ## 许可证
 
 MIT 许可证 - 详见 [LICENSE](LICENSE) 文件。
-
----
-
-如果这个项目对您有帮助，请给它一个 Star！

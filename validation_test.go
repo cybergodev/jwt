@@ -41,6 +41,8 @@ func TestValidationClaimsEdgeCases(t *testing.T) {
 		{"nested array in extra", Claims{UserID: "user1", Username: "testuser", Extra: map[string]any{"matrix": []any{[]any{1, 2}}}}, true},
 		{"map inside any-slice", Claims{UserID: "user1", Username: "testuser", Extra: map[string]any{"objs": []any{map[string]any{"k": "v"}}}}, true},
 		{"too many any-slice items", Claims{UserID: "user1", Username: "testuser", Extra: map[string]any{"big": make([]any, 101)}}, true},
+		{"too many string-slice items", Claims{UserID: "user1", Username: "testuser", Extra: map[string]any{"big": make([]string, 101)}}, true},
+		{"max allowed string-slice items", Claims{UserID: "user1", Username: "testuser", Extra: map[string]any{"tags": make([]string, 100)}}, false},
 		{"dangerous string in any-slice", Claims{UserID: "user1", Username: "testuser", Extra: map[string]any{"evil": []any{"<script>alert(1)</script>"}}}, true},
 		{"unsupported extra type channel", Claims{UserID: "user1", Username: "testuser", Extra: map[string]any{"ch": make(chan int)}}, true},
 		{"too long extra key", Claims{UserID: "user1", Username: "testuser", Extra: map[string]any{strings.Repeat("a", 257): "value"}}, true},
@@ -136,10 +138,10 @@ func makeMapWithNFields(n int) map[string]any {
 	return m
 }
 
-// TestExtraJSONScalarRoundTrip covers the Create→Parse→Create symmetry: the
-// value shapes token decoding produces (float64 numbers, bools, null, []any
-// arrays) are accepted by Create, so externally issued claims carrying them
-// can be re-signed.
+// TestExtraJSONScalarRoundTrip covers the Create→Parse→Create symmetry:
+// the value shapes token decoding produces (float64 numbers, bools, null,
+// []any arrays) are accepted by Create,
+// so externally issued claims carrying them can be re-signed.
 func TestExtraJSONScalarRoundTrip(t *testing.T) {
 	processor, err := newTestProcessor(testSecretKey)
 	if err != nil {
@@ -180,9 +182,9 @@ func TestExtraJSONScalarRoundTrip(t *testing.T) {
 	}
 }
 
-// TestMaliciousStringPatterns exercises the injection-pattern detector on a
-// string field (Username) via Create: hostile patterns are rejected,
-// legitimate look-alikes pass, and CreateRefresh enforces the same rules.
+// TestMaliciousStringPatterns exercises the injection-pattern detector on a string field (Username) via Create:
+// hostile patterns are rejected, legitimate look-alikes pass,
+// and CreateRefresh enforces the same rules.
 func TestMaliciousStringPatterns(t *testing.T) {
 	processor, err := newTestProcessor(testSecretKey)
 	if err != nil {
@@ -215,20 +217,19 @@ func TestMaliciousStringPatterns(t *testing.T) {
 		{"Email address", "user@example.com", false},
 		{"HTTPS URL", "https://example.com/profile", false},
 		{"Name with apostrophe", "John O'Brien", false},
-		// Boundary: "javascript" without the colon is a plain word; the pattern
-		// only matches with its full "javascript:" length.
+		// Boundary: "javascript" without the colon is a plain word;
+		// the pattern only matches with its full "javascript:" length.
 		{"javascript without colon", "javascript", false},
 		// Boundary: exactly maxStringLength (256) is allowed, 257 is not.
 		{"exactly max length", strings.Repeat("a", 256), false},
 		{"over max length", strings.Repeat("a", 257), true},
-		// The length limit counts bytes (len), not runes: a 100-character
-		// multibyte string is 300 bytes and exceeds the cap.
+		// The length limit counts bytes (len), not runes:
+		// a 100-character multibyte string is 300 bytes and exceeds the cap.
 		{"100 multibyte chars (300 bytes)", strings.Repeat("世", 100), true},
 		{"85 multibyte chars (255 bytes)", strings.Repeat("世", 85), false},
-		// The pattern detector is byte-based ASCII matching: visually similar
-		// non-ASCII sequences are NOT the ASCII attack patterns and pass
-		// (no unicode normalization or folding happens either way). The rows
-		// must not embed real ASCII patterns — "alert(" alone is dangerous.
+		// The pattern detector is byte-based ASCII matching:
+		// visually similar non-ASCII sequences are NOT the ASCII attack patterns and pass (no unicode normalization or folding happens either way).
+		// The rows must not embed real ASCII patterns — "alert(" alone is dangerous.
 		{"fullwidth script tag", "＜script＞ページ", false},
 		{"cyrillic homoglyph javascript URI", "javasсript:страница", false},
 		{"NFD decomposed text", "café@example.com", false},
@@ -247,17 +248,30 @@ func TestMaliciousStringPatterns(t *testing.T) {
 		})
 	}
 
-	// CreateRefresh routes through the same sanitizer and must reject
-	// dangerous patterns identically.
+	// CreateRefresh routes through the same sanitizer and must reject dangerous patterns identically.
 	claims := &Claims{UserID: "<script>alert('xss')</script>", Username: "test"}
 	if _, err := processor.CreateRefresh(claims); err == nil {
 		t.Error("CreateRefresh should reject dangerous patterns")
 	}
 }
 
-// TestValidateRegisteredClaimsStrings exercises the registered-claims string
-// sanitizer directly: length limits and injection patterns on Issuer,
-// Subject, ID and Audience.
+// TestAllDangerousPatternsDetected walks every dangerousPatterns entry through matchPatternsAt's mask routing directly:
+// a pattern that its own first-byte mask fails to route to a match means the init derivation of patternMask dropped it —
+// a silent detection hole the end-to-end table above (representative patterns only) would not necessarily catch.
+// The second half pins the common false-positive shape ("permission" embeds "on") as non-matching.
+func TestAllDangerousPatternsDetected(t *testing.T) {
+	for i, pattern := range dangerousPatterns {
+		if !matchPatternsAt(pattern, 0, patternMask[pattern[0]]) {
+			t.Errorf("dangerousPatterns[%d] %q: not matched at position 0 — mask or pre-filter derivation dropped it", i, pattern)
+		}
+	}
+	if matchPatternsAt("permission", 8, patternMask['o']) {
+		t.Error(`matchPatternsAt("permission", 8) matched: "on" prefix must not false-positive`)
+	}
+}
+
+// TestValidateRegisteredClaimsStrings exercises the registered-claims string sanitizer directly:
+// length limits and injection patterns on Issuer, Subject, ID and Audience.
 func TestValidateRegisteredClaimsStrings(t *testing.T) {
 	tests := []struct {
 		name      string
@@ -291,14 +305,14 @@ func TestValidateRegisteredClaimsStrings(t *testing.T) {
 // --- Clock gates (moved from processor_test.go: timing is validation) ---
 
 // TestClockSkew covers the Config.ClockSkew leeway applied to exp and nbf.
-// A zero ClockSkew preserves the historical strict timing checks (regression
-// guard); a positive ClockSkew widens the acceptance window symmetrically.
+// A zero ClockSkew preserves the historical strict timing checks (regression guard);
+// a positive ClockSkew widens the acceptance window symmetrically.
 func TestClockSkew(t *testing.T) {
 	now := time.Date(2026, 6, 20, 12, 0, 0, 0, time.UTC)
 
 	// issue signs a token whose ExpiresAt = now+expOff and NotBefore = now+nbfOff.
-	// Create does not run timing checks, so past/future timestamps are accepted
-	// at issuance; timing is enforced on the Parse path.
+	// Create does not run timing checks, so past/future timestamps are accepted at issuance;
+	// timing is enforced on the Parse path.
 	issue := func(t *testing.T, p *Processor, expOff, nbfOff time.Duration) string {
 		t.Helper()
 		c := &Claims{UserID: "skew-user", Username: "test"}
@@ -322,8 +336,8 @@ func TestClockSkew(t *testing.T) {
 		{"exp just past, no skew -> expired", 0, -10 * time.Second, 0, ErrTokenExpired},
 		{"exp just past, within skew -> valid", skew, -10 * time.Second, 0, nil},
 		{"exp past beyond skew -> expired", skew, -40 * time.Second, 0, ErrTokenExpired},
-		// Exact boundary: expiry is now.After(exp+skew), so exp == now (with
-		// zero skew) is the last instant the token is still accepted.
+		// Exact boundary: expiry is now.After(exp+skew),
+		// so exp == now (with zero skew) is the last instant the token is still accepted.
 		{"exp exactly now, no skew -> still valid", 0, 0, 0, nil},
 		{"nbf just future, no skew -> not valid yet", 0, time.Hour, 10 * time.Second, ErrTokenNotValidYet},
 		{"nbf just future, within skew -> valid", skew, time.Hour, 10 * time.Second, nil},
@@ -407,8 +421,7 @@ func TestClockProviders(t *testing.T) {
 		}
 	})
 
-	// End-to-end: the injected clock drives the IssuedAt default, not the
-	// system clock.
+	// End-to-end: the injected clock drives the IssuedAt default, not the system clock.
 	t.Run("injected clock drives IssuedAt", func(t *testing.T) {
 		fixedTime := time.Date(2025, 6, 15, 12, 0, 0, 0, time.UTC)
 		p := newTestProcessorWithConfig(t, func(c *Config) { c.Clock = FixedClock{T: fixedTime} })

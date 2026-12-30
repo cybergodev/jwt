@@ -1,7 +1,7 @@
-// Package main implements the quickstart example: the smallest possible
-// create → parse → revoke loop with the jwt library.
+// Package main implements the quickstart example:
+// the smallest possible create → parse → revoke loop with the jwt library.
 //
-// Run with: go run ./examples/quickstart
+// Run with: go run ./examples/01_quickstart
 package main
 
 import (
@@ -16,8 +16,8 @@ func main() {
 	fmt.Println("JWT Library - Quickstart")
 	fmt.Println("========================")
 
-	// Step 1: Start from DefaultConfig() for sensible defaults, then set the
-	// fields you need. SecretKey is required for HMAC methods (>= 32 bytes).
+	// Step 1: Start from DefaultConfig() for sensible defaults, then set the fields you need.
+	// SecretKey is required for HMAC methods (>= 32 bytes).
 	cfg := jwt.DefaultConfig()
 	cfg.SecretKey = "Kx9#mP2$vL8@nQ5!wR7&tY3^uI6*oE4%aS1+dF0-gH9~jK2#bN5$cM8@xZ7&vB4!"
 
@@ -65,11 +65,11 @@ func main() {
 
 	fmt.Println("\nQuickstart complete!")
 	fmt.Println("\nNext steps:")
-	fmt.Println("  - examples/processor      - full configuration surface")
-	fmt.Println("  - examples/custom-claims  - custom claim types")
-	fmt.Println("  - examples/asymmetric     - RSA / RSA-PSS / ECDSA signing")
-	fmt.Println("  - examples/security       - error handling and rotation")
-	fmt.Println("  - examples/advanced       - rate limiting and blacklisting")
-	fmt.Println("  - examples/extensibility  - clock injection and pluggable backends")
-	fmt.Println("  - examples/web-server     - production web server example")
+	fmt.Println("  - examples/02_processor      - full configuration surface")
+	fmt.Println("  - examples/03_custom-claims  - custom claim types")
+	fmt.Println("  - examples/04_asymmetric     - RSA / RSA-PSS / ECDSA signing")
+	fmt.Println("  - examples/05_security       - error handling and rotation")
+	fmt.Println("  - examples/06_advanced       - rate limiting and blacklisting")
+	fmt.Println("  - examples/07_extensibility  - clock injection and pluggable backends")
+	fmt.Println("  - examples/08_web-server     - production web server example")
 }

@@ -39,14 +39,12 @@ func newECDSAMethod(name string, hash crypto.Hash, keySize int) *ecdsaSigningMet
 	return m
 }
 
+// Alg returns the JOSE alg identifier (e.g. "ES256").
 func (e *ecdsaSigningMethod) Alg() string {
 	return e.Name
 }
 
-func (e *ecdsaSigningMethod) Hash() crypto.Hash {
-	return e.HashFunc
-}
-
+// SignTo signs signingString and writes the fixed-width r||s base64url signature into dst.
 func (e *ecdsaSigningMethod) SignTo(dst []byte, signingString string, key any) (int, error) {
 	ecdsaKey, ok := key.(*ecdsa.PrivateKey)
 	if !ok {
@@ -80,12 +78,7 @@ func (e *ecdsaSigningMethod) SignTo(dst []byte, signingString string, key any) (
 	sigR.FillBytes(sig[:keyBytes])
 	sigS.FillBytes(sig[keyBytes:])
 
-	encodedLen := base64.RawURLEncoding.EncodedLen(len(sig))
-	if len(dst) < encodedLen {
-		return 0, fmt.Errorf("signature buffer too small: need %d, have %d", encodedLen, len(dst))
-	}
-	base64.RawURLEncoding.Encode(dst[:encodedLen], sig)
-	return encodedLen, nil
+	return encodeSignature(dst, sig)
 }
 
 var (
@@ -97,6 +90,7 @@ var (
 	}
 )
 
+// Sign is SignTo with a stack-allocated buffer sized for the largest curve (ES512).
 func (e *ecdsaSigningMethod) Sign(signingString string, key any) (string, error) {
 	var buf [176]byte // max ES512: 2*66=132 bytes → 176 base64 chars
 	n, err := e.SignTo(buf[:], signingString, key)
@@ -106,6 +100,7 @@ func (e *ecdsaSigningMethod) Sign(signingString string, key any) (string, error)
 	return string(buf[:n]), nil
 }
 
+// Verify checks an r||s base64url signature; a *ecdsa.PrivateKey is accepted (public half used).
 func (e *ecdsaSigningMethod) Verify(signingString string, signature string, key any) error {
 	ecdsaKey, ok := key.(*ecdsa.PublicKey)
 	if !ok {
@@ -123,9 +118,8 @@ func (e *ecdsaSigningMethod) Verify(signingString string, signature string, key 
 		return fmt.Errorf("ECDSA key cannot be nil")
 	}
 	if ecdsaKey.Curve == nil {
-		// Mirrors the SignTo guard: an empty key struct (nil curve) would
-		// panic in ecdsa.Verify once a correctly-sized signature passes the
-		// length check below.
+		// Mirrors the SignTo guard:
+		// an empty key struct (nil curve) would panic in ecdsa.Verify once a correctly-sized signature passes the length check below.
 		return fmt.Errorf("ECDSA key has nil curve")
 	}
 

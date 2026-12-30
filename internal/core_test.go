@@ -9,9 +9,10 @@ import (
 	"testing"
 )
 
-// Core signing-pipeline tests: the method registry, SignToken and
-// SignTokenHMAC round trips plus error branches, token ID generation,
-// signature reserve arithmetic, and key-strength analysis via IsWeakKey.
+// Core signing-pipeline tests: the method registry,
+// SignToken round trips through every claims entry path, beginSigning error branches,
+// pool drop guards, precomputed headers, signature reserve arithmetic,
+// and key-strength analysis via IsWeakKey and its unexported helpers.
 
 func TestGetInternalSigningMethod(t *testing.T) {
 	tests := []struct {
@@ -56,86 +57,96 @@ func TestGetInternalSigningMethod(t *testing.T) {
 	}
 }
 
-// TestSignTokenRoundTrip signs via SignToken and parses the result back with
-// ParseWithClaimsHMAC, verifying the payload survives the pooled-buffer
-// encode/sign/decode round trip (not just the three-part shape).
-func TestSignTokenRoundTrip(t *testing.T) {
-	method, err := GetInternalSigningMethod("HS256")
-	if err != nil {
-		t.Fatalf("GetInternalSigningMethod failed: %v", err)
-	}
-	claims := map[string]any{
-		"sub": "user123",
-		"exp": 1234567890,
-	}
-	key := []byte("test-secret-key-with-sufficient-length-32bytes")
+// fastAppenderClaims mimics the root Claims fast path:
+// AppendJSON writes the claims JSON directly into dst,
+// exercising beginSigning's JSONAppender branch.
+type fastAppenderClaims struct{}
 
-	tokenString, err := SignToken("HS256", claims, method, key)
-	if err != nil {
-		t.Fatalf("SignToken failed: %v", err)
-	}
-	if tokenString == "" {
-		t.Error("SignToken returned empty string")
-	}
-	parts := strings.Split(tokenString, ".")
-	if len(parts) != 3 {
-		t.Errorf("Expected 3 parts, got %d", len(parts))
-	}
-
-	// Round trip: the signed token must parse, verify, and carry the payload.
-	var decoded map[string]any
-	core, err := ParseWithClaimsHMAC(tokenString, &decoded, key, "HS256")
-	if err != nil {
-		t.Fatalf("ParseWithClaimsHMAC failed: %v", err)
-	}
-	defer ReleaseCore(core)
-	if !core.Valid {
-		t.Error("Parsed token should be valid")
-	}
-	if decoded["sub"] != "user123" {
-		t.Errorf("sub = %v, want user123", decoded["sub"])
-	}
-	if n, ok := decoded["exp"].(float64); !ok || int64(n) != 1234567890 {
-		t.Errorf("exp = %v, want 1234567890", decoded["exp"])
-	}
+func (fastAppenderClaims) AppendJSON(dst []byte) ([]byte, error) {
+	return append(dst, `{"user_id":"fast-path-user","exp":1750000000}`...), nil
 }
 
-// TestSignTokenHMACRoundTrip covers the type-specialized HMAC entry point
-// SignTokenHMAC, which the SignToken tests never reach: it must produce a
-// token that parses and verifies, and must reject a non-HMAC method.
-func TestSignTokenHMACRoundTrip(t *testing.T) {
-	hm, err := GetInternalSigningMethod("HS256")
-	if err != nil {
-		t.Fatalf("GetInternalSigningMethod failed: %v", err)
+// TestSignTokenRoundTrip signs and parses back every claims entry path the pipeline supports —
+// generic map claims (slow Encode path), the type-specialized SignTokenHMAC entry,
+// and the JSONAppender fast path the root Claims type takes —
+// verifying the payload survives the pooled-buffer encode/sign/decode round trip in each,
+// not just the three-part shape.
+func TestSignTokenRoundTrip(t *testing.T) {
+	tests := []struct {
+		name      string
+		sign      func(t testing.TB) string
+		wantField string
+		wantValue string
+	}{
+		{
+			name: "map claims via SignToken",
+			sign: func(t testing.TB) string {
+				claims := map[string]any{"sub": "user123", "exp": 1234567890}
+				token, err := SignToken("HS256", claims, mustInternalMethod(t, "HS256"), testHMACKey)
+				if err != nil {
+					t.Fatalf("SignToken failed: %v", err)
+				}
+				return token
+			},
+			wantField: "sub",
+			wantValue: "user123",
+		},
+		{
+			name: "type-specialized SignTokenHMAC",
+			sign: func(t testing.TB) string {
+				claims := map[string]any{"sub": "hmac-user", "exp": 1234567890}
+				token, err := SignTokenHMAC("HS256", claims, mustInternalMethod(t, "HS256"), testHMACKey)
+				if err != nil {
+					t.Fatalf("SignTokenHMAC failed: %v", err)
+				}
+				return token
+			},
+			wantField: "sub",
+			wantValue: "hmac-user",
+		},
+		{
+			name: "JSONAppender fast path",
+			sign: func(t testing.TB) string {
+				token, err := SignToken("HS256", fastAppenderClaims{}, mustInternalMethod(t, "HS256"), testHMACKey)
+				if err != nil {
+					t.Fatalf("SignToken(fast path) failed: %v", err)
+				}
+				return token
+			},
+			wantField: "user_id",
+			wantValue: "fast-path-user",
+		},
 	}
-	claims := map[string]any{"sub": "hmac-user", "exp": 1234567890}
-	key := []byte("test-secret-key-with-sufficient-length-32bytes")
 
-	tokenString, err := SignTokenHMAC("HS256", claims, hm, key)
-	if err != nil {
-		t.Fatalf("SignTokenHMAC failed: %v", err)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tokenString := tt.sign(t)
+			if tokenString == "" {
+				t.Fatal("sign returned empty string")
+			}
+			if parts := strings.Split(tokenString, "."); len(parts) != 3 {
+				t.Fatalf("token parts = %d, want 3", len(parts))
+			}
+
+			var decoded map[string]any
+			core, err := ParseWithClaimsHMAC(tokenString, &decoded, testHMACKey, "HS256")
+			if err != nil {
+				t.Fatalf("ParseWithClaimsHMAC failed: %v", err)
+			}
+			defer ReleaseCore(core)
+			if !core.Valid {
+				t.Error("Parsed token should be valid")
+			}
+			if decoded[tt.wantField] != tt.wantValue {
+				t.Errorf("%s = %v, want %q", tt.wantField, decoded[tt.wantField], tt.wantValue)
+			}
+		})
 	}
 
-	var decoded map[string]any
-	core, err := ParseWithClaimsHMAC(tokenString, &decoded, key, "HS256")
-	if err != nil {
-		t.Fatalf("ParseWithClaimsHMAC failed: %v", err)
-	}
-	defer ReleaseCore(core)
-	if !core.Valid {
-		t.Error("SignTokenHMAC output should verify")
-	}
-	if decoded["sub"] != "hmac-user" {
-		t.Errorf("sub = %v, want hmac-user", decoded["sub"])
-	}
-
-	// The non-HMAC-method guard: passing an RSA method must error, not panic
-	// or mis-sign.
-	rsaMethod, err := GetInternalSigningMethod("RS256")
-	if err != nil {
-		t.Fatalf("GetInternalSigningMethod(RS256) failed: %v", err)
-	}
-	if _, err := SignTokenHMAC("HS256", claims, rsaMethod, key); err == nil {
+	// The SignTokenHMAC non-HMAC-method guard: passing an RSA method must error,
+	// not panic or mis-sign.
+	rsaMethod := mustInternalMethod(t, "RS256")
+	if _, err := SignTokenHMAC("HS256", map[string]any{"sub": "u"}, rsaMethod, testHMACKey); err == nil {
 		t.Error("SignTokenHMAC with non-HMAC method should fail")
 	}
 }
@@ -148,15 +159,11 @@ func (brokenAppender) AppendJSON([]byte) ([]byte, error) {
 	return nil, errors.New("appender failure")
 }
 
-// TestSignTokenErrors covers the error branches of beginSigning shared by
-// SignToken and SignTokenHMAC: unknown algorithm, unencodable claims (slow
-// Encode path), and a failing JSONAppender (fast path).
+// TestSignTokenErrors covers the error branches of beginSigning shared by SignToken and SignTokenHMAC:
+// unknown algorithm, unencodable claims (slow Encode path), a failing JSONAppender (fast path),
+// and a rejected signing key (SignTo failure, wrapped).
 func TestSignTokenErrors(t *testing.T) {
-	method, err := GetInternalSigningMethod("HS256")
-	if err != nil {
-		t.Fatalf("GetInternalSigningMethod failed: %v", err)
-	}
-	key := []byte("test-secret-key-with-sufficient-length-32bytes")
+	method := mustInternalMethod(t, "HS256")
 
 	tests := []struct {
 		name   string
@@ -169,138 +176,103 @@ func TestSignTokenErrors(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if _, err := SignToken(tt.alg, tt.claims, method, key); err == nil {
+			if _, err := SignToken(tt.alg, tt.claims, method, testHMACKey); err == nil {
 				t.Error("SignToken should fail")
 			}
-			if _, err := SignTokenHMAC(tt.alg, tt.claims, method, key); err == nil {
+			if _, err := SignTokenHMAC(tt.alg, tt.claims, method, testHMACKey); err == nil {
 				t.Error("SignTokenHMAC should fail")
 			}
 		})
 	}
 
-	// The SignTo failure path: valid header, encodable claims, but a key the
-	// method rejects — the error must be wrapped ("failed to sign token").
-	rsaMethod, err := GetInternalSigningMethod("RS256")
-	if err != nil {
-		t.Fatalf("GetInternalSigningMethod(RS256) failed: %v", err)
-	}
+	// The SignTo failure path: valid header, encodable claims, but a key the method rejects —
+	// the error must be wrapped ("failed to sign token").
+	rsaMethod := mustInternalMethod(t, "RS256")
 	if _, err := SignToken("RS256", map[string]any{"sub": "u"}, rsaMethod, "string-key"); err == nil {
 		t.Error("SignToken with a rejected signing key should fail")
 	}
 }
 
-// TestReleaseEncoderBufDropsOversized pins the encoder-path pool guard
-// (putEncoderBuf): a payload that grows the pooled bytes.Buffer past 4096
-// bytes must be dropped rather than pooled, so one large custom-claims token
-// cannot pin its size in every pooled slot until GC. The small-payload
-// positive control proves the pool still recycles normal buffers.
-func TestReleaseEncoderBufDropsOversized(t *testing.T) {
-	method, err := GetInternalSigningMethod("HS256")
-	if err != nil {
-		t.Fatalf("GetInternalSigningMethod failed: %v", err)
-	}
-	key := []byte("test-secret-key-with-sufficient-length-32bytes")
+// bigAppenderClaims is a JSONAppender whose payload outgrows claimsBufPool's 4096-byte drop guard.
+type bigAppenderClaims struct{}
 
-	sign := func(field string) {
-		// map claims take the slow Encode path (no JSONAppender), which is the
-		// only consumer of encoderBufPool.
-		claims := map[string]any{field: strings.Repeat("x", 8192)}
-		if _, err := SignToken("HS256", claims, method, key); err != nil {
+func (bigAppenderClaims) AppendJSON(dst []byte) ([]byte, error) {
+	dst = append(dst, `{"pad":"`...)
+	dst = append(dst, strings.Repeat("x", 8192)...)
+	return append(dst, `","sub":"big"}`...), nil
+}
+
+// TestPoolDropGuards pins the 4096-byte pool guards shared by the signing pipeline's three buffers:
+// a payload that grows a pooled buffer past the cap must be dropped rather than pooled,
+// so one large token cannot pin its size in every pooled slot until GC.
+// Each subtest carries a small-payload positive control proving the pool still recycles normal buffers.
+func TestPoolDropGuards(t *testing.T) {
+	method := mustInternalMethod(t, "HS256")
+
+	t.Run("encoderBuf on success path", func(t *testing.T) {
+		// map claims take the slow Encode path, the only encoderBufPool consumer.
+		if _, err := SignToken("HS256", map[string]any{"sub": "u"}, method, testHMACKey); err != nil {
+			t.Fatalf("SignToken (small): %v", err)
+		}
+		eb := encoderBufPool.Get().(*encoderBuf)
+		if got := eb.buf.Cap(); got > 4096 {
+			t.Fatalf("small payload: pooled encoder buffer cap = %d, want <= 4096", got)
+		}
+		putEncoderBuf(eb)
+
+		claims := map[string]any{"big": strings.Repeat("x", 8192)}
+		if _, err := SignToken("HS256", claims, method, testHMACKey); err != nil {
 			t.Fatalf("SignToken: %v", err)
 		}
-	}
+		eb = encoderBufPool.Get().(*encoderBuf)
+		if got := eb.buf.Cap(); got > 4096 {
+			t.Fatalf("oversized payload: pooled encoder buffer cap = %d, want <= 4096 (buffer was not dropped)", got)
+		}
+		putEncoderBuf(eb)
+	})
 
-	// Positive control: a small payload's buffer stays in the pool at its
-	// original capacity.
-	if _, err := SignToken("HS256", map[string]any{"sub": "u"}, method, key); err != nil {
-		t.Fatalf("SignToken (small): %v", err)
-	}
-	eb := encoderBufPool.Get().(*encoderBuf)
-	if got := eb.buf.Cap(); got > 4096 {
-		t.Fatalf("small payload: pooled encoder buffer cap = %d, want <= 4096", got)
-	}
-	putEncoderBuf(eb) // hand back for the next stage to reuse
+	t.Run("encoderBuf on error path", func(t *testing.T) {
+		// Unencodable claims leave a partial Encode behind;
+		// the guard must still drop the (possibly grown) buffer.
+		claims := map[string]any{
+			"big":  strings.Repeat("x", 8192),
+			"chan": make(chan int), // unencodable: forces the Encode error branch
+		}
+		if _, err := SignToken("HS256", claims, method, testHMACKey); err == nil {
+			t.Fatal("SignToken with unencodable claims should fail")
+		}
+		eb := encoderBufPool.Get().(*encoderBuf)
+		if got := eb.buf.Cap(); got > 4096 {
+			t.Fatalf("error path: pooled encoder buffer cap = %d, want <= 4096", got)
+		}
+		putEncoderBuf(eb)
+	})
 
-	// An oversized payload must not re-enter the pool: the next Get serves a
-	// fresh New-sized buffer, not the grown one.
-	sign("big")
-	eb = encoderBufPool.Get().(*encoderBuf)
-	if got := eb.buf.Cap(); got > 4096 {
-		t.Fatalf("oversized payload: pooled encoder buffer cap = %d, want <= 4096 (buffer was not dropped)", got)
-	}
-	putEncoderBuf(eb)
+	t.Run("claimsBuf on JSONAppender path", func(t *testing.T) {
+		if _, err := SignToken("HS256", fastAppenderClaims{}, method, testHMACKey); err != nil {
+			t.Fatalf("SignToken(small): %v", err)
+		}
+		cb := claimsBufPool.Get().(*[]byte)
+		if got := cap(*cb); got > 4096 {
+			t.Fatalf("small payload: pooled claims buffer cap = %d, want <= 4096", got)
+		}
+		putClaimsBuf(cb)
+
+		if _, err := SignToken("HS256", bigAppenderClaims{}, method, testHMACKey); err != nil {
+			t.Fatalf("SignToken(big): %v", err)
+		}
+		cb = claimsBufPool.Get().(*[]byte)
+		if got := cap(*cb); got > 4096 {
+			t.Fatalf("oversized payload: pooled claims buffer cap = %d, want <= 4096 (buffer was not dropped)", got)
+		}
+		putClaimsBuf(cb)
+	})
 }
 
-// TestBeginSigningErrorDropsEncoderBuf covers the putEncoderBuf guard on the
-// beginSigning error path: the unencodable claims error must not leave a
-// grown buffer in the pool (a partial Encode could have expanded it).
-func TestBeginSigningErrorDropsEncoderBuf(t *testing.T) {
-	method, err := GetInternalSigningMethod("HS256")
-	if err != nil {
-		t.Fatalf("GetInternalSigningMethod failed: %v", err)
-	}
-	key := []byte("test-secret-key-with-sufficient-length-32bytes")
-
-	claims := map[string]any{
-		"big":  strings.Repeat("x", 8192),
-		"chan": make(chan int), // unencodable: forces the Encode error branch
-	}
-	if _, err := SignToken("HS256", claims, method, key); err == nil {
-		t.Fatal("SignToken with unencodable claims should fail")
-	}
-
-	eb := encoderBufPool.Get().(*encoderBuf)
-	if got := eb.buf.Cap(); got > 4096 {
-		t.Fatalf("error path: pooled encoder buffer cap = %d, want <= 4096", got)
-	}
-	putEncoderBuf(eb)
-}
-
-// fastAppenderClaims mimics the root Claims fast path: AppendJSON writes the
-// claims JSON directly into dst, exercising beginSigning's JSONAppender branch.
-type fastAppenderClaims struct{}
-
-func (fastAppenderClaims) AppendJSON(dst []byte) ([]byte, error) {
-	return append(dst, `{"user_id":"fast-path-user","exp":1750000000}`...), nil
-}
-
-// TestSignTokenJSONAppenderRoundTrip covers beginSigning's JSONAppender fast
-// path and release's putClaimsBuf branch — the path the real signing pipeline
-// uses, which the map-based round-trip tests never reach.
-func TestSignTokenJSONAppenderRoundTrip(t *testing.T) {
-	hm, err := GetInternalSigningMethod("HS256")
-	if err != nil {
-		t.Fatalf("GetInternalSigningMethod failed: %v", err)
-	}
-	key := []byte("test-secret-key-with-sufficient-length-32bytes")
-
-	tokenString, err := SignToken("HS256", fastAppenderClaims{}, hm, key)
-	if err != nil {
-		t.Fatalf("SignToken(fast path) failed: %v", err)
-	}
-
-	var decoded map[string]any
-	core, err := ParseWithClaimsHMAC(tokenString, &decoded, key, "HS256")
-	if err != nil {
-		t.Fatalf("ParseWithClaimsHMAC failed: %v", err)
-	}
-	defer ReleaseCore(core)
-	if !core.Valid {
-		t.Error("fast-path token should verify")
-	}
-	if decoded["user_id"] != "fast-path-user" {
-		t.Errorf("user_id = %v, want fast-path-user", decoded["user_id"])
-	}
-}
-
-// (TestGenerateTokenID removed: a strict subset of token_test.go's
-// TestGenerateTokenIDFormatAndUniqueness — same format/prefix contract at
-// 40k samples vs 102, under the race detector.)
-
-// TestPrecomputedHeadersDecode pins every precomputed header entry: each must
-// be the exact base64url of {"alg":"<alg>","typ":"JWT"}. A corrupted entry
-// would make every token of that algorithm unverifiable; only HS256 was
-// exercised through SignToken before.
+// TestPrecomputedHeadersDecode pins every precomputed header entry:
+// each must be the exact base64url of {"alg":"<alg>","typ":"JWT"}.
+// A corrupted entry would make every token of that algorithm unverifiable;
+// only HS256 was exercised through SignToken before.
 func TestPrecomputedHeadersDecode(t *testing.T) {
 	for alg, encoded := range precomputedHeaders {
 		t.Run(alg, func(t *testing.T) {
@@ -316,158 +288,74 @@ func TestPrecomputedHeadersDecode(t *testing.T) {
 	}
 }
 
-// bigAppenderClaims is a JSONAppender whose payload outgrows claimsBufPool's
-// 4096-byte drop guard, mirroring TestReleaseEncoderBufDropsOversized for the
-// JSONAppender fast path.
-type bigAppenderClaims struct{}
-
-func (bigAppenderClaims) AppendJSON(dst []byte) ([]byte, error) {
-	dst = append(dst, `{"pad":"`...)
-	dst = append(dst, strings.Repeat("x", 8192)...)
-	return append(dst, `","sub":"big"}`...), nil
-}
-
-// TestPutClaimsBufDropsOversized pins the claims-path pool guard: a payload
-// that grows the pooled slice past 4096 bytes must be dropped rather than
-// pooled, so one large token cannot pin its size in every pooled slot.
-func TestPutClaimsBufDropsOversized(t *testing.T) {
-	hm, err := GetInternalSigningMethod("HS256")
-	if err != nil {
-		t.Fatalf("GetInternalSigningMethod failed: %v", err)
-	}
-	key := []byte("test-secret-key-with-sufficient-length-32bytes")
-
-	// Positive control: a small AppendJSON payload stays pooled small.
-	if _, err := SignToken("HS256", fastAppenderClaims{}, hm, key); err != nil {
-		t.Fatalf("SignToken(small): %v", err)
-	}
-	cb := claimsBufPool.Get().(*[]byte)
-	if got := cap(*cb); got > 4096 {
-		t.Fatalf("small payload: pooled claims buffer cap = %d, want <= 4096", got)
-	}
-	putClaimsBuf(cb)
-
-	// The oversized payload must not re-enter the pool.
-	if _, err := SignToken("HS256", bigAppenderClaims{}, hm, key); err != nil {
-		t.Fatalf("SignToken(big): %v", err)
-	}
-	cb = claimsBufPool.Get().(*[]byte)
-	if got := cap(*cb); got > 4096 {
-		t.Fatalf("oversized payload: pooled claims buffer cap = %d, want <= 4096 (buffer was not dropped)", got)
-	}
-	putClaimsBuf(cb)
-}
-
-func TestIsWeakKey(t *testing.T) {
-	weakKeys := [][]byte{
-		[]byte("password123456789012345678901234"),
-		[]byte("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
-		[]byte("12345678901234567890123456789012"),
-		[]byte("qwertyuiopasdfghjklzxcvbnm123456"),
-		{}, // empty key
-		[]byte("abcdefghijklmnopqrstuvwxyz123456"),   // sequential
-		[]byte("ababababababababababababababababab"), // low entropy
-		// Two character classes and no weak substring: only the sliding-window
-		// sequential check catches the descending run.
-		[]byte("ZYXWVUTSRQPONM1"),
-		// High enough entropy to pass every earlier gate: only the immediate
-		// repetition check catches it.
-		[]byte("abc123abc123"),
-	}
-
-	for i, key := range weakKeys {
-		t.Run(string(rune('A'+i)), func(t *testing.T) {
-			if !IsWeakKey(key) {
-				t.Errorf("Key should be detected as weak: %s", string(key))
-			}
-		})
-	}
-
-	strongKeys := [][]byte{
-		[]byte("Kx9#mP2$vL8@nQ5!wR7&tY3^uI6*oE4%aS1+dF0-gH9~jK2#bN5$cM8@xZ7&vB4!"),
-		[]byte("aB3$fG7*kL9#pQ2&vX5!zC8@mN4%rT6^wY1+eH0-iJ3~oU7$bD9#gK2&sF5*nM8@"),
-		// Boundary: entropy ratio above the threshold (4 unique bytes in 9)
-		// with three character classes, no repetition or sequential window —
-		// accepted, not weak.
-		[]byte("AzAzAz!@#"),
-	}
-
-	for i, key := range strongKeys {
-		t.Run(string(rune('a'+i)), func(t *testing.T) {
-			if IsWeakKey(key) {
-				t.Errorf("Key should not be detected as weak: %s", string(key))
-			}
-		})
-	}
-}
-
-func TestZeroBytes(t *testing.T) {
-	data := []byte("sensitive-data-to-zero")
-
-	ZeroBytes(data)
-
-	// Check that data has been zeroed
-	allZero := true
-	for _, b := range data {
-		if b != 0 {
-			allZero = false
-			break
+// TestKeyStrengthAnalysis covers the weak-key detector from both sides:
+// the black-box IsWeakKey tiering (pattern blacklist, repetition, sequential windows, entropy,
+// character classes) and the unexported predicates it composes,
+// including their boundary rejections.
+func TestKeyStrengthAnalysis(t *testing.T) {
+	t.Run("IsWeakKey", func(t *testing.T) {
+		weakKeys := [][]byte{
+			[]byte("password123456789012345678901234"),
+			[]byte("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+			[]byte("12345678901234567890123456789012"),
+			[]byte("qwertyuiopasdfghjklzxcvbnm123456"),
+			{}, // empty key
+			[]byte("abcdefghijklmnopqrstuvwxyz123456"),   // sequential
+			[]byte("ababababababababababababababababab"), // low entropy
+			// Two character classes and no weak substring:
+			// only the sliding-window sequential check catches the descending run.
+			[]byte("ZYXWVUTSRQPONM1"),
+			// High enough entropy to pass every earlier gate:
+			// only the immediate repetition check catches it.
+			[]byte("abc123abc123"),
 		}
-	}
+		for i, key := range weakKeys {
+			t.Run(string(rune('A'+i)), func(t *testing.T) {
+				if !IsWeakKey(key) {
+					t.Errorf("Key should be detected as weak: %s", string(key))
+				}
+			})
+		}
 
-	if !allZero {
-		t.Error("ZeroBytes should zero all bytes")
-	}
-}
-
-func TestKeyAnalysisEdgeCases(t *testing.T) {
-	t.Run("ShortKey", func(t *testing.T) {
-		if !hasLowEntropy([]byte("abc")) {
-			t.Error("Short keys should be low entropy")
+		strongKeys := [][]byte{
+			[]byte("Kx9#mP2$vL8@nQ5!wR7&tY3^uI6*oE4%aS1+dF0-gH9~jK2#bN5$cM8@xZ7&vB4!"),
+			[]byte("aB3$fG7*kL9#pQ2&vX5!zC8@mN4%rT6^wY1+eH0-iJ3~oU7$bD9#gK2&sF5*nM8@"),
+			// Boundary: entropy ratio above the threshold (4 unique bytes in 9) with three character classes,
+			// no repetition or sequential window — accepted, not weak.
+			[]byte("AzAzAz!@#"),
+		}
+		for i, key := range strongKeys {
+			t.Run(string(rune('a'+i)), func(t *testing.T) {
+				if IsWeakKey(key) {
+					t.Errorf("Key should not be detected as weak: %s", string(key))
+				}
+			})
 		}
 	})
 
-	t.Run("OnlyOneClass", func(t *testing.T) {
+	t.Run("hasLowEntropy", func(t *testing.T) {
+		if !hasLowEntropy([]byte("abc")) {
+			t.Error("Short keys should be low entropy")
+		}
 		// Only lowercase letters - should be weak (only 1 class)
 		if !hasLowEntropy([]byte("abcdefghijklmnopqrstuvwx")) {
 			t.Error("Single-class keys should be detected as low entropy")
 		}
 	})
 
-	t.Run("SequentialWindow", func(t *testing.T) {
-		// Key with sequential pattern in a window
-		key := []byte("abcdefghRANDOMSTUFF")
-		if !hasSequentialPattern(key, 8) {
+	t.Run("sequentialPattern", func(t *testing.T) {
+		if !hasSequentialPattern([]byte("abcdefghRANDOMSTUFF"), 8) {
 			t.Error("Should detect sequential pattern in window")
 		}
-	})
-
-	t.Run("NonSequentialWindow", func(t *testing.T) {
-		key := []byte("a1b2c3d4e5f6g7h8")
-		if hasSequentialPattern(key, 8) {
+		if hasSequentialPattern([]byte("a1b2c3d4e5f6g7h8"), 8) {
 			t.Error("Should not detect sequential pattern in random key")
 		}
-	})
-
-	t.Run("RepeatingPattern", func(t *testing.T) {
-		if !hasRepeatingPattern([]byte("abcabcabc"), 3) {
-			t.Error("Should detect 'abcabcabc' as repeating")
+		if hasSequentialPattern([]byte("abc"), 8) {
+			t.Error("Key shorter than the window has no window to check")
 		}
 	})
 
-	t.Run("NonRepeatingPattern", func(t *testing.T) {
-		if hasRepeatingPattern([]byte("aB3$fG7*k"), 3) {
-			t.Error("Should not detect random string as repeating")
-		}
-	})
-
-	t.Run("TooShortForRepeating", func(t *testing.T) {
-		if hasRepeatingPattern([]byte("abc"), 3) {
-			t.Error("Should not detect pattern when key is too short")
-		}
-	})
-
-	t.Run("IsSequential", func(t *testing.T) {
+	t.Run("isSequential", func(t *testing.T) {
 		if !isSequential([]byte("abcdef")) {
 			t.Error("abcdef should be sequential")
 		}
@@ -480,33 +368,47 @@ func TestKeyAnalysisEdgeCases(t *testing.T) {
 		if isSequential([]byte("a")) {
 			t.Error("Single byte should not be sequential")
 		}
-		// First pair is sequential, then the step diverges — the inner-loop
-		// mismatch return.
+		// First pair is sequential, then the step diverges — the inner-loop mismatch return.
 		if isSequential([]byte("abcx")) {
 			t.Error("abcx should not be sequential")
 		}
 	})
 
-	t.Run("ShorterThanSequentialWindow", func(t *testing.T) {
-		if hasSequentialPattern([]byte("abc"), 8) {
-			t.Error("Key shorter than the window has no window to check")
+	t.Run("repeatingPattern", func(t *testing.T) {
+		if !hasRepeatingPattern([]byte("abcabcabc"), 3) {
+			t.Error("Should detect 'abcabcabc' as repeating")
+		}
+		if hasRepeatingPattern([]byte("aB3$fG7*k"), 3) {
+			t.Error("Should not detect random string as repeating")
+		}
+		if hasRepeatingPattern([]byte("abc"), 3) {
+			t.Error("Should not detect pattern when key is too short")
 		}
 	})
 
-	t.Run("IsAllSameCharEmpty", func(t *testing.T) {
+	t.Run("isAllSameChar", func(t *testing.T) {
 		if isAllSameChar(nil) {
 			t.Error("Empty key is not 'all same char'")
 		}
 	})
 }
 
+func TestZeroBytes(t *testing.T) {
+	data := []byte("sensitive-data-to-zero")
+	ZeroBytes(data)
+	for _, b := range data {
+		if b != 0 {
+			t.Fatal("ZeroBytes should zero all bytes")
+		}
+	}
+}
+
 // --- Signature reserve (core.go prepareSigning) ---
 
-// TestSignatureReserveByRSAKeySize guards the boundary fix: RSA signature
-// reserves must scale with the modulus, not assume 4096 bits. An 8192-bit
-// key needs a 1366-char base64 signature, which exceeds the old fixed 1024
-// reserve and made the first Create fail with "signature buffer too small"
-// (later calls could succeed or fail depending on pooled buffer history).
+// TestSignatureReserveByRSAKeySize guards the boundary fix:
+// RSA signature reserves must scale with the modulus, not assume 4096 bits.
+// An 8192-bit key needs a 1366-char base64 signature, which exceeds the old fixed 1024 reserve,
+// and made the first Create fail with "signature buffer too small" (later calls could succeed or fail depending on pooled buffer history).
 func TestSignatureReserveByRSAKeySize(t *testing.T) {
 	if got := signatureReserve(nil); got != defaultSigReserve {
 		t.Fatalf("signatureReserve(nil) = %d, want %d", got, defaultSigReserve)
@@ -525,9 +427,8 @@ func TestSignatureReserveByRSAKeySize(t *testing.T) {
 	}
 }
 
-// TestPrepareSigningReservesSignatureSpace verifies the pooled buffer is
-// grown for the requested reserve so SignTo's destination never comes up
-// short on the first (fresh-buffer) call.
+// TestPrepareSigningReservesSignatureSpace verifies the pooled buffer is grown for the requested reserve,
+// so SignTo's destination never comes up short on the first (fresh-buffer) call.
 func TestPrepareSigningReservesSignatureSpace(t *testing.T) {
 	const reserve = 1382 // 8192-bit RSA worst case
 	buf := make([]byte, 0, 64)
@@ -542,8 +443,8 @@ func TestPrepareSigningReservesSignatureSpace(t *testing.T) {
 		t.Fatal("signingString must be non-empty")
 	}
 
-	// Simulate SignTo writing a full-size signature, then build the token
-	// slice exactly as the SignToken entry points do.
+	// Simulate SignTo writing a full-size signature,
+	// then build the token slice exactly as the SignToken entry points do.
 	for i := range sigDst[:reserve] {
 		sigDst[i] = 'A'
 	}
@@ -551,4 +452,62 @@ func TestPrepareSigningReservesSignatureSpace(t *testing.T) {
 	if len(token) == 0 {
 		t.Fatal("token slice must be non-empty")
 	}
+}
+
+// oversizeAppender is a JSONAppender whose encoding exceeds maxClaimsJSONLen by one byte —
+// drives the JSONAppender branch of beginSigning into claimsTooLargeError.
+type oversizeAppender struct{}
+
+func (oversizeAppender) AppendJSON(dst []byte) ([]byte, error) {
+	return append(dst, make([]byte, maxClaimsJSONLen+1-len(dst))...), nil
+}
+
+// oversizeMarshaler is a plain (non-JSONAppender) claims value whose JSON encoding exceeds
+// the cap — drives the json.Encoder branch into claimsTooLargeError. The payload must be
+// VALID JSON (the encoder rejects malformed marshal output before the size check):
+// a quoted string of maxClaimsJSONLen chars encodes to maxClaimsJSONLen+2 bytes.
+type oversizeMarshaler struct{}
+
+func (oversizeMarshaler) MarshalJSON() ([]byte, error) {
+	return []byte(`"` + strings.Repeat("a", maxClaimsJSONLen) + `"`), nil
+}
+
+// TestSignTokenClaimsTooLarge pins the signing-side size cap reached directly through the
+// internal entry points: the processor-level Create gate normally rejects oversized claims
+// first (validated earlier in the pipeline), so these branches are the defense-in-depth
+// second line and are otherwise unreachable through the public API. Both the JSONAppender
+// and json.Encoder claim paths must fail closed with ErrClaimsTooLarge, and a boundary-size
+// payload must still sign.
+func TestSignTokenClaimsTooLarge(t *testing.T) {
+	key := make([]byte, 32)
+	for i := range key {
+		key[i] = byte(i*7 + 1)
+	}
+
+	if _, err := SignToken("HS256", oversizeAppender{}, hmacHS256, key); !errors.Is(err, ErrClaimsTooLarge) {
+		t.Fatalf("oversize JSONAppender err = %v, want ErrClaimsTooLarge", err)
+	}
+	if _, err := SignToken("HS256", oversizeMarshaler{}, hmacHS256, key); !errors.Is(err, ErrClaimsTooLarge) {
+		t.Fatalf("oversize Marshaler err = %v, want ErrClaimsTooLarge", err)
+	}
+	if _, err := SignTokenHMAC("HS256", oversizeAppender{}, hmacHS256, key); !errors.Is(err, ErrClaimsTooLarge) {
+		t.Fatalf("oversize JSONAppender (HMAC entry) err = %v, want ErrClaimsTooLarge", err)
+	}
+
+	// Boundary payload (exactly the cap) still signs.
+	boundary := boundarySizeAppender{}
+	token, err := SignToken("HS256", boundary, hmacHS256, key)
+	if err != nil {
+		t.Fatalf("boundary-size claims must sign: %v", err)
+	}
+	if token == "" {
+		t.Fatal("empty token for boundary-size claims")
+	}
+}
+
+// boundarySizeAppender emits exactly maxClaimsJSONLen bytes.
+type boundarySizeAppender struct{}
+
+func (boundarySizeAppender) AppendJSON(dst []byte) ([]byte, error) {
+	return append(dst, make([]byte, maxClaimsJSONLen-len(dst))...), nil
 }

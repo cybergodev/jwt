@@ -43,6 +43,8 @@ const claimsKey contextKey = "claims"
 
 func main() {
     cfg := jwt.DefaultConfig()
+    // Production: load the secret from a secret manager or environment
+    // variable, not a literal in source.
     cfg.SecretKey = "Kx9#mP2$vL8@nQ5!wR7&tY3^uI6*oE4%aS1+dF0-gH9~"
     cfg.AccessTokenTTL = 15 * time.Minute
     cfg.RefreshTokenTTL = 7 * 24 * time.Hour
@@ -75,7 +77,7 @@ func (h *Handler) login(w http.ResponseWriter, r *http.Request) {
         return
     }
 
-    // Verify credentials (implement your own logic)
+    // Verify credentials (placeholder — implement your own credential check)
     if !verifyCredentials(creds.Username, creds.Password) {
         http.Error(w, "Invalid credentials", http.StatusUnauthorized)
         return
@@ -101,11 +103,11 @@ func (h *Handler) login(w http.ResponseWriter, r *http.Request) {
         return
     }
 
-    json.NewEncoder(w).Encode(map[string]string{
+    json.NewEncoder(w).Encode(map[string]any{
         "access_token":  accessToken,
         "refresh_token": refreshToken,
         "token_type":    "Bearer",
-        "expires_in":    "900", // 15 minutes in seconds
+        "expires_in":    900, // seconds (OAuth 2.0 expires_in is a number)
     })
 }
 
@@ -125,10 +127,10 @@ func (h *Handler) refresh(w http.ResponseWriter, r *http.Request) {
         return
     }
 
-    json.NewEncoder(w).Encode(map[string]string{
+    json.NewEncoder(w).Encode(map[string]any{
         "access_token": newAccessToken,
         "token_type":   "Bearer",
-        "expires_in":   "900",
+        "expires_in":   900, // seconds
     })
 }
 
@@ -192,6 +194,7 @@ func (h *Handler) logout(w http.ResponseWriter, r *http.Request) {
 package main
 
 import (
+    "log"
     "strings"
 
     "github.com/gin-gonic/gin"
@@ -201,7 +204,10 @@ import (
 func main() {
     cfg := jwt.DefaultConfig()
     cfg.SecretKey = "Kx9#mP2$vL8@nQ5!wR7&tY3^uI6*oE4%aS1+dF0-gH9~"
-    processor, _ := jwt.New(cfg)
+    processor, err := jwt.New(cfg)
+    if err != nil {
+        log.Fatal(err)
+    }
     defer processor.Close()
 
     r := gin.Default()
@@ -301,8 +307,16 @@ func loginHandler(processor *jwt.Processor) gin.HandlerFunc {
             Role:     getUserRole(req.Username),
         }
 
-        accessToken, _ := processor.Create(claims)
-        refreshToken, _ := processor.CreateRefresh(claims)
+        accessToken, err := processor.Create(claims)
+        if err != nil {
+            c.JSON(500, gin.H{"error": "Failed to issue token"})
+            return
+        }
+        refreshToken, err := processor.CreateRefresh(claims)
+        if err != nil {
+            c.JSON(500, gin.H{"error": "Failed to issue refresh token"})
+            return
+        }
 
         c.JSON(200, gin.H{
             "access_token":  accessToken,
@@ -350,6 +364,7 @@ func listUsersHandler(c *gin.Context) {
 package main
 
 import (
+    "log"
     "strings"
 
     "github.com/labstack/echo/v4"
@@ -360,7 +375,10 @@ import (
 func main() {
     cfg := jwt.DefaultConfig()
     cfg.SecretKey = "Kx9#mP2$vL8@nQ5!wR7&tY3^uI6*oE4%aS1+dF0-gH9~"
-    processor, _ := jwt.New(cfg)
+    processor, err := jwt.New(cfg)
+    if err != nil {
+        log.Fatal(err)
+    }
     defer processor.Close()
 
     e := echo.New()
@@ -426,8 +444,14 @@ func loginHandler(processor *jwt.Processor) echo.HandlerFunc {
             Username: req.Username,
         }
 
-        accessToken, _ := processor.Create(claims)
-        refreshToken, _ := processor.CreateRefresh(claims)
+        accessToken, err := processor.Create(claims)
+        if err != nil {
+            return echo.NewHTTPError(500, "Failed to issue token")
+        }
+        refreshToken, err := processor.CreateRefresh(claims)
+        if err != nil {
+            return echo.NewHTTPError(500, "Failed to issue refresh token")
+        }
 
         return c.JSON(200, map[string]interface{}{
             "access_token":  accessToken,
@@ -507,7 +531,10 @@ const claimsKey contextKey = "claims"
 func main() {
     cfg := jwt.DefaultConfig()
     cfg.SecretKey = "Kx9#mP2$vL8@nQ5!wR7&tY3^uI6*oE4%aS1+dF0-gH9~"
-    processor, _ := jwt.New(cfg)
+    processor, err := jwt.New(cfg)
+    if err != nil {
+        log.Fatal(err)
+    }
     defer processor.Close()
 
     r := chi.NewRouter()
@@ -681,7 +708,10 @@ type server struct {
 func main() {
     cfg := jwt.DefaultConfig()
     cfg.SecretKey = "Kx9#mP2$vL8@nQ5!wR7&tY3^uI6*oE4%aS1+dF0-gH9~"
-    processor, _ := jwt.New(cfg)
+    processor, err := jwt.New(cfg)
+    if err != nil {
+        log.Fatal(err)
+    }
     defer processor.Close()
 
     lis, _ := net.Listen("tcp", ":50051")
@@ -698,7 +728,8 @@ func main() {
 
 func AuthInterceptor(processor *jwt.Processor) grpc.UnaryServerInterceptor {
     return func(ctx context.Context, req interface{}, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (interface{}, error) {
-        // Skip auth for certain methods
+        // Skip auth for certain methods. FullMethod is "/<proto package>.<Service>/<RPC>"
+        // and derives from the .proto package declaration, not the Go import alias.
         if info.FullMethod == "/pb.UserService/Login" {
             return handler(ctx, req)
         }
@@ -763,7 +794,10 @@ const claimsKey contextKey = "claims"
 func main() {
     cfg := jwt.DefaultConfig()
     cfg.SecretKey = "Kx9#mP2$vL8@nQ5!wR7&tY3^uI6*oE4%aS1+dF0-gH9~"
-    processor, _ := jwt.New(cfg)
+    processor, err := jwt.New(cfg)
+    if err != nil {
+        log.Fatal(err)
+    }
     defer processor.Close()
 
     // Schema definition
@@ -858,7 +892,10 @@ type WSClient struct {
 func main() {
     cfg := jwt.DefaultConfig()
     cfg.SecretKey = "Kx9#mP2$vL8@nQ5!wR7&tY3^uI6*oE4%aS1+dF0-gH9~"
-    processor, _ := jwt.New(cfg)
+    processor, err := jwt.New(cfg)
+    if err != nil {
+        log.Fatal(err)
+    }
     defer processor.Close()
 
     http.HandleFunc("/ws", wsHandler(processor))
@@ -928,12 +965,12 @@ func (c *WSClient) handle() {
 
 ## Complete Web Server Example
 
-See [examples/web-server](../examples/web-server) for a complete working example (a standalone `main` package). Run it with:
+See [examples/08_web-server](../examples/08_web-server) for a complete working example (a standalone `main` package). Run it with:
 
 ```bash
-go run ./examples/web-server
+go run ./examples/08_web-server
 ```
 
-The full example inventory — quickstart, processor, custom-claims, asymmetric, advanced, security, extensibility, web-server — lives in the [examples/](../examples) directory, one self-contained `main` package per folder (`go run ./examples/<name>`).
+The full example inventory — numbered from simplest to most involved: `01_quickstart`, `02_processor`, `03_custom-claims`, `04_asymmetric`, `05_security`, `06_advanced`, `07_extensibility`, `08_web-server` — lives in the [examples/](../examples) directory, one self-contained `main` package per folder (`go run ./examples/<name>`).
 
 ---

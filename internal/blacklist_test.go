@@ -11,15 +11,12 @@ import (
 	"time"
 )
 
-// Blacklist manager and memory-store tests: store operations, expiry and
-// cleanup, size bounding, close semantics, concurrency, and the
-// BlacklistVerified TTL bounding contract. The white-box sharded-layout
-// checks of the former store_whitebox_test.go also live here (the pre04
-// A/B build harness was removed with the pre-sharding store).
+// Blacklist manager and memory-store tests: store operations, expiry and cleanup, size bounding,
+// close semantics, concurrency, and the BlacklistVerified TTL bounding contract.
+// The white-box sharded-layout checks also live here.
 
 func TestMemoryStoreBasicOperations(t *testing.T) {
-	store := NewMemoryStore(100, time.Minute, false, nil, nil)
-	defer func() { _ = store.Close() }() // best-effort cleanup
+	store := newTestStore(t, 100, time.Minute, false)
 
 	tokenID := "test-token-123"
 	expiresAt := time.Now().Add(time.Hour)
@@ -50,8 +47,7 @@ func TestMemoryStoreBasicOperations(t *testing.T) {
 }
 
 func TestMemoryStoreExpiration(t *testing.T) {
-	store := NewMemoryStore(100, time.Minute, false, nil, nil)
-	defer func() { _ = store.Close() }() // best-effort cleanup
+	store := newTestStore(t, 100, time.Minute, false)
 
 	tokenID := "expired-token"
 	expiresAt := time.Now().Add(-time.Hour) // Already expired
@@ -72,18 +68,17 @@ func TestMemoryStoreExpiration(t *testing.T) {
 }
 
 func TestMemoryStoreCleanup(t *testing.T) {
-	store := NewMemoryStore(100, time.Minute, false, nil, nil)
-	defer func() { _ = store.Close() }() // best-effort cleanup
+	store := newTestStore(t, 100, time.Minute, false)
 
 	// Add expired tokens
-	for i := 0; i < 5; i++ {
+	for i := range 5 {
 		tokenID := "expired-" + string(rune('0'+i))
 		expiresAt := time.Now().Add(-time.Hour)
 		_ = store.Add(tokenID, expiresAt) // test setup
 	}
 
 	// Add valid tokens
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		tokenID := "valid-" + string(rune('0'+i))
 		expiresAt := time.Now().Add(time.Hour)
 		_ = store.Add(tokenID, expiresAt) // test setup
@@ -102,11 +97,10 @@ func TestMemoryStoreCleanup(t *testing.T) {
 
 func TestMemoryStoreMaxSize(t *testing.T) {
 	maxSize := 10
-	store := NewMemoryStore(maxSize, time.Minute, false, nil, nil)
-	defer func() { _ = store.Close() }() // best-effort cleanup
+	store := newTestStore(t, maxSize, time.Minute, false)
 
 	// Add more tokens than max size
-	for i := 0; i < maxSize+5; i++ {
+	for i := range maxSize + 5 {
 		tokenID := "token-" + string(rune('0'+i))
 		expiresAt := time.Now().Add(time.Hour)
 		err := store.Add(tokenID, expiresAt)
@@ -121,11 +115,9 @@ func TestMemoryStoreMaxSize(t *testing.T) {
 	}
 }
 
-// --- Sharded-layout white-box checks (former store_whitebox_test.go; the
-// pre04 A/B build harness was removed with the pre-sharding store) ---
+// --- Sharded-layout white-box checks ---
 
-// shardLookup reads a raw entry from its shard map (white-box helper for
-// tests that must distinguish "entry present" from "entry expired").
+// shardLookup reads a raw entry from its shard map (white-box helper for tests that must distinguish "entry present" from "entry expired").
 func shardLookup(store *memoryStore, tokenID string) (time.Time, bool) {
 	sh := &store.shards[shardIndex(tokenID)]
 	sh.mu.RLock()
@@ -134,11 +126,9 @@ func shardLookup(store *memoryStore, tokenID string) (time.Time, bool) {
 	return exp, ok
 }
 
-// TestMemoryStoreAutoCleanupShardedCheck pins that the auto-cleanup ticker
-// actually REMOVES the expired entry (not merely that Contains reads false,
-// which an uncleaned expired entry also satisfies). It replaces the former
-// Contains-based TestMemoryStoreAutoCleanup, which could not make that
-// distinction.
+// TestMemoryStoreAutoCleanupShardedCheck pins that the auto-cleanup ticker actually REMOVES the expired entry (not merely that Contains reads false,
+// which an uncleaned expired entry also satisfies).
+// A Contains-based check could not make that distinction.
 func TestMemoryStoreAutoCleanupShardedCheck(t *testing.T) {
 	store := NewMemoryStore(100, 50*time.Millisecond, true, nil, nil)
 	defer func() { _ = store.Close() }()
@@ -157,77 +147,77 @@ func TestMemoryStoreAutoCleanupShardedCheck(t *testing.T) {
 	}
 }
 
-// TestEvictOldestLockedGuards covers evictOldestLocked's no-op guards: an
-// empty store and a non-positive count must be harmless.
-func TestEvictOldestLockedGuards(t *testing.T) {
-	store := NewMemoryStore(10, time.Minute, false, nil, nil)
-	defer func() { _ = store.Close() }()
+// TestEvictOldestLocked covers the eviction primitives: the no-op guards (empty store,
+// non-positive count),
+// the reused-sort-scratch semantics (consecutive eviction batches must evict the correct entries,
+// even though the second batch reuses and refills the slice left by the first),
+// and Close dropping the scratch with the rest of the state.
+func TestEvictOldestLocked(t *testing.T) {
+	t.Run("guards", func(t *testing.T) {
+		store := newTestStore(t, 10, time.Minute, false)
 
-	store.globalMu.Lock()
-	store.evictOldestLocked(0)
-	store.evictOldestLocked(5) // empty store
-	store.globalMu.Unlock()
-}
+		store.globalMu.Lock()
+		store.evictOldestLocked(0, "")
+		store.evictOldestLocked(5, "") // empty store
+		store.globalMu.Unlock()
+	})
 
-// TestEvictOldestLockedScratchReuse pins the reused-sort-scratch semantics:
-// consecutive eviction batches on the same store must evict the correct
-// entries even though the second batch reuses (and refills) the slice left
-// by the first, and Close must drop the scratch with the rest of the state.
-func TestEvictOldestLockedScratchReuse(t *testing.T) {
-	store := NewMemoryStore(10, time.Minute, false, nil, nil)
+	t.Run("scratch reuse", func(t *testing.T) {
+		store := NewMemoryStore(10, time.Minute, false, nil, nil)
 
-	base := time.Now()
-	seed := func(id string, exp time.Time) {
-		// Mirror Add's bookkeeping: the shard map row plus the global size
-		// counter (the eviction path sizes from it).
-		sh := &store.shards[shardIndex(id)]
-		sh.mu.Lock()
-		sh.tokens[id] = exp
-		sh.mu.Unlock()
-		store.size.Add(1)
-	}
-	store.globalMu.Lock()
-	// Batch 1: six entries, evict the three earliest expirations.
-	for i := range 6 {
-		seed(fmt.Sprintf("a%d", i), base.Add(time.Duration(i)*time.Minute))
-	}
-	store.evictOldestLocked(3)
-	// Batch 2: refill with earlier expirations and evict again on the reused
-	// scratch — the previous batch's rows must not leak into the result.
-	for i := range 3 {
-		seed(fmt.Sprintf("b%d", i), base.Add(-time.Duration(i+1)*time.Minute))
-	}
-	store.evictOldestLocked(3)
-	var remaining []string
-	for i := range store.shards {
-		sh := &store.shards[i]
-		sh.mu.RLock()
-		for id := range sh.tokens {
-			remaining = append(remaining, id)
+		base := time.Now()
+		seed := func(id string, exp time.Time) {
+			// Mirror Add's bookkeeping:
+			// the shard map row plus the global size counter (the eviction path sizes from it).
+			sh := &store.shards[shardIndex(id)]
+			sh.mu.Lock()
+			sh.tokens[id] = exp
+			sh.mu.Unlock()
+			store.size.Add(1)
 		}
-		sh.mu.RUnlock()
-	}
-	scratchLen := len(store.evictScratch)
-	store.globalMu.Unlock()
+		store.globalMu.Lock()
+		// Batch 1: six entries, evict the three earliest expirations.
+		for i := range 6 {
+			seed(fmt.Sprintf("a%d", i), base.Add(time.Duration(i)*time.Minute))
+		}
+		store.evictOldestLocked(3, "")
+		// Batch 2: refill with earlier expirations and evict again on the reused scratch —
+		// the previous batch's rows must not leak into the result.
+		for i := range 3 {
+			seed(fmt.Sprintf("b%d", i), base.Add(-time.Duration(i+1)*time.Minute))
+		}
+		store.evictOldestLocked(3, "")
+		var remaining []string
+		for i := range store.shards {
+			sh := &store.shards[i]
+			sh.mu.RLock()
+			for id := range sh.tokens {
+				remaining = append(remaining, id)
+			}
+			sh.mu.RUnlock()
+		}
+		scratchLen := len(store.evictScratch)
+		store.globalMu.Unlock()
 
-	slices.Sort(remaining)
-	if !slices.Equal(remaining, []string{"a3", "a4", "a5"}) {
-		t.Errorf("after two evictions, remaining = %v, want [a3 a4 a5]", remaining)
-	}
-	if scratchLen != 6 {
-		t.Errorf("evictScratch length = %d, want 6 (store size at second eviction)", scratchLen)
-	}
+		slices.Sort(remaining)
+		if !slices.Equal(remaining, []string{"a3", "a4", "a5"}) {
+			t.Errorf("after two evictions, remaining = %v, want [a3 a4 a5]", remaining)
+		}
+		if scratchLen != 6 {
+			t.Errorf("evictScratch length = %d, want 6 (store size at second eviction)", scratchLen)
+		}
 
-	// Close drops the scratch along with the shard maps.
-	if err := store.Close(); err != nil {
-		t.Fatalf("Close: %v", err)
-	}
-	store.globalMu.Lock()
-	scratchNil := store.evictScratch == nil
-	store.globalMu.Unlock()
-	if !scratchNil {
-		t.Error("Close must clear evictScratch")
-	}
+		// Close drops the scratch along with the shard maps.
+		if err := store.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		store.globalMu.Lock()
+		scratchNil := store.evictScratch == nil
+		store.globalMu.Unlock()
+		if !scratchNil {
+			t.Error("Close must clear evictScratch")
+		}
+	})
 }
 
 // plainStore is a minimal storeOps implementation with no Stats method,
@@ -238,12 +228,11 @@ func (plainStore) Add(string, time.Time) error   { return nil }
 func (plainStore) Contains(string) (bool, error) { return false, nil }
 func (plainStore) Close() error                  { return nil }
 
-// TestManagerStatsReporting covers both Manager.Stats outcomes: the built-in
-// memoryStore reports ok=true with a live size, and a custom store without
-// the statsReporter shape reports ok=false (callers surface a zero snapshot).
+// TestManagerStatsReporting covers both Manager.Stats outcomes:
+// the built-in memoryStore reports ok=true with a live size,
+// and a custom store without the statsReporter shape reports ok=false (callers surface a zero snapshot).
 func TestManagerStatsReporting(t *testing.T) {
-	store := NewMemoryStore(100, time.Minute, false, nil, nil)
-	defer func() { _ = store.Close() }() // best-effort cleanup
+	store := newTestStore(t, 100, time.Minute, false)
 	if err := store.Add("stats-token", time.Now().Add(time.Hour)); err != nil {
 		t.Fatal(err)
 	}
@@ -299,11 +288,10 @@ func TestMemoryStoreClose(t *testing.T) {
 	}
 }
 
-// TestMemoryStoreCloseStopsCleanupGoroutine is the goroutine-leak guard for
-// the store's single background worker: an auto-cleanup store runs one
-// goroutine above baseline, and Close must return the count to that baseline
-// (cleanupWg.Wait inside Close guarantees the exit; this pins it
-// observably). A settle loop tolerates transient test-framework goroutines.
+// TestMemoryStoreCloseStopsCleanupGoroutine is the goroutine-leak guard for the store's single background worker:
+// an auto-cleanup store runs one goroutine above baseline,
+// and Close must return the count to that baseline (cleanupWg.Wait inside Close guarantees the exit;
+// this pins it observably). A settle loop tolerates transient test-framework goroutines.
 func TestMemoryStoreCloseStopsCleanupGoroutine(t *testing.T) {
 	before := runtime.NumGoroutine()
 
@@ -318,48 +306,14 @@ func TestMemoryStoreCloseStopsCleanupGoroutine(t *testing.T) {
 		t.Fatalf("Close: %v", err)
 	}
 
-	// Close returning implies the goroutine exited (cleanupWg.Wait); the poll
-	// loop only absorbs transient framework goroutines.
+	// Close returning implies the goroutine exited (cleanupWg.Wait);
+	// the poll loop only absorbs transient framework goroutines.
 	deadline := time.Now().Add(2 * time.Second)
 	for runtime.NumGoroutine() > before {
 		if time.Now().After(deadline) {
 			t.Fatalf("goroutine leak: count %d still above baseline %d after Close", runtime.NumGoroutine(), before)
 		}
 		time.Sleep(10 * time.Millisecond)
-	}
-}
-
-func TestMemoryStoreConcurrency(t *testing.T) {
-	store := NewMemoryStore(1000, time.Minute, false, nil, nil)
-	defer func() { _ = store.Close() }() // best-effort cleanup
-
-	done := make(chan bool)
-	numGoroutines := 10
-	tokensPerGoroutine := 100
-
-	for i := 0; i < numGoroutines; i++ {
-		go func(id int) {
-			for j := 0; j < tokensPerGoroutine; j++ {
-				tokenID := string(rune('a'+id)) + "-" + string(rune('0'+j))
-				expiresAt := time.Now().Add(time.Hour)
-				_ = store.Add(tokenID, expiresAt) // stress test: error not actionable
-				_, _ = store.Contains(tokenID)    // stress test: result ignored
-			}
-			done <- true
-		}(i)
-	}
-
-	for i := 0; i < numGoroutines; i++ {
-		<-done
-	}
-
-	// Verify some tokens exist
-	exists, err := store.Contains("a-0")
-	if err != nil {
-		t.Fatalf("Contains failed: %v", err)
-	}
-	if !exists {
-		t.Error("Expected token to exist after concurrent operations")
 	}
 }
 
@@ -387,8 +341,7 @@ func TestMapCapacity(t *testing.T) {
 }
 
 func TestManagerBlacklistToken(t *testing.T) {
-	store := NewMemoryStore(1000, 5*time.Minute, false, nil, nil)
-	defer func() { _ = store.Close() }() // best-effort cleanup
+	store := newTestStore(t, 1000, 5*time.Minute, false)
 
 	manager := NewManagerWithClock(store, nil)
 
@@ -420,9 +373,8 @@ func TestManagerBlacklistToken(t *testing.T) {
 }
 
 func TestManagerIsBlacklisted(t *testing.T) {
-	store := NewMemoryStore(1000, 5*time.Minute, false, nil, nil)
+	store := newTestStore(t, 1000, 5*time.Minute, false)
 	manager := NewManagerWithClock(store, nil)
-	defer func() { _ = manager.Close() }() // best-effort cleanup
 
 	// Test with empty token ID
 	isBlacklisted, err := manager.IsBlacklisted("")
@@ -452,9 +404,9 @@ func TestManagerCloseNilStore(t *testing.T) {
 	}
 }
 
-// closeCountingStore counts Close invocations so Manager.Close's once-only
-// contract can be pinned (the Processor's GC fallback may close again after
-// an explicit Close, and a custom store's Close is not guaranteed idempotent).
+// closeCountingStore counts Close invocations,
+// so Manager.Close's once-only contract can be pinned (the Processor's GC fallback may close again after an explicit Close,
+// and a custom store's Close is not guaranteed idempotent).
 type closeCountingStore struct{ closes int }
 
 func (s *closeCountingStore) Add(string, time.Time) error   { return nil }
@@ -486,8 +438,7 @@ func TestManagerCloseCallsStoreOnce(t *testing.T) {
 	}
 }
 
-// recordingStore is a minimal storeOps fake that captures the expiration
-// passed to Add so the TTL-bounding logic in BlacklistVerified can be asserted.
+// recordingStore is a minimal storeOps fake that captures the expiration passed to Add so the TTL-bounding logic in BlacklistVerified can be asserted.
 type recordingStore struct {
 	addedID  string
 	addedExp time.Time
@@ -504,12 +455,11 @@ func (r *recordingStore) Contains(string) (bool, error) { return false, nil }
 
 func (r *recordingStore) Close() error { return nil }
 
-// TestBlacklistVerifiedTTLBounding drives every branch of the TTL-bounding
-// logic in manager.go:BlacklistVerified — a future exp plus leeway is stored
-// verbatim (bounded by max), while zero and past exp fall back to the default
-// TTL. Cases where the entry cannot cover the token's remaining validity
-// (zero exp, exp+leeway beyond max) report ErrBlacklistTTLCapped while still
-// writing the entry.
+// TestBlacklistVerifiedTTLBounding drives every branch of the TTL-bounding logic in manager.go:BlacklistVerified —
+// a future exp plus leeway is stored verbatim (bounded by max),
+// while zero and past exp fall back to the default TTL.
+// Cases where the entry cannot cover the token's remaining validity (zero exp,
+// exp+leeway beyond max) report ErrBlacklistTTLCapped while still writing the entry.
 func TestBlacklistVerifiedTTLBounding(t *testing.T) {
 	base := time.Date(2026, 6, 19, 12, 0, 0, 0, time.UTC)
 
@@ -560,15 +510,14 @@ func TestBlacklistVerifiedTTLBounding(t *testing.T) {
 	}
 }
 
-// TestMemoryStoreCloseRacesCleanup stresses the three-phase Close against the
-// auto-cleanup goroutine and concurrent readers/writers: Close (a) flags
-// closed and closes stopCleanup under mu, (b) waits for the cleanup goroutine
-// outside the lock, and (c) re-locks to clear the map. A cleanup pass already
-// inside Cleanup() when Close arrives must neither deadlock Close nor observe
-// a nil map. The 1ms interval makes ticks fire throughout the race window,
-// and the small maxSize exercises the eviction path concurrently. Errors from
-// workers that lose the race with Close (ErrStoreClosed) are the point of the
-// test, not failures.
+// TestMemoryStoreCloseRacesCleanup stresses the three-phase Close against the auto-cleanup goroutine and concurrent readers/writers:
+// Close (a) flags closed and closes stopCleanup under mu,
+// (b) waits for the cleanup goroutine outside the lock, and (c) re-locks to clear the map.
+// A cleanup pass already inside Cleanup() when Close arrives must neither deadlock Close nor observe a nil map.
+// The 1ms interval makes ticks fire throughout the race window,
+// and the small maxSize exercises the eviction path concurrently.
+// Errors from workers that lose the race with Close (ErrStoreClosed) are the point of the test,
+// not failures.
 func TestMemoryStoreCloseRacesCleanup(t *testing.T) {
 	const iterations = 20
 	const workers = 8
@@ -601,73 +550,167 @@ func TestMemoryStoreCloseRacesCleanup(t *testing.T) {
 
 		wg.Wait()
 
-		// Once Close returns, the cleanup goroutine must have exited and every
-		// subsequent operation must report ErrStoreClosed — never a panic from
-		// a nil map.
+		// Once Close returns,
+		// the cleanup goroutine must have exited and every subsequent operation must report ErrStoreClosed —
+		// never a panic from a nil map.
 		if err := store.Add("post-close", time.Now().Add(time.Minute)); err != ErrStoreClosed {
 			t.Fatalf("iteration %d: Add after Close: want ErrStoreClosed, got %v", iter, err)
 		}
 		if _, err := store.Contains("post-close"); err != ErrStoreClosed {
 			t.Fatalf("iteration %d: Contains after Close: want ErrStoreClosed, got %v", iter, err)
 		}
+		// A second Close is a no-op (close-once contract under racing callers).
+		if err := store.Close(); err != nil {
+			t.Fatalf("iteration %d: second Close = %v, want nil", iter, err)
+		}
 	}
 }
 
-// TestMemoryStoreConcurrentSaturation drives Add/Contains against a
-// concurrently-running Cleanup with maxSize far below the offered key count,
-// forcing the cleanupExpiredUnsafe and evictOldestUnsafe paths to execute
-// under lock contention. Contract under test (run with -race): no data race,
-// no deadlock, and the store keeps serving reads and closes cleanly afterward.
+// TestMemoryStoreConcurrentSaturation drives Add/Contains against concurrent cleanup and batch eviction under saturation,
+// in three angles: explicit- Cleanup contention,
+// the continuously-monitored hard capacity bound (the invariant the batch-eviction contract exists to guarantee:
+// revocations never fail, and the bound is a hard DoS limit, not an approximation),
+// and concurrent eviction never rejecting an Add. Contract under test (run with -race):
+// no data race, no deadlock, and the store keeps serving reads and closes cleanly afterward.
 func TestMemoryStoreConcurrentSaturation(t *testing.T) {
-	store := NewMemoryStore(8, time.Minute, false, nil, nil)
+	t.Run("cleanup under contention", func(t *testing.T) {
+		store := NewMemoryStore(8, time.Minute, false, nil, nil)
 
-	const numGoroutines = 16
-	const opsPerGoroutine = 200
+		const numGoroutines = 16
+		const opsPerGoroutine = 200
 
-	var wg sync.WaitGroup
-	// One goroutine hammers the explicit cleanup path while the others write.
-	wg.Go(func() {
-		for range opsPerGoroutine {
-			_, _ = store.Cleanup() // stress: best-effort background cleanup
+		var wg sync.WaitGroup
+		// One goroutine hammers the explicit cleanup path while the others write.
+		wg.Go(func() {
+			for range opsPerGoroutine {
+				_, _ = store.Cleanup() // stress: best-effort background cleanup
+			}
+		})
+
+		for g := range numGoroutines {
+			wg.Go(func() {
+				for j := range opsPerGoroutine {
+					tokenID := fmt.Sprintf("sat-%d-%d", g, j)
+					_ = store.Add(tokenID, time.Now().Add(time.Hour)) // stress: eviction decides retention
+					_, _ = store.Contains(tokenID)                    // stress: result under saturation unspecified
+				}
+			})
+		}
+		wg.Wait()
+
+		// Post-conditions: the store still accepts entries and serves reads.
+		if err := store.Add("post", time.Now().Add(time.Hour)); err != nil {
+			t.Fatalf("Add after saturation: %v", err)
+		}
+		if ok, err := store.Contains("post"); err != nil || !ok {
+			t.Errorf("Contains after saturation = (%v, %v), want (true, nil)", ok, err)
+		}
+
+		// Close cleanly transitions to the closed state exactly once.
+		if err := store.Close(); err != nil {
+			t.Fatalf("Close after saturation: %v", err)
+		}
+		if _, err := store.Contains("post"); !errors.Is(err, ErrStoreClosed) {
+			t.Errorf("Contains after Close = %v, want ErrStoreClosed", err)
+		}
+		if err := store.Close(); err != nil {
+			t.Errorf("second Close must be a no-op nil, got %v", err)
 		}
 	})
 
-	for g := range numGoroutines {
-		wg.Go(func() {
-			for j := range opsPerGoroutine {
-				tokenID := fmt.Sprintf("sat-%d-%d", g, j)
-				_ = store.Add(tokenID, time.Now().Add(time.Hour)) // stress: eviction decides retention
-				_, _ = store.Contains(tokenID)                    // stress: result under saturation unspecified
+	t.Run("hard capacity bound", func(t *testing.T) {
+		const maxSize = 8
+		store := NewMemoryStore(maxSize, time.Minute, false, nil, nil)
+		defer func() { _ = store.Close() }()
+
+		const workers = 16
+		const perWorker = 500
+
+		stop := make(chan struct{})
+		monitorDone := make(chan struct{})
+		go func() {
+			defer close(monitorDone)
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					size := store.Stats().Size
+					if size > maxSize {
+						t.Errorf("store size %d exceeds capacity %d during churn", size, maxSize)
+						return
+					}
+				}
 			}
-		})
-	}
-	wg.Wait()
+		}()
 
-	// Post-conditions: the store still accepts entries and serves reads.
-	if err := store.Add("post", time.Now().Add(time.Hour)); err != nil {
-		t.Fatalf("Add after saturation: %v", err)
-	}
-	if ok, err := store.Contains("post"); err != nil || !ok {
-		t.Errorf("Contains after saturation = (%v, %v), want (true, nil)", ok, err)
-	}
+		var wg sync.WaitGroup
+		errs := make(chan error, workers)
+		wg.Add(workers)
+		for w := range workers {
+			go func() {
+				defer wg.Done()
+				for i := range perWorker {
+					id := fmt.Sprintf("sat-%d-%d", w, i)
+					if err := store.Add(id, time.Now().Add(time.Hour)); err != nil {
+						errs <- fmt.Errorf("Add rejected under saturation (eviction must make room): %w", err)
+						return
+					}
+				}
+			}()
+		}
+		wg.Wait()
+		close(stop)
+		<-monitorDone
+		close(errs)
+		for err := range errs {
+			t.Error(err)
+		}
+		if size := store.Stats().Size; size > maxSize {
+			t.Errorf("post-churn size %d exceeds capacity %d", size, maxSize)
+		}
+	})
 
-	// Close cleanly transitions to the closed state exactly once.
-	if err := store.Close(); err != nil {
-		t.Fatalf("Close after saturation: %v", err)
-	}
-	if _, err := store.Contains("post"); !errors.Is(err, ErrStoreClosed) {
-		t.Errorf("Contains after Close = %v, want ErrStoreClosed", err)
-	}
-	if err := store.Close(); err != nil {
-		t.Errorf("second Close must be a no-op nil, got %v", err)
-	}
+	t.Run("eviction never rejects", func(t *testing.T) {
+		// Mirrors the sequential eviction-never-rejects test (root package blacklist_test.go) under concurrency:
+		// 8 workers push 8x the capacity through Add, and no Add may ever be rejected —
+		// batch eviction always makes room, and the final size stays within capacity.
+		const maxSize = 1000
+		store := NewMemoryStore(maxSize, time.Hour, false, nil, nil)
+		defer func() { _ = store.Close() }()
+
+		const workers = 8
+		const perWorker = 1000
+
+		var wg sync.WaitGroup
+		errs := make(chan error, workers)
+		wg.Add(workers)
+		for w := range workers {
+			go func() {
+				defer wg.Done()
+				for i := range perWorker {
+					if err := store.Add(fmt.Sprintf("ev-%d-%d", w, i), time.Now().Add(time.Hour)); err != nil {
+						errs <- fmt.Errorf("Add #%d rejected under concurrent saturation: %w", i, err)
+						return
+					}
+				}
+			}()
+		}
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			t.Error(err)
+		}
+		if size := store.Stats().Size; size > maxSize {
+			t.Errorf("final size %d exceeds capacity %d", size, maxSize)
+		}
+	})
 }
 
 // --- Boundary additions: previously-unreached branches ---
 
-// TestMemoryStoreNowFuncDeterministicExpiry covers the non-nil nowFunc
-// parameter (all other tests pass nil): expiry judgment and Cleanup follow
-// the injected clock, fully deterministic.
+// TestMemoryStoreNowFuncDeterministicExpiry covers the non-nil nowFunc parameter (all other tests pass nil):
+// expiry judgment and Cleanup follow the injected clock, fully deterministic.
 func TestMemoryStoreNowFuncDeterministicExpiry(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
 	clock := now
@@ -687,8 +730,8 @@ func TestMemoryStoreNowFuncDeterministicExpiry(t *testing.T) {
 		t.Errorf("Contains(expired) = %v, %v; want false, nil", ok, err)
 	}
 
-	// Cleanup physically removes only the expired entry; an entry added with
-	// an expiry future relative to the advanced clock survives.
+	// Cleanup physically removes only the expired entry;
+	// an entry added with an expiry future relative to the advanced clock survives.
 	if err := store.Add("tok_keep", clock.Add(time.Hour)); err != nil {
 		t.Fatalf("Add(keep) err = %v", err)
 	}
@@ -701,8 +744,8 @@ func TestMemoryStoreNowFuncDeterministicExpiry(t *testing.T) {
 	}
 }
 
-// TestMemoryStoreDefaultMaxSize covers the maxSize<=0 default: the store is
-// still usable (the zero config must not produce a nil map).
+// TestMemoryStoreDefaultMaxSize covers the maxSize<=0 default:
+// the store is still usable (the zero config must not produce a nil map).
 func TestMemoryStoreDefaultMaxSize(t *testing.T) {
 	store := NewMemoryStore(0, 0, false, nil, nil)
 	defer func() { _ = store.Close() }()
@@ -715,69 +758,10 @@ func TestMemoryStoreDefaultMaxSize(t *testing.T) {
 	}
 }
 
-// TestMemoryStoreConcurrentSaturationBound pins the exact global capacity
-// bound under concurrent saturation: no Add may ever fail, and the store
-// size must never exceed maxSize — sampled continuously while saturation
-// churn runs, and verified again after all writers finish. This is the
-// invariant the batch-eviction contract exists to guarantee (revocations
-// never fail; the bound is a hard DoS limit, not an approximation).
-func TestMemoryStoreConcurrentSaturationBound(t *testing.T) {
-	const maxSize = 8
-	store := NewMemoryStore(maxSize, time.Minute, false, nil, nil)
-	defer func() { _ = store.Close() }()
-
-	const workers = 16
-	const perWorker = 500
-
-	stop := make(chan struct{})
-	monitorDone := make(chan struct{})
-	go func() {
-		defer close(monitorDone)
-		for {
-			select {
-			case <-stop:
-				return
-			default:
-				size := store.Stats().Size
-				if size > maxSize {
-					t.Errorf("store size %d exceeds capacity %d during churn", size, maxSize)
-					return
-				}
-			}
-		}
-	}()
-
-	var wg sync.WaitGroup
-	errs := make(chan error, workers)
-	wg.Add(workers)
-	for w := range workers {
-		go func() {
-			defer wg.Done()
-			for i := range perWorker {
-				id := fmt.Sprintf("sat-%d-%d", w, i)
-				if err := store.Add(id, time.Now().Add(time.Hour)); err != nil {
-					errs <- fmt.Errorf("Add rejected under saturation (eviction must make room): %w", err)
-					return
-				}
-			}
-		}()
-	}
-	wg.Wait()
-	close(stop)
-	<-monitorDone
-	close(errs)
-	for err := range errs {
-		t.Error(err)
-	}
-	if size := store.Stats().Size; size > maxSize {
-		t.Errorf("post-churn size %d exceeds capacity %d", size, maxSize)
-	}
-}
-
 // TestMemoryStoreConcurrentReadWriteConsistency pins read-write coherence:
-// an entry added by one goroutine must be immediately visible to Contains
-// from another, entries must never disappear before expiry (no lost
-// revocations), and all writes must survive a concurrent-read churn.
+// an entry added by one goroutine must be immediately visible to Contains from another,
+// entries must never disappear before expiry (no lost revocations),
+// and all writes must survive a concurrent-read churn.
 func TestMemoryStoreConcurrentReadWriteConsistency(t *testing.T) {
 	store := NewMemoryStore(5000, time.Hour, false, nil, nil)
 	defer func() { _ = store.Close() }()
@@ -812,9 +796,9 @@ func TestMemoryStoreConcurrentReadWriteConsistency(t *testing.T) {
 		}(w)
 	}
 
-	// Concurrent cross-readers churning the same key space: an entry another
-	// worker added must read back true; not-yet-added IDs read false. Never
-	// an error while the store is open.
+	// Concurrent cross-readers churning the same key space:
+	// an entry another worker added must read back true; not-yet-added IDs read false.
+	// Never an error while the store is open.
 	readers := 4
 	wg.Add(readers)
 	for range readers {
@@ -835,8 +819,8 @@ func TestMemoryStoreConcurrentReadWriteConsistency(t *testing.T) {
 	for err := range errs {
 		t.Error(err)
 	}
-	// Durability sweep: every successfully added entry (unexpired) must still
-	// be present — a vanished entry would silently un-revoke a token.
+	// Durability sweep: every successfully added entry (unexpired) must still be present —
+	// a vanished entry would silently un-revoke a token.
 	total := 0
 	for w := range workers {
 		for _, id := range added[w] {
@@ -855,90 +839,167 @@ func TestMemoryStoreConcurrentReadWriteConsistency(t *testing.T) {
 	}
 }
 
-// TestMemoryStoreConcurrentCloseChurn pins safe interleaving of operations
-// with Close: every operation during the close race returns either success
-// or ErrStoreClosed (never a panic or another error), operations after Close
-// reports closed all fail with ErrStoreClosed, and a second Close is a no-op.
-func TestMemoryStoreConcurrentCloseChurn(t *testing.T) {
-	store := NewMemoryStore(1000, time.Minute, false, nil, nil)
+// TestMemoryStoreReRevokeSkipsEvictionScan pins that re-revoking an existing token ID at full capacity never triggers the eviction scan,
+// nor reports a false eviction, in two shapes:
+// the incoming ID is the would-be batch victim (the skipID contract) and it is not (the existence pre-check in Add —
+// under the prior behavior the scan dropped up to ~10% unrelated entries and reported still-active revocations as evicted,
+// false fail-open telemetry).
+func TestMemoryStoreReRevokeSkipsEvictionScan(t *testing.T) {
+	t.Run("victim == incoming (skipID contract)", func(t *testing.T) {
+		var mu sync.Mutex
+		var reported []string
+		now := time.Now()
+		store := NewMemoryStore(10, time.Minute, false, func() time.Time { return now },
+			func(tokenID string, expiresAt time.Time) {
+				mu.Lock()
+				reported = append(reported, tokenID)
+				mu.Unlock()
+			})
+		defer func() { _ = store.Close() }()
 
-	var wg sync.WaitGroup
-	errs := make(chan error, 64)
-	for w := range 8 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for i := range 200 {
-				id := fmt.Sprintf("churn-%d-%d", w, i)
-				if err := store.Add(id, time.Now().Add(time.Hour)); err != nil && !errors.Is(err, ErrStoreClosed) {
-					errs <- fmt.Errorf("Add %q: %w", id, err)
-					return
-				}
-				if _, err := store.Contains(id); err != nil && !errors.Is(err, ErrStoreClosed) {
-					errs <- fmt.Errorf("Contains %q: %w", id, err)
-					return
-				}
+		// Fill to capacity with still-active entries;
+		// the re-revoked ID carries the earliest expiry so the batch victim would be exactly it.
+		target := "target-token"
+		for i := range 10 {
+			id := fmt.Sprintf("token-%02d", i)
+			exp := now.Add(time.Duration(i+1) * time.Hour)
+			if id == "token-00" {
+				id, exp = target, now.Add(30*time.Minute)
 			}
-		}()
-	}
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		if err := store.Close(); err != nil {
-			errs <- fmt.Errorf("Close: %w", err)
+			if err := store.Add(id, exp); err != nil {
+				t.Fatalf("seed Add(%q) failed: %v", id, err)
+			}
 		}
-	}()
-	wg.Wait()
-	close(errs)
-	for err := range errs {
-		t.Error(err)
-	}
+		if got := store.Stats().Size; got != 10 {
+			t.Fatalf("store not at capacity: size = %d, want 10", got)
+		}
 
-	// Post-close: everything reports closed.
-	if err := store.Add("late", time.Now().Add(time.Hour)); !errors.Is(err, ErrStoreClosed) {
-		t.Errorf("Add after Close = %v, want ErrStoreClosed", err)
-	}
-	if _, err := store.Contains("late"); !errors.Is(err, ErrStoreClosed) {
-		t.Errorf("Contains after Close = %v, want ErrStoreClosed", err)
-	}
-	if err := store.Close(); err != nil {
-		t.Errorf("second Close = %v, want nil", err)
-	}
+		// Re-revoke the target at capacity: the oldest-expiry victim is skipped,
+		// and the new (later) expiry overwrites the old row in place.
+		if err := store.Add(target, now.Add(2*time.Hour)); err != nil {
+			t.Fatalf("re-revoke Add failed: %v", err)
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+		if len(reported) != 0 {
+			t.Errorf("onActiveEviction fired %d time(s) for an in-place overwrite: %v", len(reported), reported)
+		}
+		if got := store.Stats().ActiveEvictions; got != 0 {
+			t.Errorf("ActiveEvictions = %d, want 0 (false positive)", got)
+		}
+		if got := store.Stats().Size; got != 10 {
+			t.Errorf("size = %d, want 10 (in-place overwrite must not change the count)", got)
+		}
+		present, err := store.Contains(target)
+		if err != nil || !present {
+			t.Errorf("Contains(target) = (%v, %v), want (true, nil) after re-revoke", present, err)
+		}
+	})
+
+	t.Run("victim != incoming (existence pre-check)", func(t *testing.T) {
+		var mu sync.Mutex
+		var reported []string
+		now := time.Now()
+		store := NewMemoryStore(10, time.Minute, false, func() time.Time { return now },
+			func(tokenID string, expiresAt time.Time) {
+				mu.Lock()
+				reported = append(reported, tokenID)
+				mu.Unlock()
+			})
+		defer func() { _ = store.Close() }()
+
+		ids := make([]string, 10)
+		for i := range ids {
+			ids[i] = fmt.Sprintf("token-%02d", i)
+			if err := store.Add(ids[i], now.Add(time.Hour)); err != nil {
+				t.Fatalf("seed Add(%q) failed: %v", ids[i], err)
+			}
+		}
+		if got := store.Stats().Size; got != 10 {
+			t.Fatalf("store not at capacity: size = %d, want 10", got)
+		}
+
+		// Re-revoke an existing ID at capacity: no eviction, no report, count unchanged,
+		// and every seeded entry still present (the victim here would NOT be the incoming ID —
+		// skipID alone does not explain this outcome).
+		if err := store.Add("token-05", now.Add(2*time.Hour)); err != nil {
+			t.Fatalf("re-revoke Add failed: %v", err)
+		}
+
+		// Snapshot the callback log without holding mu across an Add:
+		// the control case below fires the callback synchronously inside store.Add,
+		// so a held mu would self-deadlock the callback.
+		mu.Lock()
+		reRevokeReported := len(reported)
+		mu.Unlock()
+		if reRevokeReported != 0 {
+			t.Errorf("onActiveEviction fired %d time(s) on an in-place overwrite", reRevokeReported)
+		}
+		if got := store.Stats().ActiveEvictions; got != 0 {
+			t.Errorf("ActiveEvictions = %d, want 0", got)
+		}
+		if got := store.Stats().Size; got != 10 {
+			t.Errorf("size = %d, want 10 (overwrite must not change the count)", got)
+		}
+		for _, id := range ids {
+			if present, err := store.Contains(id); err != nil || !present {
+				t.Errorf("Contains(%q) = (%v, %v), want (true, nil) — entry must survive a re-revoke", id, present, err)
+			}
+		}
+
+		// Control: a NEW id at capacity still runs the eviction scan and reports the dropped active revocation.
+		if err := store.Add("token-new", now.Add(time.Hour)); err != nil {
+			t.Fatalf("new-id Add failed: %v", err)
+		}
+		mu.Lock()
+		controlReported := len(reported)
+		mu.Unlock()
+		if controlReported != 1 {
+			t.Errorf("onActiveEviction fired %d time(s) for the new-id eviction, want 1", controlReported)
+		}
+		if got := store.Stats().Size; got != 10 {
+			t.Errorf("size after new id = %d, want 10 (one evicted, one added)", got)
+		}
+		if got := store.Stats().ActiveEvictions; got != 1 {
+			t.Errorf("ActiveEvictions after new id = %d, want 1 (eviction scan ran)", got)
+		}
+	})
 }
 
-// TestMemoryStoreConcurrentEvictionNeverRejects mirrors the sequential
-// TestMemoryStoreEvictionNeverRejects (lifecycle_test.go) under concurrency:
-// 8 workers push 8x the capacity through Add, and no Add may ever be
-// rejected — batch eviction always makes room, and the final size stays
-// within capacity.
-func TestMemoryStoreConcurrentEvictionNeverRejects(t *testing.T) {
-	const maxSize = 1000
-	store := NewMemoryStore(maxSize, time.Hour, false, nil, nil)
-	defer func() { _ = store.Close() }()
+// TestShardIndexDistribution pins the word-wise shard hash's spread.
+// A clustered assignment would quietly serialize concurrent Contains/Add onto a few shard mutexes without failing any functional test.
+// jti-shaped hex keys (the real pattern), and sequential ASCII keys (adversarial uniform pattern),
+// must land in every shard with no shard holding an outsized share.
+func TestShardIndexDistribution(t *testing.T) {
+	const keys = 16000
+	const maxShareFactor = 3 // generous slack for a non-cryptographic hash
 
-	const workers = 8
-	const perWorker = 1000
-
-	var wg sync.WaitGroup
-	errs := make(chan error, workers)
-	wg.Add(workers)
-	for w := range workers {
-		go func() {
-			defer wg.Done()
-			for i := range perWorker {
-				if err := store.Add(fmt.Sprintf("ev-%d-%d", w, i), time.Now().Add(time.Hour)); err != nil {
-					errs <- fmt.Errorf("Add #%d rejected under concurrent saturation: %w", i, err)
-					return
-				}
+	check := func(name string, id func(i int) string) {
+		t.Helper()
+		counts := make([]int, storeShards)
+		for i := range keys {
+			idx := shardIndex(id(i))
+			if idx < 0 || idx >= storeShards {
+				t.Fatalf("%s: shardIndex(%q) = %d out of range", name, id(i), idx)
 			}
-		}()
+			counts[idx]++
+		}
+		maxShare := 0
+		for _, c := range counts {
+			maxShare = max(maxShare, c)
+		}
+		if limit := keys / storeShards * maxShareFactor; maxShare > limit {
+			t.Fatalf("%s: shard distribution clustered: max shard holds %d of %d keys (limit %d, counts %v)", name, maxShare, keys, limit, counts)
+		}
 	}
-	wg.Wait()
-	close(errs)
-	for err := range errs {
-		t.Error(err)
-	}
-	if size := store.Stats().Size; size > maxSize {
-		t.Errorf("final size %d exceeds capacity %d", size, maxSize)
-	}
+
+	// jti shape: "tok_" + 32 hex characters, sequentially generated.
+	check("jti-shaped", func(i int) string {
+		return fmt.Sprintf("tok_%08x%08x%08x%08x", i, i*2654435761, i^0x9E3779B9, i<<7)
+	})
+	// Short ASCII keys exercising the 1-3 byte tail paths of the word-wise loop.
+	check("short-ascii", func(i int) string {
+		return fmt.Sprintf("key%d", i)
+	})
 }

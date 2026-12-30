@@ -17,11 +17,11 @@ import (
 //	}
 //
 //	func (s *RedisStore) Add(tokenID string, expiresAt time.Time) error {
-//	    return s.client.Set(ctx, "blacklist:"+tokenID, "1", time.Until(expiresAt)).Err()
+//	    return s.client.Set(context.Background(),
+//	        "blacklist:"+tokenID, "1", time.Until(expiresAt)).Err()
 //	}
 type BlacklistStore interface {
 	// Add adds a token ID to the blacklist with the given expiration time.
-	// Returns an error if the operation fails.
 	Add(tokenID string, expiresAt time.Time) error
 
 	// Contains checks if a token ID exists in the blacklist and has not expired.
@@ -36,39 +36,39 @@ type BlacklistStore interface {
 // BlacklistConfig configures the token blacklist behavior.
 type BlacklistConfig struct {
 	// CleanupInterval specifies how often expired tokens are removed.
-	// Only used when EnableAutoCleanup is true and Store is nil.
+	// Only used when Store is nil.
 	CleanupInterval time.Duration
 
-	// MaxSize is the maximum number of tokens in the in-memory store.
-	// Only used when Store is nil. When the store saturates, expired entries
-	// are removed first; if it is still full, the entries with the earliest
-	// expiry are evicted — which may drop still-active revocations (fail-open
-	// under saturation). Size the store for peak revocation volume, or supply
-	// a custom Store to control the policy.
+	// MaxSize is the maximum number of tokens in the in-memory store. Only used when Store is nil.
+	// When the store saturates, expired entries are removed first; if it is still full,
+	// the entries with the earliest expiry are evicted —
+	// which may drop still-active revocations (fail-open under saturation).
+	// Size the store for peak revocation volume, or supply a custom Store to control the policy.
 	MaxSize int
 
-	// EnableAutoCleanup enables automatic removal of expired tokens.
-	// Only used when Store is nil. For the built-in store, auto-cleanup is
-	// always enabled regardless of this value to prevent unbounded memory growth.
-	// This field only takes effect when using a custom BlacklistStore.
-	EnableAutoCleanup bool
-
-	// Store is an optional custom blacklist storage backend.
-	// If provided, CleanupInterval, MaxSize, and EnableAutoCleanup are ignored.
-	// The store must implement the BlacklistStore interface.
-	// Ownership note: Processor.Close closes this store; do not share one
-	// store instance across processors that may outlive each other.
+	// Store is an optional custom blacklist storage backend. If provided,
+	// CleanupInterval and MaxSize are ignored.
+	// The store must implement the BlacklistStore interface. Ownership note:
+	// Processor.Close closes this store;
+	// do not share one store instance across processors that may outlive each other.
+	// Keep the store free of references back to its owning Processor:
+	// such a reference keeps a dropped-without-Close Processor reachable, so the GC last-resort
+	// reclamation never fires and the store's resources outlive the process's intent (see OnActiveEviction).
 	Store BlacklistStore
 
 	// OnActiveEviction, when non-nil and the built-in in-memory store is used,
-	// is invoked once for every blacklisted token evicted while its revocation
-	// was still active (expiry in the future) — the store's fail-open moment
-	// when MaxSize is saturated (see MaxSize; still-active revocations may be
-	// dropped to make room). Expired-entry cleanup does NOT invoke it. Calls
-	// happen synchronously after the eviction batch, outside the store lock,
-	// so the callback may re-enter the store; keep it fast and non-blocking
-	// (log/metric/alert). Ignored when Store is set — custom stores own their
-	// eviction policy.
+	// is invoked once for every blacklisted token evicted while its revocation was still active —
+	// the store's fail-open moment under MaxSize saturation (see MaxSize).
+	// Expired-entry cleanup does not invoke it.
+	// Calls happen synchronously after the eviction batch, outside the store lock,
+	// so the callback may re-enter the store; keep it fast and non-blocking (log/metric/alert).
+	// Do not call methods on the owning Processor from the callback:
+	// a re-entering call blocks behind any concurrently pending Close and deadlocks both.
+	// Do not capture the owning Processor in the callback either:
+	// the Processor's GC last-resort reclamation runs only once it is unreachable, and a callback
+	// that captures it (directly or through anything the store can reach) keeps it alive forever,
+	// leaking its cleanup goroutine when it is dropped without Close.
+	// Ignored when Store is set — custom stores own their eviction policy.
 	OnActiveEviction func(tokenID string, expiresAt time.Time)
 
 	// clock is set internally from Config.Clock to maintain testability.
@@ -79,14 +79,13 @@ type BlacklistConfig struct {
 // DefaultBlacklistConfig returns a BlacklistConfig with sensible defaults.
 func DefaultBlacklistConfig() BlacklistConfig {
 	return BlacklistConfig{
-		CleanupInterval:   5 * time.Minute,
-		MaxSize:           100000,
-		EnableAutoCleanup: true,
+		CleanupInterval: 5 * time.Minute,
+		MaxSize:         100000,
 	}
 }
 
-// validate validates the blacklist configuration.
-// Returns an error if the configuration is invalid.
+// validate validates the blacklist configuration:
+// MaxSize and CleanupInterval must be positive when the built-in in-memory store is used.
 func (c *BlacklistConfig) validate() error {
 	// Skip validation if custom store is provided
 	if c.Store != nil {
@@ -101,20 +100,19 @@ func (c *BlacklistConfig) validate() error {
 	return nil
 }
 
-// BlacklistStats is a point-in-time snapshot of the built-in blacklist
-// store's saturation state, reported by Processor.BlacklistStats. It is the
-// polling counterpart of BlacklistConfig.OnActiveEviction: the callback
-// pushes each fail-open event as it happens, the snapshot lets callers check
-// capacity and cumulative damage on their own schedule.
+// BlacklistStats is a point-in-time snapshot of the built-in blacklist store's saturation state,
+// reported by Processor.BlacklistStats.
+// It is the polling counterpart of BlacklistConfig.OnActiveEviction:
+// the callback pushes each fail-open event as it happens,
+// the snapshot lets callers check capacity and cumulative damage on their own schedule.
 type BlacklistStats struct {
 	// Size is the current number of entries in the store.
 	Size int
-	// MaxSize is the configured store capacity. Size approaching MaxSize
-	// means the next saturation will evict still-active revocations.
+	// MaxSize is the configured store capacity.
+	// Size approaching MaxSize means the next saturation will evict still-active revocations.
 	MaxSize int
-	// ActiveEvictions is the cumulative count of revocations dropped while
-	// still active (expiry in the future) — the same events OnActiveEviction
-	// reports, counted even when no callback is configured.
+	// ActiveEvictions is the cumulative count of revocations dropped while still active (expiry in the future) —
+	// the same events OnActiveEviction reports, counted even when no callback is configured.
 	ActiveEvictions int64
 }
 
@@ -126,7 +124,7 @@ func (c *BlacklistConfig) createManager() *internal.Manager {
 	store := internal.NewMemoryStore(
 		c.MaxSize,
 		c.CleanupInterval,
-		c.EnableAutoCleanup,
+		true, // the built-in store always auto-cleans to prevent unbounded memory growth
 		c.clock,
 		c.OnActiveEviction,
 	)

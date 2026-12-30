@@ -11,13 +11,12 @@ import (
 	"github.com/cybergodev/jwt"
 )
 
-// exampleSecret is a strong (>=32 byte, high-entropy) HMAC key shared by the
-// examples. Real applications must load secrets from a secret manager rather
-// than hard-coding them.
+// exampleSecret is a strong (>=32 byte, high-entropy) HMAC key shared by the examples.
+// Real applications must load secrets from a secret manager rather than hard-coding them.
 const exampleSecret = "Kx9#mP2$vL8@nQ5!wR7&tY3^uI6*oE4%aS1+dF0-gH9~jK2#bN5$cM8@xZ7&vB4!"
 
-// Example demonstrates the basic lifecycle: build a config, create a
-// Processor, issue a token, and validate it.
+// Example demonstrates the basic lifecycle: build a config, create a Processor, issue a token,
+// and validate it.
 func Example() {
 	cfg := jwt.DefaultConfig()
 	cfg.SecretKey = exampleSecret
@@ -78,8 +77,7 @@ func ExampleNewNumericDate() {
 	// Output: 1700000000
 }
 
-// ExampleProcessor_Create creates an access token with the built-in Claims type
-// and validates it.
+// ExampleProcessor_Create creates an access token with the built-in Claims type and validates it.
 func ExampleProcessor_Create() {
 	cfg := jwt.DefaultConfig()
 	cfg.SecretKey = exampleSecret
@@ -107,8 +105,8 @@ func ExampleProcessor_Create() {
 	// Output: user123 alice
 }
 
-// ExampleProcessor_CreateRefresh demonstrates the refresh-token flow: issue a
-// refresh token, then exchange it for a new access token via Refresh.
+// ExampleProcessor_CreateRefresh demonstrates the refresh-token flow: issue a refresh token,
+// then exchange it for a new access token via Refresh.
 func ExampleProcessor_CreateRefresh() {
 	cfg := jwt.DefaultConfig()
 	cfg.SecretKey = exampleSecret
@@ -142,8 +140,7 @@ func ExampleProcessor_CreateRefresh() {
 	// Output: user123
 }
 
-// ExampleProcessor_Revoke revokes a token and shows that subsequent validation
-// fails.
+// ExampleProcessor_Revoke revokes a token and shows that subsequent validation fails.
 func ExampleProcessor_Revoke() {
 	cfg := jwt.DefaultConfig()
 	cfg.SecretKey = exampleSecret
@@ -167,9 +164,9 @@ func ExampleProcessor_Revoke() {
 	// Output: true
 }
 
-// ExampleProcessor_Refresh demonstrates one-time-use refresh rotation: with
-// Config.RotateRefreshTokens the refresh token is revoked as part of the
-// refresh, so a replayed refresh token fails with ErrTokenRevoked.
+// ExampleProcessor_Refresh demonstrates one-time-use refresh rotation:
+// with Config.RotateRefreshTokens the refresh token is revoked as part of the refresh,
+// so a replayed refresh token fails with ErrTokenRevoked.
 func ExampleProcessor_Refresh() {
 	cfg := jwt.DefaultConfig()
 	cfg.SecretKey = exampleSecret
@@ -258,8 +255,7 @@ func ExampleProcessor_Parse() {
 	// Output: user123
 }
 
-// ExampleProcessor_ParseInto parses a token into a custom claims type that
-// implements CustomClaims.
+// ExampleProcessor_ParseInto parses a token into a custom claims type that implements CustomClaims.
 func ExampleProcessor_ParseInto() {
 	cfg := jwt.DefaultConfig()
 	cfg.SecretKey = exampleSecret

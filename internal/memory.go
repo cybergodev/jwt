@@ -15,16 +15,16 @@ const (
 	minEntropyKeyLength = 8
 )
 
-// ZeroBytes overwrites data with zeros and keeps the reference live so the
-// compiler cannot elide the wipe. Used to scrub secret material (e.g. HMAC keys).
+// ZeroBytes overwrites data with zeros and keeps the reference live so the compiler cannot elide the wipe.
+// Used to scrub secret material (e.g. HMAC keys).
 func ZeroBytes(data []byte) {
 	clear(data)
 	runtime.KeepAlive(data)
 }
 
-// weakPatterns lists lowercase substrings rejected by IsWeakKey: common
-// passwords, keyboard walks, and simple sequences. Matching is
-// substring-based and case-insensitive (see containsWeakPattern).
+// weakPatterns lists lowercase substrings rejected by IsWeakKey: common passwords, keyboard walks,
+// and simple sequences.
+// Matching is substring-based and case-insensitive (see containsWeakPattern).
 var weakPatterns = []string{
 	"password",
 	"12345678",
@@ -48,13 +48,13 @@ var weakPatterns = []string{
 	"welcome",
 }
 
-// IsWeakKey reports whether key is too short, too low in entropy, or matches a
-// known weak/common pattern. It guards HMAC secrets against trivially guessable
-// values; an empty key is always weak.
+// IsWeakKey reports whether key is too short, too low in entropy,
+// or matches a known weak/common pattern.
+// It guards HMAC secrets against trivially guessable values; an empty key is always weak.
 //
-// Note: pattern matching is substring-based, so a high-entropy key that
-// happens to contain a weak substring (e.g. "demo") is rejected. Regenerate
-// the key rather than weakening this check.
+// Note: pattern matching is substring-based,
+// so a high-entropy key that happens to contain a weak substring (e.g. "demo") is rejected.
+// Regenerate the key rather than weakening this check.
 func IsWeakKey(key []byte) bool {
 	keyLen := len(key)
 	if keyLen == 0 {
@@ -73,8 +73,8 @@ func IsWeakKey(key []byte) bool {
 		return true
 	}
 
-	// Check for sequential patterns using sliding window for better coverage
-	// This catches patterns like "abcdefghRANDOM" that would be missed by only checking prefix
+	// Check for sequential patterns using a sliding window for better coverage;
+	// this catches patterns like "abcdefghRANDOM" that would be missed by only checking the prefix.
 	if keyLen >= sequentialCheckLength {
 		if hasSequentialPattern(key, sequentialCheckLength) {
 			return true
@@ -91,11 +91,10 @@ func IsWeakKey(key []byte) bool {
 	return false
 }
 
-// hasRepeatingPattern reports whether the key begins with a pattern of at
-// least minPatternLen bytes that immediately repeats ("abcabcabc").
-// Prefix-anchored: repetitions after an unrelated prefix ("xxabcabc") are
-// not detected. O(n²) worst case is acceptable: IsWeakKey runs once per New
-// (config validation), never per request.
+// hasRepeatingPattern reports whether the key begins with a pattern of at least minPatternLen bytes that immediately repeats ("abcabcabc").
+// Prefix-anchored: repetitions after an unrelated prefix ("xxabcabc") are not detected.
+// O(n²) worst case is acceptable: IsWeakKey runs once per New (config validation),
+// never per request.
 func hasRepeatingPattern(key []byte, minPatternLen int) bool {
 	keyLen := len(key)
 	if keyLen < minPatternLen*2 {

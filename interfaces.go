@@ -4,28 +4,19 @@ import (
 	"time"
 )
 
-// TokenManager defines the core interface for JWT token operations.
-// Implementations must be safe for concurrent use by multiple goroutines.
+// TokenManager defines the aggregate interface for JWT token operations.
+// Implementations must be safe for concurrent use; the default implementation is *Processor.
 //
-// This interface allows for dependency injection and easier testing.
-// The default implementation is Processor.
-//
-// This is a wide, aggregate interface — the library's historical facade
-// contract, kept for API compatibility. Depending on all eleven methods
-// couples a consumer to every operation, so where a narrower contract
-// suffices, define a smaller interface in the consuming package with only
-// the methods you actually call; *Processor satisfies it automatically.
-// For example, if you only need Create and Parse:
+// The wide aggregate is kept for API compatibility,
+// and eleven methods couple a consumer to every operation,
+// so where a narrower contract suffices,
+// define a smaller interface in the consuming package with only the methods you actually call;
+// *Processor satisfies it automatically. For example, if you only need Create and Parse:
 //
 //	type TokenCreator interface {
 //	    Create(claims jwt.CustomClaims) (string, error)
 //	    Parse(tokenString string) (jwt.Claims, error)
 //	}
-//
-// Methods are organized into three groups:
-//   - Token Operations: Create, CreateRefresh (both accept CustomClaims)
-//   - Validation & Refresh: Parse, ParseInto, Refresh, RefreshInto
-//   - Common: Revoke, IsRevoked, ParseUnverified, Close, IsClosed
 type TokenManager interface {
 	// Create creates a new JWT access token with the given claims.
 	// Accepts any type implementing CustomClaims, including *Claims.
@@ -72,8 +63,7 @@ type RateLimitProvider interface {
 	Allow(key string) bool
 
 	// Reset removes the rate limit state for the given key.
-	// Part of the provider contract for custom limiters; the Processor
-	// itself never calls it.
+	// Part of the provider contract for custom limiters; the Processor itself never calls it.
 	Reset(key string)
 
 	// Close releases resources used by the rate limiter.
@@ -98,6 +88,7 @@ func (SystemClock) Now() time.Time {
 // FixedClock is a ClockProvider that returns a fixed time.
 // Useful for testing.
 type FixedClock struct {
+	// T is the fixed time returned by every Now call.
 	T time.Time
 }
 

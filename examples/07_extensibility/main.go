@@ -1,13 +1,12 @@
-// Package main demonstrates extensibility features not shown in the other
-// examples:
+// Package main demonstrates extensibility features not shown in the other examples:
 //   - Issuer/audience validation (Config.Issuer, ExpectedAudience)
-//   - Clock injection (FixedClock) and clock-skew tolerance, for
-//     deterministic, sleep-free testing of nbf/expiry behavior
+//   - Clock injection (FixedClock) and clock-skew tolerance, for deterministic,
+//     sleep-free testing of nbf/expiry behavior
 //   - Custom BlacklistStore backend (e.g. Redis)
 //   - Consumer-side narrow interfaces for dependency injection
 //   - Custom RateLimitProvider injection (Config.RateLimiter)
 //
-// Run with: go run ./examples/extensibility
+// Run with: go run ./examples/07_extensibility
 package main
 
 import (
@@ -53,8 +52,8 @@ func main() {
 }
 
 // issuerAudienceExample shows issuer (iss) and audience (aud) enforcement.
-// Parse rejects a token whose iss differs from Config.Issuer, or whose aud
-// claim does not contain Config.ExpectedAudience.
+// Parse rejects a token whose iss differs from Config.Issuer,
+// or whose aud claim does not contain Config.ExpectedAudience.
 func issuerAudienceExample(secretKey string) {
 	fmt.Println("Example 1: Issuer and Audience Validation")
 	fmt.Println("-----------------------------------------")
@@ -69,9 +68,8 @@ func issuerAudienceExample(secretKey string) {
 	}
 	defer func() { _ = p.Close() }() // best-effort cleanup
 
-	// iss/aud are registered claims; set them via the embedded
-	// RegisteredClaims. (Promoted fields cannot be named directly in a
-	// composite literal.)
+	// iss/aud are registered claims; set them via the embedded RegisteredClaims.
+	// (Promoted fields cannot be named directly in a composite literal.)
 	claimsFor := func(issuer, audience string) *jwt.Claims {
 		return &jwt.Claims{
 			UserID: "user-billing",
@@ -106,9 +104,9 @@ func issuerAudienceExample(secretKey string) {
 		err == nil, errors.Is(err, jwt.ErrTokenInvalidAudience))
 }
 
-// clockExample shows FixedClock-based time injection. By pointing the issuer
-// and validator at different fixed instants with the same key, the nbf gate
-// and token expiry can be exercised deterministically without time.Sleep —
+// clockExample shows FixedClock-based time injection.
+// By pointing the issuer and validator at different fixed instants with the same key,
+// the nbf gate and token expiry can be exercised deterministically without time.Sleep —
 // then ClockSkew shows how a validator tolerates that drift.
 func clockExample(secretKey string) {
 	fmt.Println("Example 2: Clock Injection and ClockSkew")
@@ -127,8 +125,8 @@ func clockExample(secretKey string) {
 	}
 	defer func() { _ = issuer.Close() }() // best-effort cleanup
 
-	// NotBefore activates the token 30 seconds after issue. Create fills
-	// only iat/exp/iss/jti when zero; a caller-set nbf is preserved.
+	// NotBefore activates the token 30 seconds after issue.
+	// Create fills only iat/exp/iss/jti when zero; a caller-set nbf is preserved.
 	claims := jwt.Claims{UserID: "clock-user"}
 	claims.NotBefore = jwt.NewNumericDate(now.Add(30 * time.Second))
 	token, err := issuer.Create(&claims)
@@ -166,9 +164,8 @@ func clockExample(secretKey string) {
 	fmt.Printf("Strict clock 2 min past issue: valid=%v (expired=%v)\n",
 		err == nil, errors.Is(err, jwt.ErrTokenExpired))
 
-	// ClockSkew applies leeway to exp/nbf so the validator accepts tokens
-	// issued by clocks running ahead — here 2 minutes of tolerance absorbs
-	// the 2-minute drift.
+	// ClockSkew applies leeway to exp/nbf so the validator accepts tokens issued by clocks running ahead —
+	// here 2 minutes of tolerance absorbs the 2-minute drift.
 	skewCfg := jwt.DefaultConfig()
 	skewCfg.SecretKey = secretKey
 	skewCfg.Clock = jwt.FixedClock{T: now.Add(2 * time.Minute)}
@@ -185,8 +182,8 @@ func clockExample(secretKey string) {
 }
 
 // memoryBlacklistStore is a minimal BlacklistStore backed by a map.
-// Implementations for production use Redis, a database, etc. — the interface
-// is the same. It must be safe for concurrent use.
+// Implementations for production use Redis, a database, etc. — the interface is the same.
+// It must be safe for concurrent use.
 type memoryBlacklistStore struct {
 	mu    sync.Mutex
 	items map[string]time.Time // tokenID -> expiry
@@ -237,7 +234,7 @@ func customStoreExample(secretKey string) {
 	cfg := jwt.DefaultConfig()
 	cfg.SecretKey = secretKey
 	// Providing Store makes the processor use it for all blacklist operations;
-	// MaxSize/CleanupInterval/EnableAutoCleanup are ignored with a custom store.
+	// MaxSize/CleanupInterval are ignored with a custom store.
 	// Ownership note: Processor.Close also closes the store.
 	cfg.Blacklist = jwt.BlacklistConfig{Store: store}
 	p, err := jwt.New(cfg)
@@ -261,17 +258,16 @@ func customStoreExample(secretKey string) {
 		revokedBefore, revokedAfter, err != nil)
 }
 
-// tokenIssuer is a consumer-side interface: only the methods this example
-// actually calls. Define interfaces where they are consumed, not in the
-// library — *jwt.Processor satisfies them automatically, which keeps
-// production code and test doubles interchangeable.
+// tokenIssuer is a consumer-side interface: only the methods this example actually calls.
+// Define interfaces where they are consumed, not in the library —
+// *jwt.Processor satisfies them automatically,
+// which keeps production code and test doubles interchangeable.
 type tokenIssuer interface {
 	Create(claims jwt.CustomClaims) (string, error)
 	Parse(tokenString string) (jwt.Claims, error)
 }
 
-// narrowInterfaceExample shows dependency injection through a narrow
-// consumer-side interface instead of the wide jwt.TokenManager facade.
+// narrowInterfaceExample shows dependency injection through a narrow consumer-side interface instead of the wide jwt.TokenManager facade.
 func narrowInterfaceExample(secretKey string) {
 	fmt.Println("Example 4: Consumer-Side Interfaces")
 	fmt.Println("-----------------------------------")
@@ -303,11 +299,11 @@ func issueAndEcho(issuer tokenIssuer, userID string) {
 	fmt.Printf("Issued and verified through narrow interface - User: %s\n", claims.UserID)
 }
 
-// tokenLimiter is a minimal RateLimitProvider: a fixed budget of maxRequests
-// token creations per key, with no refill window. Production implementations
-// would typically back this with Redis or a database; for a ready-made token
-// bucket, inject jwt.NewRateLimiter(rate, window) instead. It must be safe
-// for concurrent use.
+// tokenLimiter is a minimal RateLimitProvider:
+// a fixed budget of maxRequests token creations per key, with no refill window.
+// Production implementations would typically back this with Redis or a database;
+// for a ready-made token bucket, inject jwt.NewRateLimiter(rate, window) instead.
+// It must be safe for concurrent use.
 type tokenLimiter struct {
 	mu          sync.Mutex
 	counts      map[string]int // limit key -> creations used
@@ -332,15 +328,14 @@ func (l *tokenLimiter) Reset(key string) {
 	delete(l.counts, key)
 }
 
-// Close releases resources. Processor.Close calls it, so do not share one
-// limiter instance across processors that may outlive each other.
+// Close releases resources. Processor.Close calls it,
+// so do not share one limiter instance across processors that may outlive each other.
 func (l *tokenLimiter) Close() {}
 
-// customRateLimiterExample injects a custom RateLimitProvider via
-// Config.RateLimiter. An injected limiter takes effect without
-// EnableRateLimit. The limit key is the token's Subject, falling back to
-// *jwt.Claims.UserID, then *jwt.Claims.Username, or the RateLimitKeyer
-// interface for custom claims types (see examples/custom-claims).
+// customRateLimiterExample injects a custom RateLimitProvider via Config.RateLimiter.
+// An injected limiter takes effect without EnableRateLimit. The limit key is the token's Subject,
+// falling back to *jwt.Claims.UserID, then *jwt.Claims.Username,
+// or the RateLimitKeyer interface for custom claims types (see examples/03_custom-claims).
 func customRateLimiterExample(secretKey string) {
 	fmt.Println("Example 5: Custom Rate Limiter")
 	fmt.Println("------------------------------")

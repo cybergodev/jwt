@@ -24,7 +24,7 @@ func getSecretKey() string {
     if key == "" {
         log.Fatal("JWT_SECRET_KEY environment variable is required")
     }
-    if len(key) < 32 { // 48 for HS384, 64 for HS512 (RFC 7518 §3.0.2)
+    if len(key) < 32 { // 48 for HS384, 64 for HS512 (RFC 7518 §3.2)
         log.Fatal("JWT_SECRET_KEY must be at least 32 bytes for HS256")
     }
     return key
@@ -98,6 +98,12 @@ old token is expired anyway and `EndOfWindow` can drop the previous processor.
 | Email Verification | 24 hours | 7 days |
 | API Key | Never expires | N/A |
 
+> Maximum TTL values are deployment recommendations, not library limits:
+> the library only enforces `RefreshTokenTTL > AccessTokenTTL`
+> (`Config.Validate`). The 30-day refresh guideline matches the blacklist
+> entry TTL cap — a refresh token valid longer than that loses full
+> revocation coverage while the cap holds (see `ErrBlacklistTTLCapped`).
+
 > If an API key is issued as a JWT by this library, enabling
 > `RequireExpiration` means it must carry an `exp` (otherwise
 > `Parse` rejects it with `ErrExpirationRequired`). Prefer a non-JWT
@@ -127,26 +133,39 @@ cfg.SigningMethod = jwt.SigningMethodES256
 | Single service, high throughput | HS256 | 256+ bits |
 | Microservices, API gateway | ES256 | P-256 curve |
 | Legacy systems | RS256 | 2048+ bits |
-| Maximum security | HS512 or ES512 | 512+ bits |
+| Maximum security | HS512 or ES512 | 512-bit key (HS512) / P-521 curve (ES512) |
 
 ---
 
 ### Security-Relevant Defaults
 
-Three protections are opt-in for backward compatibility and **should be
-enabled in new deployments**:
+Four hardening flags are **on by default** (tokens this library
+mints carry exp/jti/token_type/typ:"JWT", so issuing and validating with the
+library is unaffected — the flags govern foreign tokens). The rotation lever
+and the additional gates below are opt-in:
 
 | Config field | Default | Effect when enabled |
 |--------------|---------|---------------------|
-| `RejectRefreshAsAccess` | `false` | Refresh tokens cannot serve as access credentials for their full (long) TTL |
-| `RequireExpiration` | `false` | Tokens without an `exp` claim (which would otherwise never expire) are rejected |
-| `RotateRefreshTokens` | `false` | Refresh tokens become one-time-use: the old token is revoked before the new one is minted |
+| `RejectRefreshAsAccess` | `true` | Refresh tokens cannot serve as access credentials for their full (long) TTL (`ErrTokenTypeMismatch`) |
+| `RequireExpiration` | `true` | Tokens without an `exp` claim (which would otherwise never expire) are rejected (`ErrExpirationRequired`) |
+| `RequireJTI` | `true` | Tokens without a `jti` claim — which bypass every revocation check and cannot be revoked — are rejected (`ErrTokenMissingID`) |
+| `RejectTypMismatch` | `true` | Tokens whose `typ` header is present but not exactly `"JWT"` are rejected (RFC 8725 §3.11 type-confusion guard; `ErrTypHeaderMismatch`) |
+| `ExpectedSubject` | `""` (off) | When set, tokens whose `sub` claim is not exactly this value are rejected (`ErrTokenInvalidSubject`), mirroring the issuer rule |
+| `RejectFutureIat` | `false` (off) | Tokens whose `iat` claim is in the future beyond `ClockSkew` are rejected (RFC 8725 §3.6 absurd-timestamp guard; `ErrTokenInvalidIssuedAt`) |
+| `StrictTokenTypes` | `false` (off) | Parse/ParseInto accept only `token_type` exactly `"access"` and Refresh/RefreshInto only exactly `"refresh"` (RFC 8725 §3.5 confusion resistance; `ErrTokenTypeMismatch`) |
+| `RotateRefreshTokens` | `false` | Refresh tokens become one-time-use: the old token is revoked before the new one is minted (the rate-limit gate runs before the revocation, so a rate-limited refresh does not burn the old token) |
 
 ```go
+// DefaultConfig already carries the four hardening flags; the remaining
+// production lever is one-time-use refresh:
 cfg := jwt.DefaultConfig()
-cfg.RejectRefreshAsAccess = true
-cfg.RequireExpiration = true
 cfg.RotateRefreshTokens = true
+
+// Each hardening flag has a one-line opt-out for foreign-token shapes:
+// cfg.RequireExpiration = false, cfg.RequireJTI = false,
+// cfg.RejectRefreshAsAccess = false, cfg.RejectTypMismatch = false
+// The opt-in gates follow the same shape: cfg.ExpectedSubject = "svc-a",
+// cfg.RejectFutureIat = true
 ```
 
 ## Configuration Best Practices
@@ -166,12 +185,10 @@ func NewProductionProcessor(secretKey string) (*jwt.Processor, error) {
     cfg.RefreshTokenTTL = 7 * 24 * time.Hour
     cfg.Issuer = "my-app-production"
 
-    // Blacklist settings. EnableAutoCleanup is advisory: the built-in store
-    // always auto-cleans; the flag only takes effect with a custom Store.
+    // Blacklist settings
     cfg.Blacklist = jwt.BlacklistConfig{
-        MaxSize:           100000,
-        CleanupInterval:   5 * time.Minute,
-        EnableAutoCleanup: true,
+        MaxSize:         100000,
+        CleanupInterval: 5 * time.Minute,
     }
 
     // Rate limiting (protect against brute force)
@@ -258,10 +275,16 @@ validation before either revocation lands (see [BLACKLIST.md](BLACKLIST.md)
 for the concurrency caveat and a Redis `SET NX` recipe that closes it):
 
 ```go
-cfg := jwt.DefaultConfig()
-cfg.SecretKey = os.Getenv("JWT_SECRET_KEY")
-cfg.RotateRefreshTokens = true // fail-closed: revoke old token before minting
-processor, err := jwt.New(cfg)
+func NewAuthService() (*AuthService, error) {
+    cfg := jwt.DefaultConfig()
+    cfg.SecretKey = os.Getenv("JWT_SECRET_KEY")
+    cfg.RotateRefreshTokens = true // fail-closed: revoke old token before minting
+    processor, err := jwt.New(cfg)
+    if err != nil {
+        return nil, err
+    }
+    return &AuthService{processor: processor}, nil
+}
 
 func (s *AuthService) RefreshAccessToken(refreshToken string) (string, error) {
     // Refresh validates the token; with rotation enabled it also revokes it,
@@ -279,11 +302,14 @@ func (s *AuthService) RefreshAccessToken(refreshToken string) (string, error) {
 }
 ```
 
-> **Note**: rotation revokes *before* minting (fail-closed). If minting then
-> fails — e.g. the rate limit trips — the subject must re-authenticate.
-> Size `RateLimitRate` accordingly, or keep rotation off and call
-> `Revoke(refreshToken)` manually after a successful `Refresh` when
-> best-effort semantics are acceptable.
+> **Note**: the rate-limit gate runs *before* the revocation, so a
+> rate-limited refresh leaves the old token intact (the subject can retry
+> when the bucket refills). Revocation itself precedes minting (fail-closed):
+> a minting failure after the gate burns the old token, though the remaining
+> failure modes (CSPRNG failure generating the new jti, claims exceeding the
+> signing size cap) are practically unreachable after the creation-constraint
+> recheck. Keep rotation off and call `Revoke(refreshToken)` manually after a
+> successful `Refresh` when best-effort semantics are acceptable.
 
 ### Token Revocation Pattern
 
@@ -344,14 +370,6 @@ func (h *Handler) handleTokenValidation(token string) (*jwt.Claims, error) {
                 Status:  http.StatusUnauthorized,
             }
 
-        case errors.Is(err, jwt.ErrRateLimitExceeded):
-            // Rate limit hit
-            return nil, &APIError{
-                Code:    "RATE_LIMITED",
-                Message: "Too many requests, please try again later",
-                Status:  http.StatusTooManyRequests,
-            }
-
         case errors.Is(err, jwt.ErrProcessorClosed):
             // Server shutting down
             return nil, &APIError{
@@ -373,6 +391,10 @@ func (h *Handler) handleTokenValidation(token string) (*jwt.Claims, error) {
     return &claims, nil
 }
 ```
+
+> `Parse` never returns `ErrRateLimitExceeded`: rate limiting only gates
+> `Create`/`CreateRefresh`/`Refresh`/`RefreshInto`. Add a rate-limit branch to
+> those call sites, not here.
 
 ### Logging Best Practices
 
@@ -410,6 +432,12 @@ func (h *Handler) validateToken(token string) (*jwt.Claims, error) {
 }
 ```
 
+> **Log hygiene**: claim values parsed from an unverified token may contain
+> attacker-chosen text — a newline inside `Username` or `UserID` forges log
+> lines downstream. Escape or re-encode claim values before logging them
+> (structured loggers such as `slog`'s default handler escape strings for
+> you; raw `fmt.Printf`-style logging does not).
+
 ---
 
 ## Production Deployment
@@ -436,7 +464,10 @@ func (h *Handler) HealthCheck(w http.ResponseWriter, r *http.Request) {
 
 ```go
 func main() {
-    processor, _ := jwt.New(cfg)
+    processor, err := jwt.New(cfg)
+    if err != nil {
+        log.Fatal(err)
+    }
 
     server := &http.Server{Addr: ":8080"}
 
@@ -469,7 +500,7 @@ func main() {
 
 ```dockerfile
 # Dockerfile
-FROM golang:1.25-alpine AS builder
+FROM golang:1.26-alpine AS builder
 WORKDIR /app
 COPY . .
 RUN go build -o server ./cmd/server
@@ -597,12 +628,12 @@ func (m *LoggingMiddleware) Validate(token string) (jwt.Claims, error) {
 
 ### Security Checklist
 - [ ] Secret key loaded from environment variable
-- [ ] Secret key length matches the method: 32/48/64 bytes for HS256/HS384/HS512 (RFC 7518 §3.0.2)
+- [ ] Secret key length matches the method: 32/48/64 bytes for HS256/HS384/HS512 (RFC 7518 §3.2)
 - [ ] Access token TTL ≤ 15 minutes
 - [ ] Algorithm explicitly configured
 - [ ] Rate limiting enabled in production
-- [ ] RejectRefreshAsAccess enabled (refresh tokens rejected as access credentials)
-- [ ] RequireExpiration enabled (no never-expiring tokens)
+- [ ] Hardening flags verified (default on): RejectRefreshAsAccess, RejectTypMismatch, RequireExpiration, RequireJTI — opt out per flag only when consuming foreign tokens of that shape
+- [ ] Optional gates considered for foreign-token ingestion: ExpectedSubject, RejectFutureIat, VerificationKeys (kid-based key rotation)
 - [ ] RotateRefreshTokens enabled, or explicit Revoke after Refresh (one-time-use refresh)
 - [ ] Token revocation implemented
 - [ ] Graceful shutdown implemented

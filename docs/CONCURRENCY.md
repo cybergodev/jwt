@@ -10,6 +10,7 @@ This guide covers thread safety, concurrent patterns, and best practices for usi
 - [Memory Model](#memory-model)
 - [Common Pitfalls](#common-pitfalls)
 - [Testing Concurrent Code](#testing-concurrent-code)
+- [Concurrency Checklist](#concurrency-checklist)
 
 ---
 
@@ -45,7 +46,8 @@ go func() {
 | Component | Thread-Safe | Notes |
 |-----------|-------------|-------|
 | `Processor` | ✅ Yes | All methods are concurrent-safe |
-| `Claims` | ⚠️ Caution | Safe for read, not for concurrent writes |
+| Built-in `*Claims` | ✅ Yes | Create/CreateRefresh sign a pooled copy — one shared value may be passed to concurrent calls |
+| Custom claims types | ⚠️ Caution | Signing briefly rewrites the embedded `RegisteredClaims` in place — never share one struct across goroutines, even read-only (see Pitfall 2) |
 | `Config` | ❌ No | Configure before creating Processor |
 | `BlacklistStore` | ✅ Yes | Built-in implementations are thread-safe |
 | `RateLimiter` | ✅ Yes | Built-in implementation is thread-safe |
@@ -54,11 +56,16 @@ go func() {
 
 ```go
 type Processor struct {
-    // These fields are protected by atomic operations or mutexes:
-    closed           atomic.Bool       // Atomic flag (CAS'd by Close())
-    mu               sync.RWMutex      // Read-locked per operation; write-locked by Close()
-    blacklistManager *internal.Manager // Thread-safe via its store; the built-in memoryStore holds a sync.RWMutex
-    rateLimiter      RateLimitProvider // Interface requires thread-safety
+    // Leads the struct on purpose: its 16 padded mutex lines are RMW'd on every
+    // operation and must not share cache lines with the read-mostly fields below
+    // (notably closed, which every operation loads).
+    opLocks [opLockShards]opLock // 16 cache-line-padded sharded RWMutexes; each operation read-locks exactly one shard (picked per goroutine), Close() write-locks all of them
+
+    // These fields are protected by atomic operations or the opLocks protocol:
+    closed            atomic.Bool       // Atomic flag (CAS'd by Close())
+    blacklistManager  *internal.Manager // Thread-safe via its store; the built-in memoryStore is sharded (16 shards, each a sync.RWMutex) with a global mutex serializing mutations
+    rateLimiter       RateLimitProvider // Interface requires thread-safety
+    globalRateLimiter *RateLimiter      // Processor-wide bucket (EnableGlobalRateLimit); built in New, closed by Close
 
     // These are read-only after creation:
     secretKey             []byte         // Immutable after New() (zeroed on Close)
@@ -71,7 +78,9 @@ type Processor struct {
     issuer                string         // Immutable after New()
     audience              string         // Immutable after New()
     requireExpiration     bool           // Immutable after New()
+    requireJTI            bool           // Immutable after New()
     rejectRefreshAsAccess bool           // Immutable after New()
+    rejectTypMismatch     bool           // Immutable after New()
     rotateRefreshTokens   bool           // Immutable after New()
     clockSkew             time.Duration  // Immutable after New()
     clock                 ClockProvider  // Immutable after New()
@@ -247,9 +256,10 @@ func (r *TokenRefresher) GetToken(userID string) (string, error) {
 
 The library uses these synchronization primitives:
 
-1. **sync.Pool**: Object pooling for buffers and structs
-2. **sync.RWMutex**: Blacklist store operations (built-in `memoryStore`, unexported)
-3. **atomic.Bool**: Processor closed state
+1. **sync.Pool**: Object pooling for buffers and structs (signing/encoding/parsing buffers, `Claims`, pooled HMAC hashers, parser cores)
+2. **sync.RWMutex**: 16 sharded ones on `Processor` — every operation holds the read lock of exactly one shard (its `beginOp` pick) for its duration and `Close()` takes all 16 write locks, so the coordination contract matches a single mutex while the per-operation readerCount update spreads across cache lines instead of serializing every core on one (see [Memory Model](#memory-model)); the built-in blacklist `memoryStore` adds 16 per-shard `RWMutex`es plus a global mutex serializing mutations
+3. **sync.Mutex**: Per-shard locks in the rate limiter (16 shards) plus a `globalMu` serializing its capacity-critical sections (at-capacity inserts, eviction scans, `Reset`, `Close`)
+4. **atomic.Bool / atomic.Int32 / atomic.Int64 / atomic.Pointer**: Closed flags (Processor, rate limiter, memory store), bucket/size counters, the cumulative dropped-active-evictions counter, and the CSPRNG chunk buffer
 
 ### Claims Synchronization
 
@@ -334,37 +344,43 @@ revoked, _ := processor.IsRevoked(token)
 Every operation is guarded by `beginOp()` / `endOp()`, not a bare atomic check:
 
 ```go
-// beginOp is nil-receiver safe, takes the read lock FIRST, then checks the
-// closed flag under it.
-func (p *Processor) beginOp() error {
+// beginOp is nil-receiver safe, takes one shard's read lock FIRST, then checks
+// the closed flag under it. The shard is picked per goroutine from 16
+// cache-line-padded locks, so concurrent operations don't all hammer one
+// readerCount; the coordination contract is identical to a single mutex.
+func (p *Processor) beginOp() (*sync.RWMutex, error) {
     if p == nil {
-        return ErrProcessorClosed
+        return nil, ErrProcessorClosed
     }
-    p.mu.RLock()
+    mu := &p.opLocks[rand.IntN(opLockShards)].mu
+    mu.RLock()
     if p.closed.Load() {
-        p.mu.RUnlock()
-        return ErrProcessorClosed
+        mu.RUnlock()
+        return nil, ErrProcessorClosed
     }
     if p.clock == nil {
-        p.mu.RUnlock()
-        return ErrProcessorNotInitialized
+        mu.RUnlock()
+        return nil, ErrProcessorNotInitialized
     }
-    return nil
+    return mu, nil
 }
 
-func (p *Processor) endOp() { p.mu.RUnlock() }
+func (p *Processor) endOp(mu *sync.RWMutex) { mu.RUnlock() }
 
 // Each public method brackets its work with the two:
 func (p *Processor) Create(claims CustomClaims) (string, error) {
-    if err := p.beginOp(); err != nil {
+    mu, err := p.beginOp()
+    if err != nil {
         return "", err
     }
-    defer p.endOp()
+    defer p.endOp(mu)
     // ... actual work ...
 }
 ```
 
-`Close()` flips the flag with `CompareAndSwap`, then acquires the **write** lock:
+`Close()` flips the flag with `CompareAndSwap`, then acquires **all 16 write
+locks** (in index order; every operation holds exactly one, so there is no
+lock-ordering cycle):
 
 ```go
 func (p *Processor) Close() error {
@@ -374,16 +390,19 @@ func (p *Processor) Close() error {
     if !p.closed.CompareAndSwap(false, true) {
         return ErrProcessorClosed // already closed
     }
-    p.mu.Lock() // waits for every in-flight operation's RLock to release
+    for i := range p.opLocks {
+        p.opLocks[i].mu.Lock() // waits for every in-flight operation's RLock to release
+    }
     // ... close store, rate limiter, zero the secret key ...
+    // All locks released together via defer.
 }
 ```
 
-Because the closed check happens *under* the read lock and `Close` needs the
-write lock, the two are mutually exclusive: once `Close` holds the write lock,
-no `beginOp` can pass its check, and all in-flight operations have already
-released their read locks. This is why `Close` blocks until in-flight work is
-done rather than racing it.
+Because the closed check happens *under* the read lock and `Close` needs every
+write lock, the two are mutually exclusive: once `Close` holds a shard's write
+lock, no `beginOp` picking that shard can pass its check, and once all 16 are
+held, all in-flight operations have already released their read locks. This is
+why `Close` blocks until in-flight work is done rather than racing it.
 
 ---
 
@@ -425,6 +444,13 @@ for i := 0; i < 10; i++ {
 }
 ```
 
+The distinction above covers the built-in `*Claims`, whose signing path
+works on a pooled copy. Custom claims types (anything not `*Claims`) are
+stricter: signing temporarily rewrites their embedded `RegisteredClaims`
+and restores it afterwards, so concurrent `Create` calls sharing one
+custom-claims struct race even when every goroutine only reads its own
+fields — give each goroutine its own value.
+
 ### Pitfall 3: Using Closed Processor
 
 ```go
@@ -461,6 +487,28 @@ func main() {
     defer processor.Close() // Always close
 }
 ```
+
+### Pitfall 5: Sharing a Store or Limiter Across Processors
+
+`Processor.Close` closes an injected `BlacklistStore` and an injected
+`RateLimiter` — including ones another live processor still uses:
+
+```go
+// BAD
+store := NewRedisStore(...)
+cfg1.Blacklist.Store = store
+cfg2.Blacklist.Store = store // Both processors reference the same store
+processor1.Close()           // Closes the shared store!
+// processor2's revocation checks now fail
+
+// GOOD
+cfg1.Blacklist.Store = NewRedisStore(...)
+cfg2.Blacklist.Store = NewRedisStore(...) // One store per processor
+```
+
+If two processors must share one backend, give each its own `BlacklistStore`
+instance over that backend (or wrap it so `Close` becomes a no-op while
+other processors still need it), and keep their lifetimes independent.
 
 ---
 
@@ -525,7 +573,10 @@ func TestConcurrentTokenOperations(t *testing.T) {
 ### Benchmarking Concurrency
 
 ```go
-func BenchmarkConcurrentValidation(b *testing.B) {
+// Name it distinctly from the repository's built-in
+// BenchmarkConcurrentTokenValidation (benchmark_test.go) to avoid collisions
+// if you add it to the package's own tests.
+func BenchmarkMyConcurrentValidation(b *testing.B) {
     cfg := jwt.DefaultConfig()
     cfg.SecretKey = "Kx9#mP2$vL8@nQ5!wR7&tY3^uI6*oE4%aS1+dF0-gH9~"
     processor, err := jwt.New(cfg)
@@ -535,7 +586,10 @@ func BenchmarkConcurrentValidation(b *testing.B) {
     defer processor.Close()
 
     claims := &jwt.Claims{UserID: "user123"}
-    token, _ := processor.Create(claims)
+    token, err := processor.Create(claims)
+    if err != nil {
+        b.Fatal(err)
+    }
 
     b.ResetTimer()
     b.RunParallel(func(pb *testing.PB) {

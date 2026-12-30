@@ -10,50 +10,56 @@ This guide covers performance characteristics, optimization techniques, and benc
 - [Optimization Techniques](#optimization-techniques)
 - [Profiling](#profiling)
 - [Best Practices](#best-practices)
+- [Performance Anti-Patterns](#performance-anti-patterns)
+- [Performance Tuning Checklist](#performance-tuning-checklist)
 
 ---
 
 ## Performance Characteristics
 
-### Benchmark Results (Go 1.27, Intel Ultra 9 185H)
+### Benchmark Results (Intel Ultra 9 185H)
 
 Representative figures (laptop CPUs vary ~15-20% run-to-run from thermal
 throttling; allocations are deterministic). HMAC-SHA256 (HS256), minimal claims.
-Measured via interleaved paired benchmark runs to cancel thermal drift.
+Measured via interleaved paired benchmark runs to cancel thermal drift; the
+runs used a Go 1.27 toolchain, while `go.mod` declares `go 1.26`. Individual
+rows may originate from different build rounds, so treat each row as
+representative rather than additive; reproduce current figures on your own
+hardware with the commands under [Benchmarks](#benchmarks).
 
 | Operation | Time | Memory | Allocations |
 |-----------|------|--------|-------------|
 | Token Creation | ~0.9µs | ~417 B | 2 allocs |
-| Token Validation | ~1.3µs | ~96 B | 1 alloc |
-| Create + Validate | ~2.2µs | ~513 B | 3 allocs |
+| Token Validation | ~1.2µs | ~96 B | 1 alloc |
+| Create + Validate | ~2.1µs | ~516 B | 3 allocs |
 | Concurrent Creation | ~390ns | ~423 B | 2 allocs |
-| Concurrent Validation | ~290ns | ~97 B | 1 alloc |
-| Blacklist Validation | ~1.3µs | ~96 B | 1 alloc |
-| Mixed Concurrent (create/validate/revoke) | ~410ns | ~271 B | 1 alloc |
+| Concurrent Validation | ~280ns | ~97 B | 1 alloc |
+| Blacklist Validation | ~1.2µs | ~96 B | 1 alloc |
+| Mixed Concurrent (create/validate/revoke) | ~400ns | ~271 B | 1 alloc |
 
 ### Throughput
 
 | Scenario | Operations/sec |
 |----------|----------------|
 | Single-threaded token creation | ~1,100,000 |
-| Single-threaded validation | ~750,000 |
+| Single-threaded validation | ~810,000 |
 | Concurrent mixed operations (22 logical CPUs) | ~2,400,000+ |
 
 ### Algorithm Comparison
 
 | Algorithm | Create + Validate | Notes |
 |-----------|-------------------|-------|
-| HS256 | ~2.2µs | Fastest, recommended for HMAC |
+| HS256 | ~2.1µs | Fastest, recommended for HMAC |
 | HS384 | ~4.1µs | More secure, slightly slower |
 | HS512 | ~4.0µs | Most secure HMAC option |
 | RS256 | ~0.95ms | Asymmetric; RSA-2048 signing dominates the cost |
 | ES256 | ~100µs | Asymmetric, much faster than RSA |
 
 > HS figures come from `BenchmarkDifferentSigningMethods`, which covers the
-> HMAC family only. RS256/ES256 figures come from an equivalent Create +
-> Validate benchmark (2048-bit RSA / P-256 key) — asymmetric algorithms are
-> not part of `BenchmarkDifferentSigningMethods`, and no benchmark producing
-> these two figures is included in this repository.
+> HMAC family only. The RS256/ES256 figures above are historical measurements
+> (taken outside this repository); `BenchmarkAsymmetricSignVerify` (2048-bit
+> RSA / P-256 key, combined Create + Validate) now covers the asymmetric
+> families in the same shape and can reproduce them on your hardware.
 
 ---
 
@@ -68,12 +74,13 @@ go test -bench=. -benchmem ./...
 # Run specific benchmarks
 go test -bench=BenchmarkTokenCreation -benchmem ./...
 
-# Run with CPU profiling
-go test -bench=. -cpuprofile=cpu.out ./...
+# Run with CPU profiling (profile flags require a single package — all
+# benchmarks live in the root package, so run against `.`)
+go test -bench=. -cpuprofile=cpu.out .
 go tool pprof cpu.out
 
 # Run with memory profiling
-go test -bench=. -memprofile=mem.out ./...
+go test -bench=. -memprofile=mem.out .
 go tool pprof mem.out
 
 # Race detection + benchmarks
@@ -91,9 +98,13 @@ go test -race -bench=. -benchmem ./...
 | `BenchmarkConcurrentTokenCreation` | Parallel token creation |
 | `BenchmarkConcurrentTokenValidation` | Parallel validation |
 | `BenchmarkDifferentSigningMethods` | Algorithm comparison (HS256/HS384/HS512 only) |
+| `BenchmarkAsymmetricSignVerify` | Algorithm comparison (RS256/PS256/ES256, combined Create+Parse) |
 | `BenchmarkLargeClaimsToken` | Performance with large claims |
 | `BenchmarkHighConcurrencyMixed` | Mixed concurrent operations |
 | `BenchmarkProcessorCreation` | Processor initialization overhead |
+| `BenchmarkRateLimiterAtCapacity` | RateLimiter `Allow()` at key capacity (ratelimit_test.go) |
+| `BenchmarkRateLimiterConcurrentDistinctKeys` | RateLimiter throughput, distinct keys |
+| `BenchmarkRateLimiterConcurrentHotKeys` | RateLimiter throughput, contended hot keys |
 
 ### Custom Benchmarks
 
@@ -101,7 +112,10 @@ go test -race -bench=. -benchmem ./...
 func BenchmarkMyUseCase(b *testing.B) {
     cfg := jwt.DefaultConfig()
     cfg.SecretKey = "Kx9#mP2$vL8@nQ5!wR7&tY3^uI6*oE4%aS1+dF0-gH9~"
-    processor, _ := jwt.New(cfg)
+    processor, err := jwt.New(cfg)
+    if err != nil {
+        b.Fatal(err)
+    }
     defer processor.Close()
 
     claims := &jwt.Claims{
@@ -160,11 +174,12 @@ optimizations:
 
 1. **SIMD token split**: `fastSplit3` uses `strings.IndexByte` (vectorized on
    amd64/arm64) instead of a byte-by-byte loop to find the two `.` separators —
-   ~2.3x faster in isolation.
+   ~2.3x faster in isolation (historical micro-benchmark; the tables above hold
+   the current end-to-end figures).
 2. **Insecure-algorithm fast path**: `isInsecureAlgorithm` short-circuits on the
    read-only method registry (`globalMethods`), so the common case — a valid
-   standard algorithm — returns in one O(1) lookup instead of a 10-entry
-   case-insensitive scan on every validation.
+   standard algorithm — returns in one O(1) lookup instead of a case-insensitive
+   scan over the nine non-empty entries of the insecure-algorithm table.
 3. **Specialized claims decoder** (`claims_json.go`): a strict, allocation-light
    JSON scanner fills the known `Claims` fields directly, replacing
    `encoding/json`'s reflection decode on the payload hot path. Any input the
@@ -172,15 +187,95 @@ optimizations:
    garbage, ... — falls back to `encoding/json`, which owns the authoritative
    decoded values and error messages (pinned by differential tests and fuzzing).
    Decoded strings pack into one shared slab, leaving **one allocation per
-   validated token** (the slab itself; 11 → 1 allocs/op over the life of these
-   optimizations).
+   validated token** (the slab itself; 11 → 1 allocs/op across the historical
+   optimization rounds that produced these fast paths).
 4. **Allocation-free header walk**: the `alg` header is extracted by a
    structure-aware scanner that validates values by bounds without
    materializing them, so parsing a standard escape-free header allocates
-   nothing (validation 3 → 1 allocs/op; −13% validation latency).
+   nothing (historical micro-measurement: validation 3 → 1 allocs/op,
+   −13% validation latency; the table above shows the current end-to-end
+   figures).
 5. **SIMD injection screening** (create path): the extra-map newline check and
    per-byte claim screening use `strings.IndexByte` and a merged flag table,
    replacing `strings.ContainsAny`'s rune-by-rune UTF-8 decode.
+6. **Single-pass string classification** (validate path): `scanJSONString`
+   reports escape-free-ASCII ("plain") in its existing validation pass; the
+   field setters (`setJSONString`, `fastStringArray`, `setExtraMap`,
+   `StringOrSlice`) consume that flag instead of re-scanning every string
+   value and key a second time — five per-string content loops removed.
+   Measured in the paired A/B suite: validation −8% to −11%
+   (1.35µs → 1.19-1.24µs), corroborated by differential tests, a 10M-exec
+   fuzz pass, and an isolated shard-hash micro-benchmark (below).
+7. **Word-wise shard hash** (blacklist lookup): `shardIndex` folds the 36-byte
+   jti 4 bytes per step (unaligned 32-bit load) instead of byte-wise —
+   14.5ns → 5.8ns in isolation, on every blacklist lookup of every parse.
+8. **Canonical-header fast path** (validate path): a header segment
+   byte-identical to the precomputed header this package issues for the
+   expected algorithm — every token `Create` mints — skips the header base64
+   decode and the JSON walk entirely; the header facts (alg, typ, crit, no
+   duplicate keys) follow from the exact constant match. Measured in the
+   paired A/B suite: validation −8.1%, blacklist validation −5.1%,
+   concurrent validation −2.9%, mixed concurrent −3.1%.
+9. **Exact extra-map sizing** (validate path): `setExtraMap` sizes a fresh
+   extra map from a commas+1 upper bound (flat objects carry exactly n−1
+   separating commas) instead of a fixed hint, removing the map-growth
+   allocation for payloads with more than 8 extra entries. Measured: large
+   claims 21 → 20 allocs/op, −8.8% B/op. The hint is capped at 64 so
+   comma-stuffed string values cannot inflate the pre-allocation.
+10. **SWAR string-window prologue** (validate path): `ScanJSONStringAt`
+   advances over eight-byte windows of verbatim-copyable bytes with word
+   operations (one OR test per window), falling back to the unchanged byte
+   loop at the first dirty byte — the prologue can only over-report
+   dirtiness, never miss, so every verdict is bit-identical
+   (differential-fuzzed against the byte loop, `FuzzScanJSONStringAt`).
+   Measured in the interleaved paired A/B suite: validation −4.6% (4/5
+   rounds faster), blacklist validation −6.6% (7/10 rounds faster).
+11. **Copy-free HMAC verify** (validate path): the HMAC parse path hashes
+   the signing string as three `Write` calls (header, `.`, payload) instead
+   of materializing "header.payload" in a pooled buffer — parsing never
+   needs it contiguous (only the token OUTPUT does), so the copy and the
+   pool round-trip are gone; the digest is bit-identical (sha256 buffers
+   partial blocks across writes).
+12. **Empty-blacklist fast path** (validate path): `Contains` on a store
+   with zero entries skips the shard hash, lock, and map probe (the size
+   counter is exact; the closed-store verdict is reproduced with an
+   unlocked atomic load of the monotonic flag).
+13. **Batched base64url encoder** (sign path): `internal.Base64URLEncode`
+   encodes twelve bytes per iteration (three big-endian word loads, two
+   character-pair table lookups per quantum, one uint32 store each) —
+   −15% vs `encoding/base64`'s generic Go path at JWT-payload size in
+   isolation (the standard library has an amd64 assembly path only for the
+   padded standard alphabet). Output is byte-for-byte identical
+   (differential tests + fuzz); wired into every payload/signature encode
+   site. End-to-end Create deltas sit inside machine noise (~±1%), so the
+   win is tracked by the in-repo encoder micro-benchmarks.
+
+### Known Measured Costs (kept by design)
+
+- **Operation-scoped read lock** (`beginOp`/`endOp`): every Processor
+  operation routed through `beginOp` holds the read lock of one of 16
+  cache-line-padded shard mutexes so `Close` can guarantee
+  "wait for in-flight operations, then zero the secret key" (`Close`
+  write-locks all 16 in index order; the coordination contract matches a
+  single mutex). Sharding keeps each operation's readerCount update off one
+  shared cache line, which a single `RWMutex` turns into cross-core line
+  ping-pong: the lock pair alone measured ~33ns per operation at 22-way
+  parallelism on one shared mutex versus ~7ns sharded, and isolated serial
+  cost is ~19ns including the per-goroutine shard pick (~14ns without
+  sharding). SP-001 interleaved paired A/B runs (single-RWMutex tree vs
+  sharded tree, same machine session, drift-control benchmark verified) put
+  the sharded tree +4-6% on the saturated concurrent benchmarks
+  (ConcurrentTokenValidation / ConcurrentTokenCreation /
+  HighConcurrencyMixed) at unchanged single-thread cost.
+  Snapshot/deferred-zero designs would remove the lock but weaken the
+  documented timely-scrubbing contract, so the lock stays.
+- **Irreducible crypto floor**: HMAC-SHA256 (~17-20% of a Create/Validate)
+  and base64url decoding (encoding/base64, ~11-16%) dominate both hot paths
+  after optimization. Decoder replacements were prototyped and rejected —
+  4-char and 8-char batched/pair-table variants measured 5-20% slower than
+  the standard library's `assemble64`-batched Go path at JWT sizes, so the
+  stdlib decode stays (the ENCODER direction did win — see item 13 — but
+  its end-to-end share is now too small to move Create outside noise).
 
 ### Create-Path Syscall Amortization
 
@@ -208,7 +303,11 @@ var processor *jwt.Processor
 func init() {
     cfg := jwt.DefaultConfig()
     cfg.SecretKey = os.Getenv("JWT_SECRET")
-    processor, _ = jwt.New(cfg)
+    p, err := jwt.New(cfg)
+    if err != nil {
+        log.Fatal(err) // the service cannot start without a valid key
+    }
+    processor = p
 }
 
 // BAD: Creating processor per request
@@ -229,9 +328,10 @@ cfg.SecretKey = "Kx9#mP2$vL8@nQ5!wR7&tY3^uI6*oE4%aS1+dF0-gH9~"
 cfg.EnableRateLimit = false
 
 // Minimize blacklist if not using revocation
-// Note: the built-in store always runs auto-cleanup (enforced by
-// normalizeConfig to prevent unbounded growth); a custom BlacklistStore
-// manages its own expiry instead.
+// Note: the built-in store always runs auto-cleanup (enforced by the built-in
+// store construction — BlacklistConfig.createManager always passes
+// enableAutoCleanup=true — to prevent unbounded growth); a custom
+// BlacklistStore manages its own expiry instead.
 cfg.Blacklist.MaxSize = 1000 // Keep minimum; MaxSize must be > 0
 
 processor, _ := jwt.New(cfg)
@@ -307,8 +407,8 @@ func validateTokens(processor *jwt.Processor, tokens []string) []jwt.Claims {
 ### CPU Profiling
 
 ```bash
-# Generate CPU profile
-go test -bench=. -cpuprofile=cpu.out ./...
+# Generate CPU profile (profile flags require a single package — use "." not "./...")
+go test -bench=. -cpuprofile=cpu.out .
 
 # Analyze
 go tool pprof cpu.out
@@ -322,8 +422,8 @@ go tool pprof cpu.out
 ### Memory Profiling
 
 ```bash
-# Generate memory profile
-go test -bench=. -memprofile=mem.out ./...
+# Generate memory profile (single package, as above)
+go test -bench=. -memprofile=mem.out .
 
 # Analyze
 go tool pprof mem.out
@@ -354,8 +454,8 @@ func init() {
 ### Trace Analysis
 
 ```bash
-# Generate trace
-go test -trace=trace.out ./...
+# Generate trace (single package, as above)
+go test -trace=trace.out .
 
 # View trace
 go tool trace trace.out

@@ -7,17 +7,30 @@ implementation of the `BlacklistStore` interface.
 ## Overview
 
 Revocation is keyed by the token's `jti` (JWT ID). `Revoke(tokenString)`
-verifies the signature first — so forged tokens cannot pollute the blacklist —
-extracts the `jti`, and stores an entry that expires with the token:
+verifies the signature and the issuer/audience claims first — so forged
+tokens cannot pollute the blacklist — extracts the `jti`, and stores an
+entry that covers the token's remaining validity:
 
-- No `exp` on the token → entry defaults to 7 days
+- Valid future `exp` → entry expires at `exp + ClockSkew` (validation
+  accepts a token up to the skew past its exp, so the entry must cover that
+  acceptance window)
+- No `exp`, or an `exp` already in the past → entry defaults to 7 days (an
+  already-expired token cannot pass validation anyway, so 7 days covers its
+  remaining acceptance window)
 - Entry TTL is capped at 30 days so a crafted `exp` cannot pin long-lived
   entries (DoS guard)
-- In both partial-coverage cases above (no `exp`, or the 30-day cap binds),
+- In the two partial-coverage cases (no `exp`, or the 30-day cap binding),
   the entry is still written but `Revoke` returns `ErrBlacklistTTLCapped`,
   so callers can detect that the token becomes acceptable again once the
-  entry expires
+  entry expires; the expired-`exp` case above does NOT report the sentinel
 - Expired tokens can still be revoked; entries are cleaned up automatically
+
+A token without a `jti` cannot be revoked at all — `Revoke` rejects it with
+`ErrTokenMissingID`, and at validation time the blacklist lookup is skipped
+for the empty ID, so such a token bypasses every revocation check for its
+whole lifetime. `Config.RequireJTI` (default on) rejects jti-less
+tokens during validation as well; tokens issued by this processor always
+carry a generated `jti`, so the flag only gates tokens from other issuers.
 
 ## Built-in Memory Store
 
@@ -43,7 +56,7 @@ Mitigations:
 
 1. **Size for peak revocation volume** — roughly: logout rate × refresh-token TTL
 2. Entries expire with their tokens, so steady-state size ≈ revocations issued within the longest token TTL
-3. **Monitor saturation**: set `OnActiveEviction` — invoked once per revocation dropped while still active, outside the store lock (safe to re-enter), so you can log/metric/alert on the fail-open moment:
+3. **Monitor saturation**: set `OnActiveEviction` — invoked once per revocation dropped while still active, outside the store lock (safe to re-enter the store, but never call `Processor` methods from the callback: they hold the processor's read lock and deadlock against a pending `Close`), so you can log/metric/alert on the fail-open moment:
    ```go
    cfg.Blacklist.OnActiveEviction = func(tokenID string, expiresAt time.Time) {
        log.Printf("WARNING: active revocation evicted: %s", tokenID)
