@@ -202,9 +202,9 @@ required.
 Revocation only reaches tokens that carry a `jti`. A token without one
 bypasses every blacklist check (the lookup is skipped for an empty ID) for
 its whole lifetime. `Revoke` itself rejects jti-less tokens with
-`ErrTokenMissingID`; to also refuse such tokens at validation time, set
-`Config.RequireJTI` — recommended for deployments that depend on revocation
-(finance-style session control, `RotateRefreshTokens` across services).
+`ErrTokenMissingID`; `Config.RequireJTI` (default on) also refuses
+such tokens at validation time — turn it off only when consuming jti-less
+tokens from other issuers and revocation is not used.
 Tokens issued by this processor always carry a generated `jti`, so the flag
 only gates tokens from other issuers.
 
@@ -214,9 +214,8 @@ only gates tokens from other issuers.
 cfg := jwt.DefaultConfig()
 cfg.SecretKey = "Kx9#mP2$vL8@nQ5!wR7&tY3^uI6*oE4%aS1+dF0-gH9~"
 cfg.Blacklist = jwt.BlacklistConfig{
-    MaxSize:           100000,
-    CleanupInterval:   5 * time.Minute,
-    EnableAutoCleanup: true,
+    MaxSize:         100000,
+    CleanupInterval: 5 * time.Minute,
 }
 
 processor, err := jwt.New(cfg)
@@ -261,9 +260,10 @@ if err != nil {
 - Maximum field length: 256 bytes (strings are length-checked by byte count; a multi-byte UTF-8 character counts per byte)
 - Maximum array size: 100 elements (creation)
 - Maximum decoded array elements: 1000 per claims array field (parse; pre-verification DoS guard — a decode-time hard rejection, distinct from the creation-side 100-element cap)
+- Maximum decoded extra map entries: 1000, cumulative across duplicate `extra` occurrences; a declined extra segment (escaped keys/values, nested containers) is additionally rejected beyond 1000 string tokens over the whole segment (same pre-verification DoS guard — bounds what decodes before the signature is checked; the creation-side cap is 50)
 - Maximum extra claims: 50 entries
-- Null bytes and control characters are rejected in string values — `tab`, `\n`, and `\r` are the legitimate exceptions (escape claim values before writing them to logs); Extra keys additionally reject `\r`/`\n`
-- Duplicate `alg` header keys are rejected (RFC 8259 §8.2: duplicate names are ambiguous)
+- Null bytes and control characters below 0x20 are rejected in string values — `tab`, `\n`, and `\r` are the legitimate exceptions (escape claim values before writing them to logs; 0x7F/DEL is escaped on encode, not rejected); Extra keys additionally reject `\r`/`\n`
+- Duplicate `alg` header keys are rejected (RFC 8259 §4 Objects: names SHOULD be unique — duplicates are ambiguous, last-wins in some parsers, an error in others)
 - Out-of-range timestamps (`exp`/`nbf`/`iat` before 1970 or beyond year 9999) fail closed:
   marshaling is an error, so token creation refuses them instead of minting a silent
   `null` claim (for `exp`, a credential that never expires)
@@ -303,7 +303,7 @@ processor, err := jwt.New(cfg)
   strings inside values or nested containers are not header parameters and do
   not trigger the rejection.
 - **Duplicate `alg` rejection**: a header declaring `alg` more than once is
-  rejected (RFC 8259 §8.2 duplicate-name ambiguity).
+  rejected (RFC 8259 §4 Objects duplicate-name ambiguity).
 - **Header-supplied key material is ignored**: `kid`, `jku`, `jwk`, `x5u`,
   `x5c` are never read — verification keys come only from `Config`
   (RFC 8725 §3.6), so key-injection via header parameters is structurally
@@ -337,6 +337,50 @@ if err != nil {
 }
 defer processor.Close()
 ```
+
+Resource-lifecycle invariants (audited, pinned by `lifecycle_test.go`):
+
+- The library owns exactly **one background goroutine** (the built-in
+  blacklist store's auto-cleanup loop) plus its ticker. `Close()` stops the
+  ticker, closes the shutdown channel, and waits on the goroutine's
+  WaitGroup before returning — after `Close`, no library goroutine remains.
+  A Processor dropped without `Close` is reclaimed by the GC fallback (which
+  also closes custom `BlacklistStore` implementations).
+- The library performs **no file or network I/O** and holds no file handles;
+  `context` propagation does not apply (no blocking operations — all inputs
+  are size-bounded and processed synchronously).
+- **Memory is bounded**: both stores evict under capacity pressure
+  (`MaxSize` / `MaxKeys`, stale-first then oldest-batch) and clear their
+  scratch slices on `Close`; every `sync.Pool` entry is GC-drainable with
+  size guards, pooled `Core` structs are field-cleared before reuse, and
+  secret key material is zeroed on `Close`.
+
+### Panic Safety Contract
+
+The audited bounds of the library's panic protection:
+
+- **Library code never panics on any input**, including hostile tokens: every
+  failure path returns an error, and the hand-rolled header/claims scanners
+  are bounds-checked with fail-closed fallbacks to `encoding/json`. (The
+  only `panic` sites in the package are init-time developer invariants
+  that cannot fire from a public API call.)
+- **Nil, zero-value, and closed receivers are guarded**: operations on a nil
+  or zero-value Processor report `ErrProcessorClosed` /
+  `ErrProcessorNotInitialized`; typed-nil claims report `ErrInvalidClaims`;
+  typed-nil `Clock` / `RateLimiter` / `Blacklist.Store` are rejected at
+  construction (`ErrInvalidConfig`) instead of panicking on first use.
+- **User-supplied implementations run on the caller's own goroutine** —
+  `CustomClaims.Validate` / `GetRegisteredClaims`, `Clock.Now`,
+  `BlacklistStore` methods, a custom `RateLimiter`, and
+  `BlacklistConfig.OnActiveEviction`. Per Go convention their panics
+  propagate to the caller; wrap your own callbacks if you need error
+  conversion.
+- **Library-controlled background paths are panic-contained**: the GC-time
+  fallback that closes the blacklist store when a Processor is dropped
+  without `Close`, and the built-in store's auto-cleanup goroutine, both
+  recover from a panicking user implementation (custom store `Close`,
+  custom clock) instead of crashing the process. An explicit `Close()`
+  still propagates store errors and panics to its caller.
 
 ## Security Best Practices
 
@@ -380,9 +424,7 @@ if err != nil {
 - [ ] Secret key is at least 32 bytes
 - [ ] Key stored in environment variables
 - [ ] Access token TTL is short (15 minutes recommended)
-- [ ] `RequireExpiration` enabled (tokens without `exp` never expire otherwise)
-- [ ] `RejectRefreshAsAccess` enabled (refresh tokens must not serve as access credentials)
-- [ ] `RejectTypMismatch` enabled for single-format applications (RFC 8725 §3.11)
+- [ ] Hardening flags verified (default on): `RequireExpiration` (tokens without `exp` never expire otherwise), `RequireJTI`, `RejectRefreshAsAccess` (refresh tokens must not serve as access credentials), `RejectTypMismatch` — set one to `false` only when consuming foreign tokens of that shape
 - [ ] Rate limiting enabled in production (`EnableRateLimit` + `EnableGlobalRateLimit`)
 - [ ] Blacklist management configured
 - [ ] Error handling doesn't leak information

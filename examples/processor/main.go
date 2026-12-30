@@ -1,7 +1,5 @@
-// Package main demonstrates the Processor pattern: full control over JWT
-// configuration via the Config struct.
-//
-// Recommended for production use where you need custom settings.
+// Package main demonstrates the Processor pattern:
+// full control over JWT configuration via the Config struct.
 //
 // Run with: go run ./examples/processor
 package main
@@ -36,8 +34,7 @@ func main() {
 
 func defaultProcessorExample(secretKey string) {
 	// DefaultConfig fills AccessTokenTTL (15m), RefreshTokenTTL (7d), issuer,
-	// signing method (HS256), and blacklist/rate-limit defaults. Only the
-	// SecretKey is missing.
+	// signing method (HS256), and blacklist/rate-limit defaults. Only the SecretKey is missing.
 	cfg := jwt.DefaultConfig()
 	cfg.SecretKey = secretKey
 

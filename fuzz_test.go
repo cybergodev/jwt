@@ -6,9 +6,9 @@ import (
 	"github.com/cybergodev/jwt"
 )
 
-// Fuzz targets for the public API. Token strings are attacker-controlled, so
-// every entry point that accepts one must reject malformed input with an error
-// rather than panicking. The fuzzer detects panics automatically.
+// Fuzz targets for the public API. Token strings are attacker-controlled,
+// so every entry point that accepts one must reject malformed input with an error rather than panicking.
+// The fuzzer detects panics automatically.
 //
 // Run a long session with, e.g.:
 //
@@ -27,9 +27,9 @@ func newFuzzProcessor(tb testing.TB) *jwt.Processor {
 	return p
 }
 
-// FuzzParseUnverified verifies the unverified parse path never panics on
-// arbitrary input. Signature verification is intentionally skipped here, so the
-// fuzzer exercises pure decoding/header handling.
+// FuzzParseUnverified verifies the unverified parse path never panics on arbitrary input.
+// Signature verification is intentionally skipped here,
+// so the fuzzer exercises pure decoding/header handling.
 func FuzzParseUnverified(f *testing.F) {
 	p := newFuzzProcessor(f)
 	defer func() { _ = p.Close() }() // best-effort cleanup

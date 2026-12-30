@@ -1,8 +1,7 @@
-// Package main demonstrates operational features: rate limiting, token
-// blacklisting, and production configuration.
+// Package main demonstrates operational features: rate limiting, token blacklisting,
+// and production configuration.
 //
-// Error taxonomy, token-type confusion, and rotation patterns live in
-// examples/security instead.
+// Error taxonomy, token-type confusion, and rotation patterns live in examples/security instead.
 //
 // Run with: go run ./examples/advanced
 package main
@@ -90,8 +89,6 @@ func blacklistExample(secretKey string) {
 	cfg.Blacklist = jwt.BlacklistConfig{
 		MaxSize:         10000,
 		CleanupInterval: 5 * time.Minute,
-		// EnableAutoCleanup is unnecessary here: the built-in store always
-		// cleans up expired entries automatically.
 	}
 
 	processor, err := jwt.New(cfg)

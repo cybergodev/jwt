@@ -1,5 +1,5 @@
-// Package main implements the quickstart example: the smallest possible
-// create → parse → revoke loop with the jwt library.
+// Package main implements the quickstart example:
+// the smallest possible create → parse → revoke loop with the jwt library.
 //
 // Run with: go run ./examples/quickstart
 package main
@@ -16,8 +16,8 @@ func main() {
 	fmt.Println("JWT Library - Quickstart")
 	fmt.Println("========================")
 
-	// Step 1: Start from DefaultConfig() for sensible defaults, then set the
-	// fields you need. SecretKey is required for HMAC methods (>= 32 bytes).
+	// Step 1: Start from DefaultConfig() for sensible defaults, then set the fields you need.
+	// SecretKey is required for HMAC methods (>= 32 bytes).
 	cfg := jwt.DefaultConfig()
 	cfg.SecretKey = "Kx9#mP2$vL8@nQ5!wR7&tY3^uI6*oE4%aS1+dF0-gH9~jK2#bN5$cM8@xZ7&vB4!"
 

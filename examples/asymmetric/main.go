@@ -1,10 +1,9 @@
-// Package main demonstrates asymmetric signing: RSA (PKCS#1 v1.5 and PSS)
-// and ECDSA algorithms, plus public/private key separation.
+// Package main demonstrates asymmetric signing: RSA (PKCS#1 v1.5 and PSS) and ECDSA algorithms,
+// plus public/private key separation.
 //
 // Use asymmetric signing when you need:
 //   - Public/private key separation
 //   - Token verification by multiple services without sharing a secret
-//   - Enhanced security for distributed systems
 //
 // Run with: go run ./examples/asymmetric
 package main
@@ -87,8 +86,8 @@ func psExample() {
 	fmt.Println("Example 2: RSA-PSS Signing (PS256)")
 	fmt.Println("-----------------------------------")
 
-	// RSA-PSS is the modern RSA signature scheme; PSS padding has stronger
-	// security properties than PKCS#1 v1.5 and is recommended over RS256/384/512.
+	// RSA-PSS is the modern RSA signature scheme;
+	// PSS padding has stronger security properties than PKCS#1 v1.5 and is recommended over RS256/384/512.
 	// It uses the same *rsa.PrivateKey key type as the RS* methods.
 	privateKey, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
@@ -198,9 +197,9 @@ func keySeparationExample() {
 	fmt.Println("Auth service created token (private key)")
 
 	// API service: uses VerificationKey to explicitly verify with the public key.
-	// SigningKey is still required by the current API, but VerificationKey overrides
-	// which key is used for verification — useful when the verification key differs
-	// from the signing key's embedded public key.
+	// SigningKey is still required by the current API,
+	// but VerificationKey overrides which key is used for verification —
+	// useful when the verification key differs from the signing key's embedded public key.
 	apiCfg := jwt.DefaultConfig()
 	apiCfg.SigningKey = privateKey
 	apiCfg.VerificationKey = publicKey

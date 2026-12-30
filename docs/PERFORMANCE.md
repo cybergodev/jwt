@@ -22,43 +22,44 @@ This guide covers performance characteristics, optimization techniques, and benc
 Representative figures (laptop CPUs vary ~15-20% run-to-run from thermal
 throttling; allocations are deterministic). HMAC-SHA256 (HS256), minimal claims.
 Measured via interleaved paired benchmark runs to cancel thermal drift; the
-runs used a Go 1.27 toolchain, while `go.mod` declares `go 1.26`. Figures are
-taken from the paired-run artifacts archived under `bench/`; individual rows
-may originate from different build rounds, so treat each row as
-representative rather than additive.
+runs used a Go 1.27 toolchain, while `go.mod` declares `go 1.26`. Individual
+rows may originate from different build rounds, so treat each row as
+representative rather than additive; reproduce current figures on your own
+hardware with the commands under [Benchmarks](#benchmarks).
 
 | Operation | Time | Memory | Allocations |
 |-----------|------|--------|-------------|
 | Token Creation | ~0.9µs | ~417 B | 2 allocs |
-| Token Validation | ~1.3µs | ~96 B | 1 alloc |
-| Create + Validate | ~2.2µs | ~516 B | 3 allocs |
+| Token Validation | ~1.2µs | ~96 B | 1 alloc |
+| Create + Validate | ~2.1µs | ~516 B | 3 allocs |
 | Concurrent Creation | ~390ns | ~423 B | 2 allocs |
-| Concurrent Validation | ~290ns | ~97 B | 1 alloc |
-| Blacklist Validation | ~1.3µs | ~96 B | 1 alloc |
-| Mixed Concurrent (create/validate/revoke) | ~410ns | ~271 B | 1 alloc |
+| Concurrent Validation | ~280ns | ~97 B | 1 alloc |
+| Blacklist Validation | ~1.2µs | ~96 B | 1 alloc |
+| Mixed Concurrent (create/validate/revoke) | ~400ns | ~271 B | 1 alloc |
 
 ### Throughput
 
 | Scenario | Operations/sec |
 |----------|----------------|
 | Single-threaded token creation | ~1,100,000 |
-| Single-threaded validation | ~750,000 |
+| Single-threaded validation | ~810,000 |
 | Concurrent mixed operations (22 logical CPUs) | ~2,400,000+ |
 
 ### Algorithm Comparison
 
 | Algorithm | Create + Validate | Notes |
 |-----------|-------------------|-------|
-| HS256 | ~2.2µs | Fastest, recommended for HMAC |
+| HS256 | ~2.1µs | Fastest, recommended for HMAC |
 | HS384 | ~4.1µs | More secure, slightly slower |
 | HS512 | ~4.0µs | Most secure HMAC option |
 | RS256 | ~0.95ms | Asymmetric; RSA-2048 signing dominates the cost |
 | ES256 | ~100µs | Asymmetric, much faster than RSA |
 
 > HS figures come from `BenchmarkDifferentSigningMethods`, which covers the
-> HMAC family only. RS256/ES256 figures come from
-> `BenchmarkAsymmetricSignVerify` (2048-bit RSA / P-256 key, combined Create +
-> Validate), which covers the asymmetric families in the same shape.
+> HMAC family only. The RS256/ES256 figures above are historical measurements
+> (taken outside this repository); `BenchmarkAsymmetricSignVerify` (2048-bit
+> RSA / P-256 key, combined Create + Validate) now covers the asymmetric
+> families in the same shape and can reproduce them on your hardware.
 
 ---
 
@@ -101,6 +102,9 @@ go test -race -bench=. -benchmem ./...
 | `BenchmarkLargeClaimsToken` | Performance with large claims |
 | `BenchmarkHighConcurrencyMixed` | Mixed concurrent operations |
 | `BenchmarkProcessorCreation` | Processor initialization overhead |
+| `BenchmarkRateLimiterAtCapacity` | RateLimiter `Allow()` at key capacity (ratelimit_test.go) |
+| `BenchmarkRateLimiterConcurrentDistinctKeys` | RateLimiter throughput, distinct keys |
+| `BenchmarkRateLimiterConcurrentHotKeys` | RateLimiter throughput, contended hot keys |
 
 ### Custom Benchmarks
 
@@ -170,8 +174,8 @@ optimizations:
 
 1. **SIMD token split**: `fastSplit3` uses `strings.IndexByte` (vectorized on
    amd64/arm64) instead of a byte-by-byte loop to find the two `.` separators —
-   ~2.3x faster in isolation (historical micro-benchmark; the `bench/`
-   artifacts hold the current end-to-end figures).
+   ~2.3x faster in isolation (historical micro-benchmark; the tables above hold
+   the current end-to-end figures).
 2. **Insecure-algorithm fast path**: `isInsecureAlgorithm` short-circuits on the
    read-only method registry (`globalMethods`), so the common case — a valid
    standard algorithm — returns in one O(1) lookup instead of a case-insensitive
@@ -205,11 +209,25 @@ optimizations:
 7. **Word-wise shard hash** (blacklist lookup): `shardIndex` folds the 36-byte
    jti 4 bytes per step (unaligned 32-bit load) instead of byte-wise —
    14.5ns → 5.8ns in isolation, on every blacklist lookup of every parse.
+8. **Canonical-header fast path** (validate path): a header segment
+   byte-identical to the precomputed header this package issues for the
+   expected algorithm — every token `Create` mints — skips the header base64
+   decode and the JSON walk entirely; the header facts (alg, typ, crit, no
+   duplicate keys) follow from the exact constant match. Measured in the
+   paired A/B suite: validation −8.1%, blacklist validation −5.1%,
+   concurrent validation −2.9%, mixed concurrent −3.1%.
+9. **Exact extra-map sizing** (validate path): `setExtraMap` sizes a fresh
+   extra map from a commas+1 upper bound (flat objects carry exactly n−1
+   separating commas) instead of a fixed hint, removing the map-growth
+   allocation for payloads with more than 8 extra entries. Measured: large
+   claims 21 → 20 allocs/op, −8.8% B/op. The hint is capped at 64 so
+   comma-stuffed string values cannot inflate the pre-allocation.
 
 ### Known Measured Costs (kept by design)
 
-- **Operation-scoped read lock** (`beginOp`/`endOp`): every public Processor
-  method holds the processor's `RWMutex` read lock so `Close` can guarantee
+- **Operation-scoped read lock** (`beginOp`/`endOp`): every Processor
+  operation routed through `beginOp` holds the processor's `RWMutex` read
+  lock so `Close` can guarantee
   "wait for in-flight operations, then zero the secret key". Isolated
   micro-benchmark: ~11ns serial, ~53ns per operation at 22-way parallelism
   (~23% of the concurrent validate path) — the price of writer exclusion.

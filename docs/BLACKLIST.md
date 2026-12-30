@@ -28,9 +28,9 @@ entry that covers the token's remaining validity:
 A token without a `jti` cannot be revoked at all — `Revoke` rejects it with
 `ErrTokenMissingID`, and at validation time the blacklist lookup is skipped
 for the empty ID, so such a token bypasses every revocation check for its
-whole lifetime. Set `Config.RequireJTI` to reject jti-less tokens during
-validation as well; tokens issued by this processor always carry a generated
-`jti`, so the flag only gates tokens from other issuers.
+whole lifetime. `Config.RequireJTI` (default on) rejects jti-less
+tokens during validation as well; tokens issued by this processor always
+carry a generated `jti`, so the flag only gates tokens from other issuers.
 
 ## Built-in Memory Store
 
@@ -56,7 +56,7 @@ Mitigations:
 
 1. **Size for peak revocation volume** — roughly: logout rate × refresh-token TTL
 2. Entries expire with their tokens, so steady-state size ≈ revocations issued within the longest token TTL
-3. **Monitor saturation**: set `OnActiveEviction` — invoked once per revocation dropped while still active, outside the store lock (safe to re-enter), so you can log/metric/alert on the fail-open moment:
+3. **Monitor saturation**: set `OnActiveEviction` — invoked once per revocation dropped while still active, outside the store lock (safe to re-enter the store, but never call `Processor` methods from the callback: they hold the processor's read lock and deadlock against a pending `Close`), so you can log/metric/alert on the fail-open moment:
    ```go
    cfg.Blacklist.OnActiveEviction = func(tokenID string, expiresAt time.Time) {
        log.Printf("WARNING: active revocation evicted: %s", tokenID)

@@ -60,8 +60,8 @@ if errors.Is(err, jwt.ErrTokenExpired) {
     // Option 1: Prompt user to refresh
     return &RefreshRequiredError{}
 
-    // Option 2: Use refresh token to get new access token
-    newToken, err := processor.Refresh(refreshToken)
+    // Option 2 (in the non-expired branch): mint a fresh access token with
+    // newToken, err := processor.Refresh(refreshToken)
 }
 
 // Prevent expiration by setting appropriate TTL
@@ -172,8 +172,9 @@ so it has no clock or signing material.
 
 **Solution:**
 ```go
-// ❌ Zero value is not usable
-var processor jwt.Processor
+// ❌ Zero value is not usable — every operation reports
+// ErrProcessorNotInitialized. Do not declare one:
+var broken jwt.Processor
 
 // ✅ Always construct via New
 processor, err := jwt.New(cfg)
@@ -189,17 +190,18 @@ if err != nil {
 token missing expiration claim
 ```
 
-**Cause:** `Config.RequireExpiration` is enabled and the token carries no
-`exp` claim — such a token would otherwise never expire. Tokens issued by
-this processor always carry `exp` (derived from the TTL), so this concerns
-third-party or legacy tokens.
+**Cause:** `Config.RequireExpiration` is enabled (default on) and
+the token carries no `exp` claim — such a token would otherwise never expire.
+Tokens issued by this processor always carry `exp` (derived from the TTL), so
+this concerns third-party or legacy tokens.
 
 **Solution:**
 ```go
-cfg.RequireExpiration = true // opt-in guard, default false
+cfg.RequireExpiration = true // default on
 
-// Decide explicitly: reject tokens without exp (flag on, the safe default
-// for new deployments) or accept the risk (flag off, historical behavior).
+// Reject tokens without exp (the default) or accept the risk explicitly
+// (flag false, historical behavior) when consuming exp-less tokens from a
+// legacy issuer.
 ```
 
 ### ErrCritHeaderUnsupported
@@ -232,19 +234,19 @@ token missing ID
 ```
 on `Parse` / `ParseInto` / `Refresh` / `RefreshInto` for a signature-valid token.
 
-**Cause:** `Config.RequireJTI` is enabled and the token carries no `jti`
-claim. Without `jti` a token bypasses every revocation check and cannot be
-revoked, so revocation-dependent deployments reject it. (The same sentinel
-appears on `Revoke` for jti-less tokens regardless of the flag — revocation
-is keyed on the ID — and on `Refresh` with `RotateRefreshTokens` when
-rotation cannot revoke the old token.)
+**Cause:** `Config.RequireJTI` is enabled (default on) and the
+token carries no `jti` claim. Without `jti` a token bypasses every revocation
+check and cannot be revoked, so revocation-dependent deployments reject it.
+(The same sentinel appears on `Revoke` for jti-less tokens regardless of the
+flag — revocation is keyed on the ID — and on `Refresh` with
+`RotateRefreshTokens` when rotation cannot revoke the old token.)
 
 **Solution:**
 ```go
 // Issue tokens through this processor (Create always stamps a random jti),
-// or have the co-issuer add jti to its tokens. Disable the flag only if you
-// accept that jti-less tokens are unrevokable.
-cfg.RequireJTI = true
+// or have the co-issuer add jti to its tokens. Disable the flag
+// (cfg.RequireJTI = false) only if you accept that jti-less tokens are
+// unrevokable.
 ```
 
 ### ErrTypHeaderMismatch
@@ -254,19 +256,20 @@ cfg.RequireJTI = true
 token typ header does not match JWT
 ```
 
-**Cause:** `Config.RejectTypMismatch` is enabled and the token's `typ` header
-parameter is present but not exactly `"JWT"`. Presence includes a
-present-but-non-string or present-but-empty `typ`; a genuinely absent `typ`
-is accepted (many external issuers omit it). Affects
+**Cause:** `Config.RejectTypMismatch` is enabled (default on) and
+the token's `typ` header parameter is present but not exactly `"JWT"`.
+Presence includes a present-but-non-string or present-but-empty `typ`; a
+genuinely absent `typ` is accepted (many external issuers omit it). Affects
 Parse/ParseInto/Refresh/RefreshInto; Revoke, IsRevoked, and ParseUnverified
 are never affected.
 
 **Solution:**
 ```go
-// Enable only when your application handles multiple JOSE token formats
-// (RFC 8725 §3.11 type-confusion guard). Tokens created by this library
-// always carry typ:"JWT", so they are unaffected.
-cfg.RejectTypMismatch = true
+// Tokens created by this library always carry typ:"JWT" and are unaffected.
+// Disable the gate (cfg.RejectTypMismatch = false) when consuming tokens
+// with other typ conventions (e.g. RFC 9068 "at+jwt") or when tokens from
+// older releases carrying the truncated typ "JW" must keep verifying until
+// they can be re-issued.
 ```
 
 ### ErrTokenTypeMismatch
@@ -283,8 +286,9 @@ token type mismatch: expected refresh token, got access token
 **Cause:** Wrong token type for the operation:
 
 - Parse/ParseInto saw a `token_type: "refresh"` token while
-  `RejectRefreshAsAccess` is enabled (exact string match only — tokens
-  without a `token_type` or with unknown values are unaffected).
+  `RejectRefreshAsAccess` is enabled (default on; exact string
+  match only — tokens without a `token_type` or with unknown values are
+  unaffected).
 - Refresh/RefreshInto received an access token (only an exact `"access"`
   token_type is rejected).
 
@@ -292,10 +296,15 @@ token type mismatch: expected refresh token, got access token
 ```go
 // Route by endpoint: access tokens go to Parse, refresh tokens to Refresh
 newAccess, err := processor.Refresh(refreshTokenString)
+if err != nil {
+    return err
+}
+// ... return newAccess to the caller
 
-// Enable the access-path guard so a long-lived refresh token cannot serve
-// as an access credential for its full (long) TTL:
-cfg.RejectRefreshAsAccess = true
+// The access-path guard is on by default so a long-lived refresh token
+// cannot serve as an access credential for its full (long) TTL; set
+// cfg.RejectRefreshAsAccess = false only for legacy flows that present
+// refresh tokens to access endpoints.
 ```
 
 ### ErrRefreshRotationFailed
@@ -313,10 +322,11 @@ issued** (fail-closed ordering: revocation precedes minting).
 ```go
 newToken, err := processor.Refresh(refreshToken)
 if errors.Is(err, jwt.ErrRefreshRotationFailed) {
-    // The old refresh token is already revoked; the subject must
-    // re-authenticate. Inspect the wrapped error for the root cause
-    // (e.g. a custom Redis store losing connectivity).
-    return fmt.Errorf("rotation failed, re-authentication required: %w", err)
+    // The revocation write FAILED: the old refresh token was NOT revoked
+    // and remains valid until it expires or is explicitly revoked; no new
+    // token was issued either. Inspect the wrapped error for the root
+    // cause (e.g. a custom Redis store losing connectivity) and retry.
+    return fmt.Errorf("rotation failed, token not revoked: %w", err)
 }
 ```
 
@@ -355,17 +365,21 @@ invalid token: claims array exceeds decoded element limit
 
 **Cause:** A decoded claims array field (`aud`, `permissions`, `scopes`, or
 a value inside `extra` — nested containers included) exceeded the
-1000-element decode cap. This is a pre-verification DoS guard against
-quote-dense payloads; the token is rejected outright with no fallback
-decode. Reachable from Parse/ParseInto/Refresh/RefreshInto and
-ParseUnverified.
+1000-element decode cap, the `extra` map itself exceeded 1000 merged
+entries (cumulative across duplicate `extra` occurrences), or a segment
+declined at its key — non-ASCII keys and Unicode fold aliases such as
+`ſcopes` (U+017F folds to `s`) count toward the same 1000-string-token
+segment cap. This is a pre-verification DoS guard against quote-dense
+payloads; the token is rejected outright with no fallback decode.
+Reachable from Parse/ParseInto/Refresh/RefreshInto and ParseUnverified.
 
 **Solution:**
 ```go
 _, err := processor.Parse(token)
 if errors.Is(err, jwt.ErrClaimsArrayTooLarge) {
     // Also matches ErrInvalidToken — check the specific sentinel first.
-    // Fix at the issuer: keep array claims within 1000 elements.
+    // Fix at the issuer: keep array claims within 1000 elements and the
+    // extra map within 1000 entries.
 }
 ```
 
@@ -384,10 +398,11 @@ limit:
 - The **processor-wide global** bucket (only when `EnableGlobalRateLimit`
   is set), which applies across all subjects and is checked first.
 
-Two injection-related cases surface as this error as well: a typed-nil
-`*RateLimiter` set via `Config.RateLimiter` denies every request, and an
-injected limiter is closed by `Processor.Close`, after which `Allow` returns
-false.
+One configuration-related case surfaces as this error as well: an injected
+limiter closed by `Processor.Close` denies everything afterwards, because
+`Allow` returns false once a limiter is closed. (A typed-nil `*RateLimiter`
+cannot reach this path — `Config.Validate` rejects it at construction with
+`ErrInvalidConfig`.)
 
 **Solution:**
 ```go
@@ -473,7 +488,7 @@ cfg.SigningMethod = jwt.SigningMethodRS256
 
 **Symptoms:** Blacklist settings not taking effect.
 
-**Cause:** The built-in blacklist store normalizes zero-valued fields. `normalizeConfig` fills `MaxSize` and `CleanupInterval` from defaults when left at zero, and **forces `EnableAutoCleanup` to `true`** for the built-in store regardless of what you set (this prevents unbounded memory growth). The flag is effectively inert: the built-in store always cleans up, and a custom `BlacklistStore` owns its own expiry handling — the library never consults this flag for either.
+**Cause:** The built-in blacklist store normalizes zero-valued fields. `normalizeConfig` fills `MaxSize` and `CleanupInterval` from defaults when left at zero. The built-in store always cleans up expired entries (auto-cleanup is not configurable — this prevents unbounded memory growth), and a custom `BlacklistStore` owns its own expiry handling.
 
 **Solution:**
 ```go
@@ -567,7 +582,8 @@ token too large: maximum 131072 characters allowed
 A related large-payload failure is
 `invalid token: claims array exceeds decoded element limit`
 (`ErrClaimsArrayTooLarge`): the token fits within the size limit but a
-decoded array claim exceeds the 1000-element cap.
+decoded array claim exceeds the 1000-element cap (or a key-declined
+segment exceeds the 1000-string-token cap).
 
 **Solution:**
 ```go
@@ -603,8 +619,7 @@ claims.Extra = map[string]any{
 1. **Blacklist growing without cleanup**
 ```go
 // The built-in store always cleans up expired entries automatically
-// (EnableAutoCleanup is forced on for it; a custom Store manages its own
-// expiry). Tune the cleanup cadence and capacity instead:
+// (a custom Store manages its own expiry). Tune the cleanup cadence and capacity instead:
 cfg.Blacklist.CleanupInterval = 5 * time.Minute
 cfg.Blacklist.MaxSize = 100000
 
@@ -721,17 +736,26 @@ func generateSecureKey() (string, error) {
 
 ### Issue: Algorithm confusion attack
 
-**Symptoms:** Token with wrong algorithm accepted.
+**Symptoms:** None — this library enforces algorithm pinning on every
+verification path, so a wrong-algorithm token is rejected before signature
+verification is even attempted.
 
-**Cause:** Not explicitly setting expected algorithm.
+**Protection:**
 
-**Solution:**
+- The parse layer rejects any token whose `alg` header differs from the
+  configured `SigningMethod`: `ErrAlgorithmMismatch`, wrapped under
+  `ErrInvalidToken` and reachable via `errors.Is`.
+- An `alg` header declared more than once is rejected.
+- `alg: "none"` and every other unrecognized algorithm are rejected outright.
+
+**Configuration:**
 ```go
-// Always set expected algorithm
+// Set the algorithm explicitly — New fills HS256 for an empty value,
+// but an explicit value keeps the security posture reviewable.
 cfg.SigningMethod = jwt.SigningMethodHS256
 
-// Library validates algorithm in header matches config
-// If token has different algorithm, validation fails
+// A token signed with any other algorithm is rejected:
+// errors.Is(err, jwt.ErrAlgorithmMismatch) → true under ErrInvalidToken.
 ```
 
 ---

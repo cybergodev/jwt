@@ -98,6 +98,12 @@ old token is expired anyway and `EndOfWindow` can drop the previous processor.
 | Email Verification | 24 hours | 7 days |
 | API Key | Never expires | N/A |
 
+> Maximum TTL values are deployment recommendations, not library limits:
+> the library only enforces `RefreshTokenTTL > AccessTokenTTL`
+> (`Config.Validate`). The 30-day refresh guideline matches the blacklist
+> entry TTL cap — a refresh token valid longer than that loses full
+> revocation coverage while the cap holds (see `ErrBlacklistTTLCapped`).
+
 > If an API key is issued as a JWT by this library, enabling
 > `RequireExpiration` means it must carry an `exp` (otherwise
 > `Parse` rejects it with `ErrExpirationRequired`). Prefer a non-JWT
@@ -127,30 +133,34 @@ cfg.SigningMethod = jwt.SigningMethodES256
 | Single service, high throughput | HS256 | 256+ bits |
 | Microservices, API gateway | ES256 | P-256 curve |
 | Legacy systems | RS256 | 2048+ bits |
-| Maximum security | HS512 or ES512 | 512+ bits |
+| Maximum security | HS512 or ES512 | 512-bit key (HS512) / P-521 curve (ES512) |
 
 ---
 
 ### Security-Relevant Defaults
 
-Five protections are opt-in for backward compatibility and **should be
-enabled in new deployments**:
+Four hardening flags are **on by default** (tokens this library
+mints carry exp/jti/token_type/typ:"JWT", so issuing and validating with the
+library is unaffected — the flags govern foreign tokens). One protection
+remains opt-in:
 
 | Config field | Default | Effect when enabled |
 |--------------|---------|---------------------|
-| `RejectRefreshAsAccess` | `false` | Refresh tokens cannot serve as access credentials for their full (long) TTL |
-| `RequireExpiration` | `false` | Tokens without an `exp` claim (which would otherwise never expire) are rejected |
-| `RequireJTI` | `false` | Tokens without a `jti` claim — which bypass every revocation check and cannot be revoked — are rejected |
-| `RejectTypMismatch` | `false` | Tokens whose `typ` header is present but not exactly `"JWT"` are rejected (RFC 8725 §3.11 type-confusion guard) |
+| `RejectRefreshAsAccess` | `true` | Refresh tokens cannot serve as access credentials for their full (long) TTL |
+| `RequireExpiration` | `true` | Tokens without an `exp` claim (which would otherwise never expire) are rejected |
+| `RequireJTI` | `true` | Tokens without a `jti` claim — which bypass every revocation check and cannot be revoked — are rejected |
+| `RejectTypMismatch` | `true` | Tokens whose `typ` header is present but not exactly `"JWT"` are rejected (RFC 8725 §3.11 type-confusion guard) |
 | `RotateRefreshTokens` | `false` | Refresh tokens become one-time-use: the old token is revoked before the new one is minted |
 
 ```go
+// DefaultConfig already carries the four hardening flags; the remaining
+// production lever is one-time-use refresh:
 cfg := jwt.DefaultConfig()
-cfg.RejectRefreshAsAccess = true
-cfg.RequireExpiration = true
-cfg.RequireJTI = true
-cfg.RejectTypMismatch = true
 cfg.RotateRefreshTokens = true
+
+// Each hardening flag has a one-line opt-out for foreign-token shapes:
+// cfg.RequireExpiration = false, cfg.RequireJTI = false,
+// cfg.RejectRefreshAsAccess = false, cfg.RejectTypMismatch = false
 ```
 
 ## Configuration Best Practices
@@ -170,12 +180,10 @@ func NewProductionProcessor(secretKey string) (*jwt.Processor, error) {
     cfg.RefreshTokenTTL = 7 * 24 * time.Hour
     cfg.Issuer = "my-app-production"
 
-    // Blacklist settings. EnableAutoCleanup is advisory: the built-in store
-    // always auto-cleans; the flag only takes effect with a custom Store.
+    // Blacklist settings
     cfg.Blacklist = jwt.BlacklistConfig{
-        MaxSize:           100000,
-        CleanupInterval:   5 * time.Minute,
-        EnableAutoCleanup: true,
+        MaxSize:         100000,
+        CleanupInterval: 5 * time.Minute,
     }
 
     // Rate limiting (protect against brute force)
@@ -262,12 +270,15 @@ validation before either revocation lands (see [BLACKLIST.md](BLACKLIST.md)
 for the concurrency caveat and a Redis `SET NX` recipe that closes it):
 
 ```go
-cfg := jwt.DefaultConfig()
-cfg.SecretKey = os.Getenv("JWT_SECRET_KEY")
-cfg.RotateRefreshTokens = true // fail-closed: revoke old token before minting
-processor, err := jwt.New(cfg)
-if err != nil {
-    return nil, err
+func NewAuthService() (*AuthService, error) {
+    cfg := jwt.DefaultConfig()
+    cfg.SecretKey = os.Getenv("JWT_SECRET_KEY")
+    cfg.RotateRefreshTokens = true // fail-closed: revoke old token before minting
+    processor, err := jwt.New(cfg)
+    if err != nil {
+        return nil, err
+    }
+    return &AuthService{processor: processor}, nil
 }
 
 func (s *AuthService) RefreshAccessToken(refreshToken string) (string, error) {
@@ -351,14 +362,6 @@ func (h *Handler) handleTokenValidation(token string) (*jwt.Claims, error) {
                 Status:  http.StatusUnauthorized,
             }
 
-        case errors.Is(err, jwt.ErrRateLimitExceeded):
-            // Rate limit hit
-            return nil, &APIError{
-                Code:    "RATE_LIMITED",
-                Message: "Too many requests, please try again later",
-                Status:  http.StatusTooManyRequests,
-            }
-
         case errors.Is(err, jwt.ErrProcessorClosed):
             // Server shutting down
             return nil, &APIError{
@@ -380,6 +383,10 @@ func (h *Handler) handleTokenValidation(token string) (*jwt.Claims, error) {
     return &claims, nil
 }
 ```
+
+> `Parse` never returns `ErrRateLimitExceeded`: rate limiting only gates
+> `Create`/`CreateRefresh`/`Refresh`. Add a rate-limit branch to those call
+> sites, not here.
 
 ### Logging Best Practices
 
@@ -617,10 +624,7 @@ func (m *LoggingMiddleware) Validate(token string) (jwt.Claims, error) {
 - [ ] Access token TTL ≤ 15 minutes
 - [ ] Algorithm explicitly configured
 - [ ] Rate limiting enabled in production
-- [ ] RejectRefreshAsAccess enabled (refresh tokens rejected as access credentials)
-- [ ] RejectTypMismatch enabled (typ header must be exactly "JWT" when present)
-- [ ] RequireExpiration enabled (no never-expiring tokens)
-- [ ] RequireJTI enabled when revocation matters (jti-less tokens are unrevokable)
+- [ ] Hardening flags verified (default on): RejectRefreshAsAccess, RejectTypMismatch, RequireExpiration, RequireJTI — opt out per flag only when consuming foreign tokens of that shape
 - [ ] RotateRefreshTokens enabled, or explicit Revoke after Refresh (one-time-use refresh)
 - [ ] Token revocation implemented
 - [ ] Graceful shutdown implemented

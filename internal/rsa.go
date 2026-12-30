@@ -10,9 +10,8 @@ import (
 	"sync"
 )
 
-// rsaMethodBase holds the fields and hashing plumbing shared by the RSA
-// (PKCS#1 v1.5) and RSA-PSS method implementations. Keeping the shared logic
-// in one place ensures the two families cannot drift.
+// rsaMethodBase holds the fields and hashing plumbing shared by the RSA (PKCS#1 v1.5) and RSA-PSS method implementations.
+// Keeping the shared logic in one place ensures the two families cannot drift.
 type rsaMethodBase struct {
 	Name     string
 	HashFunc crypto.Hash
@@ -24,15 +23,10 @@ func (r *rsaMethodBase) Alg() string {
 	return r.Name
 }
 
-// Hash returns the digest the method signs and verifies with.
-func (r *rsaMethodBase) Hash() crypto.Hash {
-	return r.HashFunc
-}
-
 // resolveRSASignKey extracts the *rsa.PrivateKey required for signing.
 // family names the algorithm family in error messages ("RSA" / "RSA-PSS").
-// Nil pointers and nil moduli are rejected up front: an empty key struct
-// would otherwise panic in Size()/BitLen().
+// Nil pointers and nil moduli are rejected up front:
+// an empty key struct would otherwise panic in Size()/BitLen().
 func resolveRSASignKey(key any, family string) (*rsa.PrivateKey, error) {
 	rsaKey, ok := key.(*rsa.PrivateKey)
 	if !ok {
@@ -48,9 +42,9 @@ func resolveRSASignKey(key any, family string) (*rsa.PrivateKey, error) {
 }
 
 // resolveRSAVerifyKey extracts the *rsa.PublicKey used for verification,
-// accepting a private key (its embedded public part is used). family names
-// the algorithm family in error messages. Nil pointers and nil moduli are
-// rejected before any Size() call, which would otherwise panic.
+// accepting a private key (its embedded public part is used).
+// family names the algorithm family in error messages.
+// Nil pointers and nil moduli are rejected before any Size() call, which would otherwise panic.
 func resolveRSAVerifyKey(key any, family string) (*rsa.PublicKey, error) {
 	rsaKey, ok := key.(*rsa.PublicKey)
 	if !ok {
@@ -73,15 +67,12 @@ func resolveRSAVerifyKey(key any, family string) (*rsa.PublicKey, error) {
 	return rsaKey, nil
 }
 
-// decodeRSASignature base64url-decodes signature and returns it only if its
-// length matches the modulus exactly. Keys up to RSA-4096 (512 bytes) used to
-// decode into a stack buffer; since the helper returns the slice (it must
-// outlive this frame), a stack buffer would escape and be heap-copied anyway,
-// so it allocates one exact-size buffer instead — a single allocation that is
-// noise next to the RSA math (tens of µs per verify). The +2 bound covers
-// base64 group rounding — EncodedLen(Size) decodes to at most Size+2 bytes —
-// so a valid signature never trips it, and anything longer is rejected
-// before any decoding.
+// decodeRSASignature base64url-decodes signature and returns it only if its length matches the modulus exactly.
+// The buffer is one exact-size heap allocation: a reusable stack buffer would escape anyway,
+// since the returned slice outlives this frame,
+// and the cost is noise next to the RSA math (tens of µs per verify).
+// The +2 bound covers base64 group rounding — EncodedLen(Size) decodes to at most Size+2 bytes —
+// so a valid signature never trips it, and anything longer is rejected before any decoding.
 func decodeRSASignature(signature string, rsaKey *rsa.PublicKey) ([]byte, error) {
 	decodedLen := base64.RawURLEncoding.DecodedLen(len(signature))
 	if decodedLen > rsaKey.Size()+2 {
@@ -99,10 +90,10 @@ func decodeRSASignature(signature string, rsaKey *rsa.PublicKey) ([]byte, error)
 	return sigBytes, nil
 }
 
-// rsaSignBuf sizes the base64 encode buffer from the actual key: the RSA
-// modulus length is unbounded above the enforced 2048-bit minimum, so a
-// fixed buffer sized for RSA-4096 would reject larger keys (an 8192-bit
-// key needs 1366 base64 chars). Non-RSA keys keep the RSA-4096 fallback.
+// rsaSignBuf sizes the base64 encode buffer from the actual key:
+// the RSA modulus length is unbounded above the enforced 2048-bit minimum,
+// so a fixed buffer sized for RSA-4096 would reject larger keys (an 8192-bit key needs 1366 base64 chars).
+// Non-RSA keys keep the RSA-4096 fallback.
 func rsaSignBuf(key any) []byte {
 	size := 512 // RSA-4096 signature size in bytes
 	if k, ok := key.(*rsa.PrivateKey); ok && k != nil && k.N != nil {

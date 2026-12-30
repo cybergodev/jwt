@@ -12,9 +12,9 @@ const (
 	maxExtraSize    = 50
 )
 
-// validateBuiltinClaims deep-validates the built-in *Claims: its Validate
-// method, registered-claims strings, and every application field (length
-// limits, injection patterns, Extra shapes).
+// validateBuiltinClaims deep-validates the built-in *Claims: its Validate method,
+// registered-claims strings, and every application field (length limits, injection patterns,
+// Extra shapes).
 func validateBuiltinClaims(claims *Claims) error {
 	if err := claims.Validate(); err != nil {
 		return err
@@ -55,18 +55,17 @@ func validateBuiltinClaims(claims *Claims) error {
 		}
 	}
 
-	// The extra-map loop validates each key/value with stringError and fills
-	// the Field lazily: the "extra."+key concatenation is paid only on the
-	// error path, not once (or per item) on the hot path.
+	// The extra-map loop validates each key/value with stringError and fills the Field lazily:
+	// the "extra."+key concatenation is paid only on the error path,
+	// not once (or per item) on the hot path.
 	for key, value := range claims.Extra {
-		// Keys are identifiers, not text: reject newlines outright. Values keep
-		// allowing \t/\n/\r (legitimate text content); a newline inside a KEY,
-		// however, forges log lines downstream once the key is rendered from
-		// claims. (\x00-\x08 etc. are rejected by stringError's control check.)
-		// Two IndexByte scans beat ContainsAny here: \r/\n exist only as single
-		// bytes in UTF-8 (continuation bytes are ≥ 0x80), so byte-wise matching
-		// is rune-wise exact, and IndexByte is SIMD-vectorized while ContainsAny
-		// decodes UTF-8 rune-by-rune for short strings.
+		// Keys are identifiers, not text: reject newlines outright.
+		// Values keep allowing \t/\n/\r (legitimate text content); a newline inside a KEY,
+		// however, forges log lines downstream once the key is rendered from claims.
+		// (\x00-\x08 etc. are rejected by stringError's control check.) Two IndexByte scans beat ContainsAny here:
+		// \r/\n exist only as single bytes in UTF-8 (continuation bytes are ≥ 0x80),
+		// so byte-wise matching is rune-wise exact,
+		// and IndexByte is SIMD-vectorized while ContainsAny decodes UTF-8 rune-by-rune for short strings.
 		if strings.IndexByte(key, '\r') >= 0 || strings.IndexByte(key, '\n') >= 0 {
 			return &ValidationError{
 				Field:   "extra." + key,
@@ -79,12 +78,11 @@ func validateBuiltinClaims(claims *Claims) error {
 		}
 		switch v := value.(type) {
 		case nil:
-			// JSON null: decoding produces it (setExtraMap) and appendExtra
-			// re-emits null; nothing to validate.
+			// JSON null: decoding produces it (setExtraMap) and appendExtra re-emits null;
+			// nothing to validate.
 		case bool, int, int64, float64:
-			// JSON scalars: produced by decoding external tokens and
-			// serialized by appendExtra; accepted so parsed claims can be
-			// re-signed via Create.
+			// JSON scalars: produced by decoding external tokens and serialized by appendExtra;
+			// accepted so parsed claims can be re-signed via Create.
 		case string:
 			if e := stringError(v, maxStringLength); e != nil {
 				e.Field = "extra." + key
@@ -98,8 +96,8 @@ func validateBuiltinClaims(claims *Claims) error {
 				}
 			}
 		case []any:
-			// Decoded arrays arrive as []any (encoding/json's shape for
-			// interface{} values); flat scalar arrays get the same limits.
+			// Decoded arrays arrive as []any (encoding/json's shape for interface{} values);
+			// flat scalar arrays get the same limits.
 			if len(v) > maxArraySize {
 				return &ValidationError{
 					Field:   "extra." + key,
@@ -166,11 +164,10 @@ func validateStringArray(name string, items []string) error {
 	return nil
 }
 
-// stringError returns a ValidationError for an invalid value with Field left
-// empty for the caller to fill in; nil means the value is valid. Splitting
-// the check from the field-name formatting lets the extra-map loop defer its
-// "extra."+key concatenation to the error path instead of paying it on every
-// validated key.
+// stringError returns a ValidationError for an invalid value with Field left empty for the caller to fill in;
+// nil means the value is valid.
+// Splitting the check from the field-name formatting lets the extra-map loop defer its "extra."+key concatenation to the error path,
+// instead of paying it on every validated key.
 func stringError(value string, maxLength int) *ValidationError {
 	valueLen := len(value)
 	if valueLen == 0 {
@@ -183,10 +180,10 @@ func stringError(value string, maxLength int) *ValidationError {
 		}
 	}
 
-	// Single pass: control char check + dangerous pattern detection, merged
-	// into one claimByteFlags table load per byte. For positions where the
-	// byte is fully safe (the common case for alphanumeric claims), the
-	// pattern check is skipped entirely.
+	// Single pass: control char check + dangerous pattern detection,
+	// merged into one claimByteFlags table load per byte.
+	// For positions where the byte is fully safe (the common case for alphanumeric claims),
+	// the pattern check is skipped entirely.
 	patternEnd := valueLen - 2 // shortest pattern is 3 chars
 	for i := range valueLen {
 		flags := claimByteFlags[value[i]]
@@ -198,9 +195,9 @@ func stringError(value string, maxLength int) *ValidationError {
 				Message: "invalid control character",
 			}
 		}
-		// flagPatterns gates the pattern scan explicitly: control bytes never
-		// start a pattern, so the flags are disjoint today — keep that
-		// dependency visible instead of relying on the bare flags != 0 above.
+		// flagPatterns gates the pattern scan explicitly: control bytes never start a pattern,
+		// so the flags are disjoint today —
+		// keep that dependency visible instead of relying on the bare flags != 0 above.
 		if flags&flagPatterns != 0 && i < patternEnd && matchPatternsAt(value, i, patternMask[value[i]]) {
 			return &ValidationError{
 				Message: "suspicious pattern detected",
@@ -243,12 +240,11 @@ var dangerousPatterns = []string{
 	"/etc/passwd",
 }
 
-// patternMask maps each byte value to a bitmask of dangerousPatterns indices
-// whose first character matches (case-insensitive). This enables O(1) filtering:
-// for each position in the input, only patterns whose first byte matches the
-// current character are checked. For typical alphanumeric JWT claims, almost
-// every position has zero candidate patterns, reducing work from
-// O(n·len(dangerousPatterns)) to near O(n).
+// patternMask maps each byte value to a bitmask of dangerousPatterns indices whose first character matches (case-insensitive).
+// This enables O(1) filtering: for each position in the input,
+// only patterns whose first byte matches the current character are checked.
+// For typical alphanumeric JWT claims, almost every position has zero candidate patterns,
+// reducing work from O(n·len(dangerousPatterns)) to near O(n).
 var patternMask [256]uint64
 
 // Bit flags stored in claimByteFlags.
@@ -260,29 +256,32 @@ const (
 )
 
 // claimByteFlags merges the two per-byte predicates stringError applies —
-// control-character rejection and pattern-candidate detection — into a single
-// table load, so fully safe bytes (the common case) cost one lookup and a
-// zero test instead of a multi-comparison control check plus a mask load.
+// control-character rejection and pattern-candidate detection — into a single table load,
+// so fully safe bytes (the common case) cost one lookup and a zero test instead of a multi-comparison control check plus a mask load.
 // Derived from isControlChar and patternMask in init so the tables cannot drift.
 var claimByteFlags [256]uint8
 
 func init() {
-	// Developer invariant guard — NOT a runtime panic reachable from any public
-	// API. dangerousPatterns is a package-level constant, so this fires only if a
-	// maintainer adds a 65th entry. The cap equals the width of the uint64 bitmasks
-	// stored in patternMask: at index 64, `1 << uint(64)` evaluates to 0 for a
-	// uint64, so the offending pattern would receive a zero mask and never match.
-	// These are XSS/SQLi/injection signatures, so a silently-disabled pattern would
-	// be a security regression — the panic makes the mistake loud at package load
-	// instead of weakening detection. Keep as a Must-style assertion; do not convert
-	// to a returned error (init cannot return one) or move to tests (which would
-	// leave the runtime mask unchecked).
+	// Developer invariant guard — NOT a runtime panic reachable from any public API.
+	// dangerousPatterns is a package-level constant,
+	// so this fires only if a maintainer adds a 65th entry.
+	// The cap equals the width of the uint64 bitmasks stored in patternMask: at index 64,
+	// `1 << uint(64)` evaluates to 0 for a uint64,
+	// so the offending pattern would receive a zero mask and never match.
+	// These are XSS/SQLi/injection signatures,
+	// so a silently-disabled pattern would be a security regression —
+	// the panic makes the mistake loud at package load instead of weakening detection.
+	// Keep as a Must-style assertion;
+	// do not convert to a returned error (init cannot return one) or move to tests (which would leave the runtime mask unchecked).
 	if len(dangerousPatterns) > 64 {
 		panic("dangerousPatterns exceeds 64 entries; widen patternMask type")
 	}
 	for i, p := range dangerousPatterns {
-		if len(p) == 0 {
-			continue
+		// Same Must-style contract as the cap above:
+		// stringError's patternEnd = valueLen-2 window assumes every pattern is ≥3 bytes,
+		// so a shorter entry would be silently under-detected at string tails.
+		if len(p) < 3 {
+			panic(fmt.Sprintf("dangerousPatterns[%d] is shorter than 3 bytes; bounds arithmetic assumes ≥3", i))
 		}
 		c := p[0]
 		if c >= 'A' && c <= 'Z' {
@@ -303,9 +302,9 @@ func init() {
 	}
 }
 
-// matchPatternsAt checks all dangerous patterns whose first byte matches
-// value[pos], using the precomputed bitmask. Returns true if any pattern
-// matches case-insensitively at the given position.
+// matchPatternsAt checks all dangerous patterns whose first byte matches value[pos],
+// using the precomputed bitmask.
+// Returns true if any pattern matches case-insensitively at the given position.
 func matchPatternsAt(value string, pos int, mask uint64) bool {
 	n := len(value)
 	for mask != 0 {
@@ -338,9 +337,8 @@ func matchPatternsAt(value string, pos int, mask uint64) bool {
 	return false
 }
 
-// validateRegisteredClaimsStrings validates string fields in RegisteredClaims
-// for length limits and injection patterns. Used for custom claims types
-// that don't go through the deep validateBuiltinClaims path.
+// validateRegisteredClaimsStrings validates string fields in RegisteredClaims for length limits and injection patterns.
+// Used for custom claims types that don't go through the deep validateBuiltinClaims path.
 func validateRegisteredClaimsStrings(rc *RegisteredClaims) error {
 	if err := validateString("Issuer", rc.Issuer, maxStringLength); err != nil {
 		return err

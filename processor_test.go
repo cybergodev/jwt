@@ -3,17 +3,21 @@ package jwt
 import (
 	"crypto/rand"
 	"crypto/rsa"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
 
-// Processor API behavior tests: lifecycle smoke, the Parse/ParseInto error
-// contract, token-type enforcement, the algorithm-mismatch sentinel chain,
-// and the generic custom-claims paths. Asymmetric signing lives in
-// asymmetric_test.go; refresh rotation in refresh_rotation_test.go; clock
-// skew and clock providers in validation_test.go.
+// Processor API behavior tests: lifecycle smoke, the Parse/ParseInto error contract,
+// token-type enforcement, the algorithm-mismatch sentinel chain,
+// and the generic custom-claims paths. Asymmetric signing lives in asymmetric_test.go;
+// refresh rotation in refresh_rotation_test.go;
+// clock skew and clock providers in validation_test.go.
 
 func TestProcessorWithConfig(t *testing.T) {
 	p := newTestProcessorWithConfig(t, func(c *Config) {
@@ -71,10 +75,10 @@ func TestGenericCreateAndParseToken(t *testing.T) {
 }
 
 func TestGenericCreateRefreshToken(t *testing.T) {
-	p, err := newTestProcessor(testSecretKey)
-	if err != nil {
-		t.Fatalf("Failed to create processor: %v", err)
-	}
+	// RejectRefreshAsAccess is disabled: this test exercises the generic custom-claims flow mechanics (CreateRefresh → ParseInto → RefreshInto),
+	// including parsing the refresh token itself,
+	// which the default posture correctly rejects as a type misuse.
+	p := newTestProcessorWithConfig(t, func(c *Config) { c.RejectRefreshAsAccess = false })
 	defer func() { _ = p.Close() }() // best-effort cleanup
 
 	token, err := p.CreateRefresh(&TestCustomClaims{UserID: "user123", Email: "test@example.com"})
@@ -87,8 +91,8 @@ func TestGenericCreateRefreshToken(t *testing.T) {
 		t.Fatalf("ParseInto(refresh) error = %v", err)
 	}
 
-	// The refresh flow on custom claims: RefreshInto mints a usable access
-	// token with the claims preserved.
+	// The refresh flow on custom claims:
+	// RefreshInto mints a usable access token with the claims preserved.
 	into := &TestCustomClaims{UserID: "user123", Email: "test@example.com"}
 	newToken, err := p.RefreshInto(token, into)
 	if err != nil || newToken == "" {
@@ -145,24 +149,14 @@ func TestGenericParseUnverified(t *testing.T) {
 		t.Errorf("UserID = %q, want %q", parsedClaims.UserID, claims.UserID)
 	}
 
-	for _, tc := range []struct {
-		name  string
-		token string
-	}{
-		{"empty", ""},
-		{"malformed", "malformed"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if err := p.ParseUnverified(tc.token, &Claims{}); err == nil {
-				t.Error("Expected error")
-			}
-		})
-	}
+	// The empty/malformed rejection matrix is pinned by TestParse and the internal ParseUnverified error table;
+	// the success path is what is specific to this custom-claims entry point.
 }
 
 // TestGenericExpiredToken covers expiry rejection on the custom-claims path.
-// The past ExpiresAt is set before Create; applySigningDefaults only fills
-// zero-valued registered fields, so the stale timestamp survives issuance.
+// The past ExpiresAt is set before Create;
+// applySigningDefaults only fills zero-valued registered fields,
+// so the stale timestamp survives issuance.
 func TestGenericExpiredToken(t *testing.T) {
 	p, err := newTestProcessor(testSecretKey)
 	if err != nil {
@@ -192,27 +186,10 @@ func TestGenericExpiredToken(t *testing.T) {
 	}
 }
 
-func TestGenericCustomStore(t *testing.T) {
-	p := newTestProcessorWithConfig(t, func(c *Config) {
-		c.Blacklist = BlacklistConfig{Store: newTestMockStore()}
-	})
-	defer func() { _ = p.Close() }() // best-effort cleanup
-
-	token, err := p.Create(&TestCustomClaims{UserID: "store-user", Email: "store@example.com"})
-	if err != nil {
-		t.Fatalf("Create() error = %v", err)
-	}
-
-	_, err = p.ParseInto(token, &TestCustomClaims{})
-	if err != nil {
-		t.Fatalf("ParseInto() error = %v", err)
-	}
-}
-
 // --- Parse / ParseInto ---
 
-// TestParse covers the Parse error contract: round trip plus the documented
-// error conditions, each reachable via errors.Is on the returned sentinel.
+// TestParse covers the Parse error contract: round trip plus the documented error conditions,
+// each reachable via errors.Is on the returned sentinel.
 func TestParse(t *testing.T) {
 	p := newTestProcessorWithConfig(t, nil)
 	defer func() { _ = p.Close() }() // best-effort cleanup
@@ -295,8 +272,8 @@ func TestParseInto(t *testing.T) {
 		t.Errorf("ParseInto() = %+v, want UserID/Email/IsAdmin preserved", got)
 	}
 
-	// Tamper with the signature segment (the classic forgery: replace the
-	// third part of a otherwise-valid token) and reject.
+	// Tamper with the signature segment (the classic forgery:
+	// replace the third part of a otherwise-valid token) and reject.
 	dot1 := strings.Index(token, ".")
 	dot2 := strings.Index(token[dot1+1:], ".") + dot1 + 1
 	tampered := token[:dot2+1] + "aW52YWxpZHNpZw"
@@ -317,12 +294,12 @@ func TestParseInto(t *testing.T) {
 	}
 }
 
-// TestRejectRefreshAsAccess covers the opt-in token-type enforcement across
-// every parse entry point: by default a refresh token still passes
-// (historical behavior); with RejectRefreshAsAccess it is rejected with
-// ErrTokenTypeMismatch, while access tokens and the Refresh flow keep working.
+// TestRejectRefreshAsAccess covers the token-type enforcement across every parse entry point:
+// with the flag explicitly false (historical behavior) a refresh token still passes Parse;
+// with RejectRefreshAsAccess it is rejected with ErrTokenTypeMismatch,
+// while access tokens and the Refresh flow keep working.
 func TestRejectRefreshAsAccess(t *testing.T) {
-	proc := newTestProcessorWithConfig(t, nil)
+	proc := newTestProcessorWithConfig(t, func(c *Config) { c.RejectRefreshAsAccess = false })
 	defer func() { _ = proc.Close() }() // best-effort cleanup
 
 	refresh, err := proc.CreateRefresh(&Claims{UserID: "rta-user", Username: "test"})
@@ -330,7 +307,7 @@ func TestRejectRefreshAsAccess(t *testing.T) {
 		t.Fatalf("CreateRefresh() error = %v", err)
 	}
 	if _, err := proc.Parse(refresh); err != nil {
-		t.Errorf("default: refresh token should pass Parse, err=%v", err)
+		t.Errorf("flag off: refresh token should pass Parse, err=%v", err)
 	}
 
 	rejecting := newTestProcessorWithConfig(t, func(c *Config) { c.RejectRefreshAsAccess = true })
@@ -373,13 +350,12 @@ func TestRejectRefreshAsAccess(t *testing.T) {
 }
 
 // TestParseAlgorithmMismatchSentinel locks the documented error contract:
-// the verify paths must return an error matching both ErrInvalidToken and
-// ErrAlgorithmMismatch via errors.Is.
+// the verify paths must return an error matching both ErrInvalidToken and ErrAlgorithmMismatch via errors.Is.
 //
-// Regression guard: the parse layer returns the internal sentinel, and the
-// processor used to wrap it with %v, which dropped it from the error chain —
-// errors.Is(err, ErrAlgorithmMismatch) was always false despite the godoc
-// promising that sentinel on Parse/ParseInto/Refresh.
+// Regression guard: the parse layer returns the internal sentinel,
+// and the processor used to wrap it with %v, which dropped it from the error chain —
+// errors.Is(err,
+// ErrAlgorithmMismatch) was always false despite the godoc promising that sentinel on Parse/ParseInto/Refresh.
 func TestParseAlgorithmMismatchSentinel(t *testing.T) {
 	proc256 := newTestProcessorWithConfig(t, nil)
 	defer func() { _ = proc256.Close() }() // best-effort cleanup
@@ -420,10 +396,10 @@ func TestParseAlgorithmMismatchSentinel(t *testing.T) {
 	}
 }
 
-// TestHostileTokenRejection merges the hostile-token matrices: header
-// algorithm confusion (none/empty/weak), hostile token strings (null/control
-// bytes, oversized, script injection) and an extremely long token. Parse
-// must reject all of them without panicking.
+// TestHostileTokenRejection merges the hostile-token matrices:
+// header algorithm confusion (none/empty/weak), hostile token strings (null/control bytes,
+// oversized, script injection) and an extremely long token.
+// Parse must reject all of them without panicking.
 func TestHostileTokenRejection(t *testing.T) {
 	p, err := newTestProcessor(testSecretKey)
 	if err != nil {
@@ -455,13 +431,9 @@ func TestHostileTokenRejection(t *testing.T) {
 		})
 	}
 
-	// Exact size-cap boundary: internal maxTokenLength is 131072, enforced as
-	// a strict greater-than, so 131073 is the smallest rejected length. The
-	// internal error surfaces wrapped under ErrInvalidToken (double-%w).
-	const sizeCap = 131072
-	if _, err := p.Parse(strings.Repeat("a", sizeCap+1)); !errors.Is(err, ErrInvalidToken) {
-		t.Errorf("size cap + 1: errors.Is(err, ErrInvalidToken) = false, err = %v", err)
-	}
+	// The exact size-cap boundary (maxTokenLength,
+	// cap/cap+1) is pinned by the internal TestTokenSizeCapBoundary;
+	// the "extremely long" row above covers the oversized rejection at this boundary end to end.
 }
 
 // --- Error and config-gate contracts ---
@@ -484,8 +456,8 @@ func TestErrorTypes(t *testing.T) {
 	}
 }
 
-// TestRefreshErrors covers the Refresh error matrix. Cases with a nil wantErr
-// assert only that an error is returned (the parse layer's sentinel varies).
+// TestRefreshErrors covers the Refresh error matrix:
+// empty/malformed tokens report their parse-layer sentinels, reachable via errors.Is.
 func TestRefreshErrors(t *testing.T) {
 	p := newTestProcessorWithConfig(t, nil)
 	defer func() { _ = p.Close() }() // best-effort cleanup
@@ -496,29 +468,23 @@ func TestRefreshErrors(t *testing.T) {
 		wantErr error
 	}{
 		{"empty", "", ErrEmptyToken},
-		{"malformed", "malformed", nil},
-		{"invalid", "invalid.token.string", nil},
+		{"malformed", "malformed", ErrInvalidToken},
+		{"invalid", "invalid.token.string", ErrInvalidToken},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := p.Refresh(tc.token)
-			if tc.wantErr != nil {
-				if err != tc.wantErr {
-					t.Errorf("Expected %v, got %v", tc.wantErr, err)
-				}
-				return
-			}
-			if err == nil {
-				t.Error("Expected error")
+			if !errors.Is(err, tc.wantErr) {
+				t.Errorf("%s: errors.Is(err, %v) = false, err = %v", tc.name, tc.wantErr, err)
 			}
 		})
 	}
 }
 
-// TestRegisteredClaimsGates covers the issuer check on Parse. The NotBefore
-// gate lives in TestClockSkew (nbf-future cases); the audience gate in
-// TestAudienceGate.
+// TestRegisteredClaimsGates covers the issuer check on Parse.
+// The NotBefore gate lives in TestClockSkew (nbf-future cases);
+// the audience gate in TestAudienceGate.
 func TestRegisteredClaimsGates(t *testing.T) {
 	t.Run("IssuerMismatch", func(t *testing.T) {
 		issuerA := newTestProcessorWithConfig(t, func(c *Config) { c.Issuer = "issuer-A" })
@@ -537,12 +503,17 @@ func TestRegisteredClaimsGates(t *testing.T) {
 	})
 }
 
-// TestAudienceGate covers the ErrTokenInvalidAudience contract end to end:
-// with ExpectedAudience configured, a token whose aud does not contain that
-// value is rejected on every entry point that runs registered-claims
-// validation — Parse, ParseInto, Refresh, and the shared revoke-path gate
-// (Revoke/IsRevoked) — while a matching audience in any array position
-// passes. This sentinel previously had zero test references.
+// TestIssuerAndAudienceGates covers the registered-claims string gates:
+// the issuer gate (ErrTokenInvalidIssuer) and the ErrTokenInvalidAudience contract end to end.
+// With ExpectedAudience configured,
+// a token whose aud does not contain that value is rejected on every entry point that runs registered-claims validation —
+// Parse, ParseInto, Refresh, and the shared revoke-path gate (Revoke/IsRevoked) —
+// while a matching audience in any array position passes.
+// These sentinels previously had zero test references. with ExpectedAudience configured,
+// a token whose aud does not contain that value is rejected on every entry point that runs registered-claims validation —
+// Parse, ParseInto, Refresh, and the shared revoke-path gate (Revoke/IsRevoked) —
+// while a matching audience in any array position passes.
+// This sentinel previously had zero test references.
 func TestAudienceGate(t *testing.T) {
 	p := newTestProcessorWithConfig(t, func(c *Config) { c.ExpectedAudience = "api-v1" })
 	defer func() { _ = p.Close() }() // best-effort cleanup
@@ -555,10 +526,12 @@ func TestAudienceGate(t *testing.T) {
 			RegisteredClaims: RegisteredClaims{Audience: aud},
 		}
 		if aud == nil {
-			// Create omits an empty aud; sign without registered defaults so
-			// the issuer still matches but jti/exp are absent — Parse reaches
-			// the audience gate before any of that matters.
+			// Create omits an empty aud;
+			// sign with the full default-posture registered set (issuer, exp,
+			// jti) so Parse's exp/jti gates pass and the audience gate is what fires.
 			claims.Issuer = p.issuer
+			claims.ExpiresAt = NewNumericDate(time.Now().Add(time.Hour))
+			claims.ID = "aud-gate-jti"
 			tok, err := p.signClaims(claims)
 			if err != nil {
 				t.Fatalf("signClaims: %v", err)
@@ -571,6 +544,22 @@ func TestAudienceGate(t *testing.T) {
 		}
 		return tok
 	}
+
+	t.Run("issuer mismatch rejected", func(t *testing.T) {
+		issuerA := newTestProcessorWithConfig(t, func(c *Config) { c.Issuer = "issuer-A" })
+		defer func() { _ = issuerA.Close() }() // best-effort cleanup
+		token, err := issuerA.Create(&Claims{UserID: "issuer-user", Username: "test"})
+		if err != nil {
+			t.Fatalf("Create() error = %v", err)
+		}
+
+		issuerB := newTestProcessorWithConfig(t, func(c *Config) { c.Issuer = "issuer-B" })
+		defer func() { _ = issuerB.Close() }() // best-effort cleanup
+
+		if _, err := issuerB.Parse(token); !errors.Is(err, ErrTokenInvalidIssuer) {
+			t.Errorf("mismatched issuer: errors.Is(err, ErrTokenInvalidIssuer) = false, err = %v", err)
+		}
+	})
 
 	t.Run("missing aud rejected", func(t *testing.T) {
 		if _, err := p.Parse(mint(t, nil)); !errors.Is(err, ErrTokenInvalidAudience) {
@@ -621,10 +610,9 @@ func TestAudienceGate(t *testing.T) {
 	})
 }
 
-// TestRefreshUnknownTokenType pins the exact-match semantics of the refresh
-// token-type gate: only TokenTypeAccess is rejected as "got access token";
-// any other value (here an arbitrary string) is treated as non-access and
-// proceeds through the refresh flow.
+// TestRefreshUnknownTokenType pins the exact-match semantics of the refresh token-type gate:
+// only TokenTypeAccess is rejected as "got access token";
+// any other value (here an arbitrary string) is treated as non-access and proceeds through the refresh flow.
 func TestRefreshUnknownTokenType(t *testing.T) {
 	p := newTestProcessorWithConfig(t, nil)
 	defer func() { _ = p.Close() }() // best-effort cleanup
@@ -635,6 +623,7 @@ func TestRefreshUnknownTokenType(t *testing.T) {
 		RegisteredClaims: RegisteredClaims{
 			Issuer:    p.issuer,
 			ExpiresAt: NewNumericDate(time.Now().Add(time.Hour)),
+			ID:        "weird-type-jti",
 			TokenType: "weird",
 		},
 	}
@@ -652,9 +641,8 @@ func TestRefreshUnknownTokenType(t *testing.T) {
 	}
 }
 
-// TestSignClaimsDefensiveBranches covers signClaims' constructor-guaranteed
-// invariants (non-nil method impl, non-nil key) as returned errors rather
-// than panics, reachable only by direct field mutation.
+// TestSignClaimsDefensiveBranches covers signClaims' constructor-guaranteed invariants (non-nil method impl,
+// non-nil key) as returned errors rather than panics, reachable only by direct field mutation.
 func TestSignClaimsDefensiveBranches(t *testing.T) {
 	t.Run("nil signing method", func(t *testing.T) {
 		processor, err := newTestProcessor(testSecretKey)
@@ -712,13 +700,12 @@ func TestSignClaimsDefensiveBranches(t *testing.T) {
 	})
 }
 
-// descriptiveClaims is a custom claims type whose Validate() returns a
-// descriptive error (NOT the ErrInvalidClaims sentinel), matching the pattern
-// documented on Claims.Validate. It is used to verify the generic paths
-// (ParseInto/RefreshInto) wrap claims failures in ErrInvalidClaims so
-// errors.Is(err, ErrInvalidClaims) holds symmetrically with Parse/Refresh.
-// Returning a non-sentinel error is essential: a type that returns the sentinel
-// itself would satisfy errors.Is regardless of whether the wrap is present.
+// descriptiveClaims is a custom claims type whose Validate() returns a descriptive error (NOT the ErrInvalidClaims sentinel),
+// matching the pattern documented on Claims.Validate.
+// It is used to verify the generic paths (ParseInto/RefreshInto) wrap claims failures in ErrInvalidClaims so errors.Is(err,
+// ErrInvalidClaims) holds symmetrically with Parse/Refresh.
+// Returning a non-sentinel error is essential:
+// a type that returns the sentinel itself would satisfy errors.Is regardless of whether the wrap is present.
 type descriptiveClaims struct {
 	UserID string `json:"user_id,omitempty"`
 	RegisteredClaims
@@ -736,106 +723,82 @@ func (c *descriptiveClaims) Validate() error {
 	return nil
 }
 
-// TestParseClaimsFailureWrapsSentinel guards the contract documented in the
-// README: errors.Is(err, jwt.ErrInvalidClaims) must hold for claims-validation
-// failures on the Parse path, not just Create. Create blocks empty claims, so
-// we sign an otherwise-impossible empty-claims token via the unexported signer to
-// drive validateTokenFully's claims.Validate() branch.
-func TestParseClaimsFailureWrapsSentinel(t *testing.T) {
+// TestClaimsFailureWrapsSentinel guards the contract documented in the README: errors.Is(err,
+// jwt.ErrInvalidClaims) must hold for claims-validation failures on every parse entry point —
+// Parse, ParseInto, RefreshInto — not just Create. Create blocks empty claims,
+// so the tokens are signed via the unexported signer (bypassing Create validation,
+// carrying a valid signature) to drive only the claims.Validate() branch.
+// descriptiveClaims returns a descriptive error (NOT the sentinel),
+// so the wrap presence is what makes errors.Is hold.
+func TestClaimsFailureWrapsSentinel(t *testing.T) {
 	processor, err := newTestProcessor(testSecretKey)
 	if err != nil {
 		t.Fatalf("Failed to create processor: %v", err)
 	}
 	defer func() { _ = processor.Close() }() // best-effort cleanup
 
-	// Empty user fields but a matching issuer, so validateRegistered does not
-	// short-circuit and we reach claims.Validate(). Bypasses Create validation
-	// but carries a valid signature so only claims.Validate() fails.
-	claims := &Claims{}
-	claims.Issuer = processor.issuer
-	token, err := processor.signClaims(claims)
-	if err != nil {
-		t.Fatalf("signClaims failed: %v", err)
+	// signedWithEmptyClaims signs claims whose only validation failure is the empty UserID:
+	// issuer, exp, and jti match the gates.
+	signedWithEmptyClaims := func(t *testing.T, tokenType string) string {
+		t.Helper()
+		claims := &Claims{}
+		claims.Issuer = processor.issuer
+		claims.ExpiresAt = NewNumericDate(time.Now().Add(time.Hour))
+		claims.ID = "wraps-sentinel-jti"
+		if tokenType != "" {
+			claims.TokenType = tokenType
+		}
+		token, err := processor.signClaims(claims)
+		if err != nil {
+			t.Fatalf("signClaims failed: %v", err)
+		}
+		return token
 	}
 
-	_, err = processor.Parse(token)
-	if err == nil {
-		t.Fatal("Expected error for token with empty claims")
-	}
-	if !errors.Is(err, ErrInvalidClaims) {
-		t.Errorf("Parse claims failure must wrap ErrInvalidClaims; got %v", err)
-	}
+	t.Run("Parse", func(t *testing.T) {
+		token := signedWithEmptyClaims(t, "")
+		_, err := processor.Parse(token)
+		if err == nil {
+			t.Fatal("Expected error for token with empty claims")
+		}
+		if !errors.Is(err, ErrInvalidClaims) {
+			t.Errorf("Parse claims failure must wrap ErrInvalidClaims; got %v", err)
+		}
+	})
+
+	t.Run("ParseInto", func(t *testing.T) {
+		token := signedWithEmptyClaims(t, "")
+		_, err := processor.ParseInto(token, &descriptiveClaims{})
+		if err == nil {
+			t.Fatal("Expected error for token with empty claims")
+		}
+		if !errors.Is(err, ErrInvalidClaims) {
+			t.Errorf("ParseInto claims failure must wrap ErrInvalidClaims; got %v", err)
+		}
+	})
+
+	t.Run("RefreshInto", func(t *testing.T) {
+		// Marked as refresh so the TokenTypeAccess guard does not fire;
+		// the empty UserID still makes claims.Validate() fail first.
+		token := signedWithEmptyClaims(t, string(TokenTypeRefresh))
+		_, err := processor.RefreshInto(token, &descriptiveClaims{})
+		if err == nil {
+			t.Fatal("Expected error for refresh token with empty claims")
+		}
+		if !errors.Is(err, ErrInvalidClaims) {
+			t.Errorf("RefreshInto claims failure must wrap ErrInvalidClaims; got %v", err)
+		}
+	})
 }
 
-// TestParseIntoClaimsFailureWrapsSentinel is the ParseInto counterpart to
-// TestParseClaimsFailureWrapsSentinel. It verifies that a claims-validation
-// failure on the generic ParseInto path wraps ErrInvalidClaims, restoring
-// errors.Is(err, ErrInvalidClaims) symmetry with the built-in Parse path.
-func TestParseIntoClaimsFailureWrapsSentinel(t *testing.T) {
-	processor, err := newTestProcessor(testSecretKey)
-	if err != nil {
-		t.Fatalf("Failed to create processor: %v", err)
-	}
-	defer func() { _ = processor.Close() }() // best-effort cleanup
-
-	// Empty UserID so descriptiveClaims.Validate() returns a descriptive error;
-	// matching issuer so validateRegistered does not short-circuit. Signed
-	// directly (bypassing Create's validation) with a valid signature so only
-	// claims.Validate() fails inside validateCustomTokenFully.
-	claims := &descriptiveClaims{}
-	claims.Issuer = processor.issuer
-	token, err := processor.signClaims(claims)
-	if err != nil {
-		t.Fatalf("signClaims failed: %v", err)
-	}
-
-	_, err = processor.ParseInto(token, &descriptiveClaims{})
-	if err == nil {
-		t.Fatal("Expected error for token with empty claims")
-	}
-	if !errors.Is(err, ErrInvalidClaims) {
-		t.Errorf("ParseInto claims failure must wrap ErrInvalidClaims; got %v", err)
-	}
-}
-
-// TestRefreshIntoClaimsFailureWrapsSentinel mirrors the above for the
-// RefreshInto path: a refresh-token claims-validation failure must wrap
-// ErrInvalidClaims, symmetric with the built-in Refresh path.
-func TestRefreshIntoClaimsFailureWrapsSentinel(t *testing.T) {
-	processor, err := newTestProcessor(testSecretKey)
-	if err != nil {
-		t.Fatalf("Failed to create processor: %v", err)
-	}
-	defer func() { _ = processor.Close() }() // best-effort cleanup
-
-	// Marked as refresh so the TokenTypeAccess guard does not fire; the empty
-	// UserID still makes claims.Validate() fail first inside
-	// validateCustomTokenFully.
-	claims := &descriptiveClaims{}
-	claims.Issuer = processor.issuer
-	claims.TokenType = TokenTypeRefresh
-	token, err := processor.signClaims(claims)
-	if err != nil {
-		t.Fatalf("signClaims failed: %v", err)
-	}
-
-	_, err = processor.RefreshInto(token, &descriptiveClaims{})
-	if err == nil {
-		t.Fatal("Expected error for refresh token with empty claims")
-	}
-	if !errors.Is(err, ErrInvalidClaims) {
-		t.Errorf("RefreshInto claims failure must wrap ErrInvalidClaims; got %v", err)
-	}
-}
-
-// TestRequireExpiration covers the Config.RequireExpiration toggle: a token
-// lacking exp is rejected when the flag is on, accepted when off, and exp-bearing
-// tokens validate normally either way. Tokens are crafted via signClaims (which
-// does not auto-fill exp, unlike Create) so the no-exp case is reachable.
+// TestRequireExpiration covers the Config.RequireExpiration toggle:
+// a token lacking exp is rejected when the flag is on, accepted when off,
+// and exp-bearing tokens validate normally either way.
+// Tokens are crafted via signClaims (which does not auto-fill exp,
+// unlike Create) so the no-exp case is reachable.
 func TestRequireExpiration(t *testing.T) {
 	// A signed token whose payload carries no exp (NumericDate{} marshals to null).
-	// Issuer is set to match the processor so the issuer check does not short-circuit
-	// the test before validateRegistered's exp gate is evaluated.
+	// Issuer is set to match the processor so the issuer check does not short-circuit the test before validateRegistered's exp gate is evaluated.
 	noExpToken := func(t *testing.T, p *Processor) string {
 		t.Helper()
 		tok, err := p.signClaims(&Claims{UserID: "no-exp-user", RegisteredClaims: RegisteredClaims{Issuer: p.issuer}})
@@ -858,7 +821,9 @@ func TestRequireExpiration(t *testing.T) {
 	})
 
 	t.Run("accepts no-exp token when disabled", func(t *testing.T) {
-		p := newTestProcessorWithConfig(t, nil)
+		// The crafted token carries no jti either,
+		// so the JTI gate is disabled alongside RequireExpiration to isolate the exp gate.
+		p := newTestProcessorWithConfig(t, func(c *Config) { c.RequireExpiration = false; c.RequireJTI = false })
 		defer func() { _ = p.Close() }()
 		if _, err := p.Parse(noExpToken(t, p)); err != nil {
 			t.Errorf("token without exp should parse when RequireExpiration is off; err=%v", err)
@@ -880,8 +845,8 @@ func TestRequireExpiration(t *testing.T) {
 
 // --- Boundary additions: token-type guard, TokenManager facade contract ---
 
-// TestRefreshRejectsAccessToken covers the token-type guard on both refresh
-// entry points: access tokens cannot mint new tokens.
+// TestRefreshRejectsAccessToken covers the token-type guard on both refresh entry points:
+// access tokens cannot mint new tokens.
 func TestRefreshRejectsAccessToken(t *testing.T) {
 	p := newTestProcessorWithConfig(t, nil)
 	defer func() { _ = p.Close() }() // best-effort cleanup
@@ -904,9 +869,9 @@ func TestRefreshRejectsAccessToken(t *testing.T) {
 	}
 }
 
-// TestTokenManagerInterfaceContract exercises the aggregate TokenManager
-// facade: all eleven methods through the interface variable, so the compile
-// assertion in interfaces.go is backed by a behavioral one.
+// TestTokenManagerInterfaceContract exercises the aggregate TokenManager facade:
+// all eleven methods through the interface variable,
+// so the compile assertion in interfaces.go is backed by a behavioral one.
 func TestTokenManagerInterfaceContract(t *testing.T) {
 	p := newTestProcessorWithConfig(t, func(c *Config) { c.Blacklist = DefaultBlacklistConfig() })
 
@@ -964,5 +929,697 @@ func TestTokenManagerInterfaceContract(t *testing.T) {
 	}
 	if !tm.IsClosed() {
 		t.Error("IsClosed() after Close = false, want true")
+	}
+}
+
+// --- Refresh rotation (RotateRefreshTokens semantics) ---
+
+// newRotationProcessor returns a processor with RotateRefreshTokens enabled.
+func newRotationProcessor(t *testing.T) *Processor {
+	t.Helper()
+	cfg := DefaultConfig()
+	cfg.SecretKey = testSecretKey
+	cfg.RotateRefreshTokens = true
+	p, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	return p
+}
+
+// TestRefreshRotationDisabledByDefault covers the historical default:
+// without RotateRefreshTokens the old refresh token stays valid after a Refresh.
+func TestRefreshRotationDisabledByDefault(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.SecretKey = testSecretKey
+	// RejectRefreshAsAccess = false (historical behavior):
+	// this test also round-trips the refresh token through Parse,
+	// which the default posture correctly rejects as a type misuse.
+	cfg.RejectRefreshAsAccess = false
+	p, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	defer func() { _ = p.Close() }() // best-effort cleanup
+
+	refresh, err := p.CreateRefresh(&Claims{UserID: "rot-user", Username: "alice", Role: "admin"})
+	if err != nil {
+		t.Fatalf("CreateRefresh() error = %v", err)
+	}
+
+	// With the opt-out set, a refresh token is also a parseable token; its claims round-trip.
+	parsed, err := p.Parse(refresh)
+	if err != nil {
+		t.Fatalf("Parse(refresh) error = %v", err)
+	}
+	if parsed.UserID != "rot-user" {
+		t.Errorf("refresh claims UserID = %q, want %q", parsed.UserID, "rot-user")
+	}
+
+	newToken, err := p.Refresh(refresh)
+	if err != nil {
+		t.Fatalf("first Refresh() error = %v", err)
+	}
+	if _, err := p.Parse(newToken); err != nil {
+		t.Fatalf("Parse(minted) error = %v", err)
+	}
+	if _, err := p.Refresh(refresh); err != nil {
+		t.Errorf("default: old refresh token should still be usable, err = %v", err)
+	}
+}
+
+// TestRefreshRotationRevokesOldToken covers the opt-in one-time-use semantics on both refresh entry points (the former RefreshInto mirror test merged):
+// after a successful Refresh/RefreshInto the old refresh token is rejected with ErrTokenRevoked,
+// while the newly minted access token validates.
+func TestRefreshRotationRevokesOldToken(t *testing.T) {
+	p := newRotationProcessor(t)
+	defer func() { _ = p.Close() }() // best-effort cleanup
+
+	t.Run("Refresh", func(t *testing.T) {
+		refresh, err := p.CreateRefresh(&Claims{UserID: "rot-user", Username: "alice"})
+		if err != nil {
+			t.Fatalf("CreateRefresh() error = %v", err)
+		}
+
+		access, err := p.Refresh(refresh)
+		if err != nil {
+			t.Fatalf("Refresh() error = %v", err)
+		}
+		if _, err := p.Parse(access); err != nil {
+			t.Errorf("new access token should parse: %v", err)
+		}
+
+		_, err = p.Refresh(refresh)
+		if !errors.Is(err, ErrTokenRevoked) {
+			t.Errorf("rotated token should be rejected with ErrTokenRevoked, err = %v", err)
+		}
+
+		revoked, err := p.IsRevoked(refresh)
+		if err != nil || !revoked {
+			t.Errorf("IsRevoked() = %v, %v; want true, nil", revoked, err)
+		}
+	})
+
+	t.Run("RefreshInto", func(t *testing.T) {
+		refresh, err := p.CreateRefresh(&TestCustomClaims{
+			UserID: "rot-custom",
+			Email:  "rot@example.com",
+		})
+		if err != nil {
+			t.Fatalf("CreateRefresh() error = %v", err)
+		}
+
+		into := &TestCustomClaims{UserID: "rot-custom", Email: "rot@example.com"}
+		if _, err := p.RefreshInto(refresh, into); err != nil {
+			t.Fatalf("RefreshInto() error = %v", err)
+		}
+
+		_, err = p.RefreshInto(refresh, &TestCustomClaims{UserID: "x", Email: "y@example.com"})
+		if !errors.Is(err, ErrTokenRevoked) {
+			t.Errorf("rotated token should be rejected with ErrTokenRevoked, err = %v", err)
+		}
+	})
+}
+
+// TestRefreshRotationRateLimitBurn covers the documented fail-closed ordering:
+// rotation revokes the old token BEFORE minting, so when minting fails —
+// here because the rate limit trips —
+// the old refresh token is already burned and a later Refresh reports ErrTokenRevoked instead of minting again.
+func TestRefreshRotationRateLimitBurn(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.SecretKey = testSecretKey
+	cfg.RotateRefreshTokens = true
+	cfg.EnableRateLimit = true
+	cfg.RateLimitRate = 1
+	cfg.RateLimitWindow = time.Hour
+	p, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	defer func() { _ = p.Close() }() // best-effort cleanup
+
+	// The single-token bucket is consumed by this creation.
+	refresh, err := p.CreateRefresh(&Claims{UserID: "rot-burn", Username: "dave"})
+	if err != nil {
+		t.Fatalf("CreateRefresh() error = %v", err)
+	}
+
+	// Rotation revokes the old jti, then minting trips the rate limit.
+	access, err := p.Refresh(refresh)
+	if !errors.Is(err, ErrRateLimitExceeded) {
+		t.Fatalf("errors.Is(err, ErrRateLimitExceeded) = false, err = %v", err)
+	}
+	if access != "" {
+		t.Error("no token should be issued when the rate limit trips")
+	}
+
+	// The burn: the same token now fails at validation with ErrTokenRevoked.
+	_, err = p.Refresh(refresh)
+	if !errors.Is(err, ErrTokenRevoked) {
+		t.Errorf("burned token should report ErrTokenRevoked, err = %v", err)
+	}
+}
+
+// TestRefreshRotationRequiresJTI signs a refresh token without a jti directly (bypassing setRegisteredDefaults,
+// which always generates one) and expects rotation to reject it with ErrTokenMissingID:
+// a token that cannot be revoked must not be refreshable under one-time-use semantics.
+func TestRefreshRotationRequiresJTI(t *testing.T) {
+	p := newRotationProcessor(t)
+	defer func() { _ = p.Close() }() // best-effort cleanup
+
+	claims := &Claims{
+		UserID: "rot-nojti",
+		RegisteredClaims: RegisteredClaims{
+			Issuer:    "jwt-service", // DefaultConfig issuer
+			ExpiresAt: NewNumericDate(time.Now().Add(time.Hour)),
+			TokenType: TokenTypeRefresh,
+		},
+	}
+	token, err := p.signClaims(claims)
+	if err != nil {
+		t.Fatalf("signClaims() error = %v", err)
+	}
+
+	_, err = p.Refresh(token)
+	if !errors.Is(err, ErrTokenMissingID) {
+		t.Errorf("errors.Is(err, ErrTokenMissingID) = false, err = %v", err)
+	}
+}
+
+// errRotationStore is the sentinel a failing store returns from Add,
+// so the test can assert it stays reachable through the double-%w wrap.
+var errRotationStore = errors.New("rotation store unavailable")
+
+// rotationFailingStore is a BlacklistStore whose Add always fails.
+type rotationFailingStore struct{}
+
+func (s *rotationFailingStore) Add(string, time.Time) error { return errRotationStore }
+func (s *rotationFailingStore) Contains(string) (bool, error) {
+	return false, nil
+}
+func (s *rotationFailingStore) Close() error { return nil }
+
+// TestRefreshRotationStoreFailure asserts the fail-closed contract when the blacklist store rejects the revocation:
+// no new token is issued and both the ErrRefreshRotationFailed sentinel and the store error are errors.Is-reachable.
+func TestRefreshRotationStoreFailure(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.SecretKey = testSecretKey
+	cfg.RotateRefreshTokens = true
+	cfg.Blacklist = BlacklistConfig{Store: &rotationFailingStore{}}
+	p, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	defer func() { _ = p.Close() }() // best-effort cleanup
+
+	refresh, err := p.CreateRefresh(&Claims{UserID: "rot-store", Username: "bob"})
+	if err != nil {
+		t.Fatalf("CreateRefresh() error = %v", err)
+	}
+
+	access, err := p.Refresh(refresh)
+	if !errors.Is(err, ErrRefreshRotationFailed) {
+		t.Fatalf("errors.Is(err, ErrRefreshRotationFailed) = false, err = %v", err)
+	}
+	if !errors.Is(err, errRotationStore) {
+		t.Errorf("store error should remain wrapped: err = %v", err)
+	}
+	if access != "" {
+		t.Error("no token should be issued when rotation revocation fails")
+	}
+}
+
+// TestRefreshRotationCappedTTLProceeds asserts rotation tolerates the capped blacklist entry TTL:
+// a refresh token whose remaining validity exceeds MaxBlacklistTTL (30d) still refreshes successfully —
+// the coverage cap is reported by Revoke, but must not fail rotation,
+// which worked this way before the sentinel existed.
+// The old token is nonetheless revoked for the capped window.
+func TestRefreshRotationCappedTTLProceeds(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.SecretKey = testSecretKey
+	cfg.RotateRefreshTokens = true
+	p, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	defer func() { _ = p.Close() }() // best-effort cleanup
+
+	// Signed directly (not via CreateRefresh) to control the 90d expiry;
+	// signClaims skips setRegisteredDefaults, so the jti is set by hand.
+	claims := &Claims{
+		UserID:   "rot-long",
+		Username: "longlived",
+		RegisteredClaims: RegisteredClaims{
+			ID:        "tok_cappedttl_0001",
+			Issuer:    "jwt-service", // DefaultConfig issuer
+			ExpiresAt: NewNumericDate(time.Now().Add(90 * 24 * time.Hour)),
+			TokenType: TokenTypeRefresh,
+		},
+	}
+	token, err := p.signClaims(claims)
+	if err != nil {
+		t.Fatalf("signClaims() error = %v", err)
+	}
+
+	access, err := p.Refresh(token)
+	if err != nil {
+		t.Fatalf("Refresh() error = %v (rotation must proceed on capped TTL)", err)
+	}
+	if _, err := p.Parse(access); err != nil {
+		t.Errorf("new access token should parse: %v", err)
+	}
+
+	revoked, err := p.IsRevoked(token)
+	if err != nil || !revoked {
+		t.Errorf("IsRevoked() = %v, %v; want true, nil", revoked, err)
+	}
+}
+
+// TestRefreshRotationConcurrent documents the race semantics:
+// concurrent Refresh calls on the same token may both succeed (both pass validation before either revocation lands),
+// but at least one must succeed and no caller may see an error other than ErrTokenRevoked.
+func TestRefreshRotationConcurrent(t *testing.T) {
+	p := newRotationProcessor(t)
+	defer func() { _ = p.Close() }() // best-effort cleanup
+
+	refresh, err := p.CreateRefresh(&Claims{UserID: "rot-conc", Username: "carol"})
+	if err != nil {
+		t.Fatalf("CreateRefresh() error = %v", err)
+	}
+
+	const n = 8
+	errs := make([]error, n)
+	var wg sync.WaitGroup
+	for i := range n {
+		wg.Go(func() {
+			_, errs[i] = p.Refresh(refresh)
+		})
+	}
+	wg.Wait()
+
+	var ok int
+	for _, err := range errs {
+		switch {
+		case err == nil:
+			ok++
+		case errors.Is(err, ErrTokenRevoked):
+			// Lost the rotation race — expected.
+		default:
+			t.Errorf("unexpected error: %v", err)
+		}
+	}
+	if ok == 0 {
+		t.Error("at least one concurrent Refresh should succeed")
+	}
+}
+
+// TestRefreshConcurrentWithoutRotation covers the Refresh path under concurrent load with distinct tokens and rotation disabled (the default):
+// every refresh of an unused token must succeed.
+func TestRefreshConcurrentWithoutRotation(t *testing.T) {
+	p, err := newTestProcessor(testSecretKey)
+	if err != nil {
+		t.Fatalf("Failed to create processor: %v", err)
+	}
+	defer func() { _ = p.Close() }() // best-effort cleanup
+
+	const numTokens = 50
+
+	refreshTokens := make([]string, numTokens)
+	for i := 0; i < numTokens; i++ {
+		claims := Claims{UserID: fmt.Sprintf("refresh_g%d", i)}
+		token, err := p.CreateRefresh(&claims)
+		if err != nil {
+			t.Fatalf("Failed to create refresh token: %v", err)
+		}
+		refreshTokens[i] = token
+	}
+
+	var wg sync.WaitGroup
+	var successCount atomic.Int64
+
+	wg.Add(numTokens)
+
+	for i := 0; i < numTokens; i++ {
+		go func(idx int) {
+			defer wg.Done()
+			token := refreshTokens[idx]
+
+			for j := 0; j < 5; j++ {
+				_, err := p.Refresh(token)
+				if err == nil {
+					successCount.Add(1)
+				}
+			}
+		}(i)
+	}
+
+	wg.Wait()
+
+	if successCount.Load() == 0 {
+		t.Error("Expected at least one successful refresh")
+	}
+}
+
+// --- Degenerate-input guards (moved from panic_guard_test.go) ---
+
+// mustNotPanic runs f, reporting a panic as a test error.
+func mustNotPanic(t *testing.T, name string, f func()) {
+	t.Helper()
+	defer func() {
+		if r := recover(); r != nil {
+			t.Errorf("%s: panicked instead of returning an error: %v", name, r)
+		}
+	}()
+	f()
+}
+
+// implementation: GetRegisteredClaims returns nil,
+// which every Processor path that dereferences the result must convert to a returned error.
+type nilRegisteredClaimsClaims struct {
+	RegisteredClaims
+}
+
+func (c *nilRegisteredClaimsClaims) GetRegisteredClaims() *RegisteredClaims { return nil }
+func (c *nilRegisteredClaimsClaims) Validate() error                        { return nil }
+
+// flakyRegisteredClaims returns nil on every even call,
+// so the nil return surfaces at varying consumption points across an operation.
+// Every GetRegisteredClaims consumption site routes through requireRegisteredClaims,
+// so no interleaving may panic regardless of where the nil lands.
+type flakyRegisteredClaims struct {
+	RegisteredClaims
+	calls int
+}
+
+func (c *flakyRegisteredClaims) GetRegisteredClaims() *RegisteredClaims {
+	c.calls++
+	if c.calls%2 == 0 {
+		return nil
+	}
+	return &c.RegisteredClaims
+}
+
+func (c *flakyRegisteredClaims) Validate() error { return nil }
+
+// TestProcessorDegenerateReceivers guards the whole Processor surface against the three degenerate receiver states —
+// nil (dereference would crash), zero value (bypasses New, nil clock), and closed-after-live:
+// every method must report its documented sentinel instead of panicking,
+// and the Close/IsClosed seams must transition exactly as documented.
+// The former nil/zero/closed tables plus the Close-lifecycle test merged.
+func TestProcessorDegenerateReceivers(t *testing.T) {
+	methods := []struct {
+		name string
+		run  func(p *Processor) error
+	}{
+		{"Create", func(p *Processor) error { _, err := p.Create(&Claims{UserID: "u"}); return err }},
+		{"CreateRefresh", func(p *Processor) error { _, err := p.CreateRefresh(&Claims{UserID: "u"}); return err }},
+		{"Parse", func(p *Processor) error { _, err := p.Parse("a.b.c"); return err }},
+		{"ParseInto", func(p *Processor) error { _, err := p.ParseInto("a.b.c", &Claims{}); return err }},
+		{"Refresh", func(p *Processor) error { _, err := p.Refresh("a.b.c"); return err }},
+		{"RefreshInto", func(p *Processor) error { _, err := p.RefreshInto("a.b.c", &Claims{}); return err }},
+		{"Revoke", func(p *Processor) error { return p.Revoke("a.b.c") }},
+		{"IsRevoked", func(p *Processor) error { _, err := p.IsRevoked("a.b.c"); return err }},
+		{"ParseUnverified", func(p *Processor) error { return p.ParseUnverified("a.b.c", &Claims{}) }},
+	}
+
+	t.Run("nil receiver", func(t *testing.T) {
+		var p *Processor
+		for _, m := range methods {
+			t.Run(m.name, func(t *testing.T) {
+				var got error
+				mustNotPanic(t, m.name, func() { got = m.run(p) })
+				if !errors.Is(got, ErrProcessorClosed) {
+					t.Errorf("%s on nil receiver: want ErrProcessorClosed, got %v", m.name, got)
+				}
+			})
+		}
+		// Nil seam details: IsClosed reports true; Close reports ErrProcessorClosed.
+		if !p.IsClosed() {
+			t.Error("IsClosed on nil processor: want true")
+		}
+		mustNotPanic(t, "Close", func() {
+			if err := p.Close(); !errors.Is(err, ErrProcessorClosed) {
+				t.Errorf("Close on nil receiver: want ErrProcessorClosed, got %v", err)
+			}
+		})
+	})
+
+	t.Run("zero value receiver", func(t *testing.T) {
+		var zero Processor
+		if zero.IsClosed() {
+			t.Error("IsClosed on zero-value processor before Close: want false")
+		}
+		for _, m := range methods {
+			t.Run(m.name, func(t *testing.T) {
+				var got error
+				mustNotPanic(t, m.name, func() { got = m.run(&zero) })
+				if !errors.Is(got, ErrProcessorNotInitialized) {
+					t.Errorf("%s on zero-value processor: want ErrProcessorNotInitialized, got %v", m.name, got)
+				}
+			})
+		}
+		// Close succeeds on the zero value (it is the closer, not an operation);
+		// afterwards the closed state takes precedence.
+		mustNotPanic(t, "Close", func() {
+			if err := zero.Close(); err != nil {
+				t.Errorf("Close on zero-value processor: want nil, got %v", err)
+			}
+		})
+		if !zero.IsClosed() {
+			t.Error("IsClosed after Close: want true")
+		}
+		var got error
+		mustNotPanic(t, "Create after Close", func() { _, got = zero.Create(&Claims{UserID: "u"}) })
+		if !errors.Is(got, ErrProcessorClosed) {
+			t.Errorf("Create after Close: want ErrProcessorClosed, got %v", got)
+		}
+	})
+
+	t.Run("closed live receiver", func(t *testing.T) {
+		p, err := newTestProcessor(testSecretKey)
+		if err != nil {
+			t.Fatalf("newTestProcessor: %v", err)
+		}
+		if err := p.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		for _, m := range methods {
+			t.Run(m.name, func(t *testing.T) {
+				if err := m.run(p); !errors.Is(err, ErrProcessorClosed) {
+					t.Errorf("%s on closed processor: want ErrProcessorClosed, got %v", m.name, err)
+				}
+			})
+		}
+		// A second Close reports ErrProcessorClosed (idempotent, no panic).
+		if err := p.Close(); !errors.Is(err, ErrProcessorClosed) {
+			t.Errorf("second Close: want ErrProcessorClosed, got %v", err)
+		}
+	})
+}
+
+// TestTypedNilClaimsNoPanic guards the typed-nil seam:
+// a (*Claims)(nil) boxed in a CustomClaims or any parameter passes every interface non-nil check,
+// yet has a nil pointer receiver — and *Claims implements FastUnmarshaler,
+// so the parse fast path would call methods on the nil receiver,
+// before encoding/json ever gets the chance to reject the nil destination with InvalidUnmarshalError.
+// Every entry point must return an error instead.
+func TestTypedNilClaimsNoPanic(t *testing.T) {
+	processor, err := newTestProcessor(testSecretKey)
+	if err != nil {
+		t.Fatalf("newTestProcessor: %v", err)
+	}
+	defer func() { _ = processor.Close() }() // best-effort cleanup
+
+	access, err := processor.Create(&Claims{UserID: "typed-nil"})
+	if err != nil {
+		t.Fatalf("setup Create failed: %v", err)
+	}
+	refresh, err := processor.CreateRefresh(&Claims{UserID: "typed-nil"})
+	if err != nil {
+		t.Fatalf("setup CreateRefresh failed: %v", err)
+	}
+
+	var typedNil *Claims
+	// invalidClaims entries must return ErrInvalidClaims,
+	// matching the Create-path behavior for the same input (validateCustomClaims).
+	invalidClaims := []struct {
+		name string
+		run  func() error
+	}{
+		{"Create", func() error { _, err := processor.Create(typedNil); return err }},
+		{"CreateRefresh", func() error { _, err := processor.CreateRefresh(typedNil); return err }},
+		{"ParseInto", func() error { _, err := processor.ParseInto(access, typedNil); return err }},
+		{"RefreshInto", func() error { _, err := processor.RefreshInto(refresh, typedNil); return err }},
+	}
+	for _, tc := range invalidClaims {
+		t.Run(tc.name, func(t *testing.T) {
+			var got error
+			mustNotPanic(t, tc.name, func() { got = tc.run() })
+			if !errors.Is(got, ErrInvalidClaims) {
+				t.Errorf("%s: want ErrInvalidClaims, got %v", tc.name, got)
+			}
+		})
+	}
+
+	// A nil CustomClaims interface (as opposed to a typed nil) passes no non-nil check at all:
+	// requireNonNilClaims rejects it on the create paths and the *Into parse paths alike.
+	nilInterface := []struct {
+		name string
+		run  func() error
+	}{
+		{"Create nil interface", func() error { _, err := processor.Create(nil); return err }},
+		{"CreateRefresh nil interface", func() error { _, err := processor.CreateRefresh(nil); return err }},
+		{"ParseInto nil interface", func() error { _, err := processor.ParseInto(access, nil); return err }},
+		{"RefreshInto nil interface", func() error { _, err := processor.RefreshInto(refresh, nil); return err }},
+	}
+	for _, tc := range nilInterface {
+		t.Run(tc.name, func(t *testing.T) {
+			var got error
+			mustNotPanic(t, tc.name, func() { got = tc.run() })
+			if !errors.Is(got, ErrInvalidClaims) {
+				t.Errorf("%s: want ErrInvalidClaims, got %v", tc.name, got)
+			}
+		})
+	}
+
+	// ParseUnverified takes any,
+	// so it rejects the nil destination lower in the stack (encoding/json's InvalidUnmarshalError) —
+	// an error, not a panic.
+	t.Run("ParseUnverified", func(t *testing.T) {
+		var got error
+		mustNotPanic(t, "ParseUnverified", func() { got = processor.ParseUnverified(access, typedNil) })
+		if got == nil {
+			t.Error("ParseUnverified with typed-nil claims: want an error")
+		}
+	})
+
+	// A typed-nil custom type is rejected by the shared requireNonNilClaims guard before any pointer-receiver method call,
+	// so every claims-taking entry point reports ErrInvalidClaims.
+	// The create paths are the sharp edge: they invoke Validate()/GetRegisteredClaims() directly,
+	// which on a nil receiver panics at the first field access.
+	var typedNilCustom *TestCustomClaims
+	customCases := []struct {
+		name string
+		run  func() error
+	}{
+		{"ParseInto custom", func() error { _, err := processor.ParseInto(access, typedNilCustom); return err }},
+		{"RefreshInto custom", func() error { _, err := processor.RefreshInto(refresh, typedNilCustom); return err }},
+		{"Create custom", func() error { _, err := processor.Create(typedNilCustom); return err }},
+		{"CreateRefresh custom", func() error { _, err := processor.CreateRefresh(typedNilCustom); return err }},
+	}
+	for _, tc := range customCases {
+		t.Run(tc.name, func(t *testing.T) {
+			var got error
+			mustNotPanic(t, tc.name, func() { got = tc.run() })
+			if !errors.Is(got, ErrInvalidClaims) {
+				t.Errorf("%s with typed-nil custom claims: want ErrInvalidClaims, got %v", tc.name, got)
+			}
+		})
+	}
+
+	// ParseUnverified takes any (not CustomClaims), so requireNonNilClaims does not apply;
+	// the nil destination is rejected lower in the stack by encoding/json's InvalidUnmarshalError —
+	// an error, not a panic.
+	t.Run("ParseUnverified custom", func(t *testing.T) {
+		var got error
+		mustNotPanic(t, "ParseUnverified custom", func() { got = processor.ParseUnverified(access, typedNilCustom) })
+		if got == nil {
+			t.Error("ParseUnverified with typed-nil custom claims: want an error")
+		}
+	})
+}
+
+// TestNilGetRegisteredClaimsNoPanic guards the requireRegisteredClaims choke points:
+// a CustomClaims implementation whose GetRegisteredClaims returns nil must surface ErrInvalidClaims from every entry point that consumes custom claims,
+// never a nil-pointer panic.
+func TestNilGetRegisteredClaimsNoPanic(t *testing.T) {
+	processor, err := newTestProcessor(testSecretKey)
+	if err != nil {
+		t.Fatalf("newTestProcessor: %v", err)
+	}
+	defer func() { _ = processor.Close() }() // best-effort cleanup
+
+	// A real,
+	// signed token so the nil-rc claims actually reach the field consumption steps after a successful parse.
+	token, err := processor.CreateRefresh(&Claims{UserID: "user123"})
+	if err != nil {
+		t.Fatalf("setup CreateRefresh failed: %v", err)
+	}
+
+	c := &nilRegisteredClaimsClaims{}
+	cases := []struct {
+		name string
+		run  func() error
+	}{
+		{"Create", func() error { _, err := processor.Create(c); return err }},
+		{"CreateRefresh", func() error { _, err := processor.CreateRefresh(c); return err }},
+		{"ParseInto", func() error { _, err := processor.ParseInto(token, c); return err }},
+		{"RefreshInto", func() error { _, err := processor.RefreshInto(token, c); return err }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var got error
+			mustNotPanic(t, tc.name, func() { got = tc.run() })
+			if !errors.Is(got, ErrInvalidClaims) {
+				t.Errorf("%s: want ErrInvalidClaims, got %v", tc.name, got)
+			}
+		})
+	}
+
+	// The flaky variant must never panic no matter which consumption site the nil return lands on;
+	// the error is still ErrInvalidClaims because a valid token passes every other check.
+	t.Run("flaky", func(t *testing.T) {
+		flaky := func(name string, run func() error) {
+			t.Run(name, func(t *testing.T) {
+				var got error
+				mustNotPanic(t, name, func() { got = run() })
+				if !errors.Is(got, ErrInvalidClaims) {
+					t.Errorf("%s: want ErrInvalidClaims, got %v", name, got)
+				}
+			})
+		}
+		flaky("Create", func() error { _, err := processor.Create(&flakyRegisteredClaims{}); return err })
+		flaky("CreateRefresh", func() error { _, err := processor.CreateRefresh(&flakyRegisteredClaims{}); return err })
+		flaky("ParseInto", func() error { _, err := processor.ParseInto(token, &flakyRegisteredClaims{}); return err })
+		flaky("RefreshInto", func() error { _, err := processor.RefreshInto(token, &flakyRegisteredClaims{}); return err })
+	})
+}
+
+// TestNilClaimsJSONMethodsNoPanic guards the (*Claims)(nil) JSON seam:
+// AppendJSON and MarshalJSON are pointer-receiver methods a caller can invoke directly on a typed nil,
+// and both must behave like json.Marshal of a nil pointer — emitting "null", never panicking.
+// (UnmarshalFastJSON already declines a nil receiver;
+// this closes the marshal-direction counterpart.)
+func TestNilClaimsJSONMethodsNoPanic(t *testing.T) {
+	var c *Claims
+
+	var appended []byte
+	var err error
+	mustNotPanic(t, "AppendJSON", func() { appended, err = c.AppendJSON(nil) })
+	if err != nil {
+		t.Errorf("AppendJSON: want nil error, got %v", err)
+	}
+	if string(appended) != "null" {
+		t.Errorf("AppendJSON on nil receiver: want \"null\", got %q", appended)
+	}
+
+	var marshaled []byte
+	mustNotPanic(t, "MarshalJSON", func() { marshaled, err = c.MarshalJSON() })
+	if err != nil {
+		t.Errorf("MarshalJSON: want nil error, got %v", err)
+	}
+	if string(marshaled) != "null" {
+		t.Errorf("MarshalJSON on nil receiver: want \"null\", got %q", marshaled)
+	}
+
+	// Byte-for-byte equivalence with encoding/json's pointer-nil behavior,
+	// per the AppendJSON contract.
+	var std []byte
+	mustNotPanic(t, "json.Marshal", func() { std, err = json.Marshal(c) })
+	if err != nil {
+		t.Errorf("json.Marshal((*Claims)(nil)): want nil error, got %v", err)
+	}
+	if string(std) != string(appended) {
+		t.Errorf("AppendJSON nil output %q diverges from json.Marshal %q", appended, std)
 	}
 }

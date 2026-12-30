@@ -46,7 +46,8 @@ go func() {
 | Component | Thread-Safe | Notes |
 |-----------|-------------|-------|
 | `Processor` | ✅ Yes | All methods are concurrent-safe |
-| `Claims` | ⚠️ Caution | Not safe for concurrent writes, nor for reads racing a write |
+| Built-in `*Claims` | ✅ Yes | Create/CreateRefresh sign a pooled copy — one shared value may be passed to concurrent calls |
+| Custom claims types | ⚠️ Caution | Signing briefly rewrites the embedded `RegisteredClaims` in place — never share one struct across goroutines, even read-only (see Pitfall 2) |
 | `Config` | ❌ No | Configure before creating Processor |
 | `BlacklistStore` | ✅ Yes | Built-in implementations are thread-safe |
 | `RateLimiter` | ✅ Yes | Built-in implementation is thread-safe |
@@ -73,6 +74,7 @@ type Processor struct {
     issuer                string         // Immutable after New()
     audience              string         // Immutable after New()
     requireExpiration     bool           // Immutable after New()
+    requireJTI            bool           // Immutable after New()
     rejectRefreshAsAccess bool           // Immutable after New()
     rejectTypMismatch     bool           // Immutable after New()
     rotateRefreshTokens   bool           // Immutable after New()
@@ -429,6 +431,13 @@ for i := 0; i < 10; i++ {
 }
 ```
 
+The distinction above covers the built-in `*Claims`, whose signing path
+works on a pooled copy. Custom claims types (anything not `*Claims`) are
+stricter: signing temporarily rewrites their embedded `RegisteredClaims`
+and restores it afterwards, so concurrent `Create` calls sharing one
+custom-claims struct race even when every goroutine only reads its own
+fields — give each goroutine its own value.
+
 ### Pitfall 3: Using Closed Processor
 
 ```go
@@ -465,6 +474,28 @@ func main() {
     defer processor.Close() // Always close
 }
 ```
+
+### Pitfall 5: Sharing a Store or Limiter Across Processors
+
+`Processor.Close` closes an injected `BlacklistStore` and an injected
+`RateLimiter` — including ones another live processor still uses:
+
+```go
+// BAD
+store := NewRedisStore(...)
+cfg1.Blacklist.Store = store
+cfg2.Blacklist.Store = store // Both processors reference the same store
+processor1.Close()           // Closes the shared store!
+// processor2's revocation checks now fail
+
+// GOOD
+cfg1.Blacklist.Store = NewRedisStore(...)
+cfg2.Blacklist.Store = NewRedisStore(...) // One store per processor
+```
+
+If two processors must share one backend, give each its own `BlacklistStore`
+instance over that backend (or wrap it so `Close` becomes a no-op while
+other processors still need it), and keep their lifetimes independent.
 
 ---
 

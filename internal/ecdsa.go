@@ -44,11 +44,6 @@ func (e *ecdsaSigningMethod) Alg() string {
 	return e.Name
 }
 
-// Hash returns the digest the method signs and verifies with.
-func (e *ecdsaSigningMethod) Hash() crypto.Hash {
-	return e.HashFunc
-}
-
 // SignTo signs signingString and writes the fixed-width r||s base64url signature into dst.
 func (e *ecdsaSigningMethod) SignTo(dst []byte, signingString string, key any) (int, error) {
 	ecdsaKey, ok := key.(*ecdsa.PrivateKey)
@@ -128,9 +123,8 @@ func (e *ecdsaSigningMethod) Verify(signingString string, signature string, key 
 		return fmt.Errorf("ECDSA key cannot be nil")
 	}
 	if ecdsaKey.Curve == nil {
-		// Mirrors the SignTo guard: an empty key struct (nil curve) would
-		// panic in ecdsa.Verify once a correctly-sized signature passes the
-		// length check below.
+		// Mirrors the SignTo guard:
+		// an empty key struct (nil curve) would panic in ecdsa.Verify once a correctly-sized signature passes the length check below.
 		return fmt.Errorf("ECDSA key has nil curve")
 	}
 

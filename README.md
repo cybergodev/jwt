@@ -1,12 +1,13 @@
-# JWT Library - High-Performance Go JWT Solution
+# Go JWT Library
 
 [![Go Version](https://img.shields.io/badge/Go-1.26+-blue.svg)](https://golang.org)
+[![CI](https://github.com/cybergodev/jwt/actions/workflows/ci.yml/badge.svg)](https://github.com/cybergodev/jwt/actions/workflows/ci.yml)
 [![pkg.go.dev](https://pkg.go.dev/badge/github.com/cybergodev/jwt.svg)](https://pkg.go.dev/github.com/cybergodev/jwt)
 [![License](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
-[![Security](https://img.shields.io/badge/Security-Production%20Ready-green.svg)](docs/SECURITY.md)
-[![Thread Safe](https://img.shields.io/badge/thread%20safe-yes-brightgreen.svg)](https://github.com/cybergodev/jwt)
 
-A **production-ready Go JWT library** with a focus on security, performance, and ease of use. Provides a clean, struct-based configuration API with built-in token revocation and rate limiting.
+A Go JWT library built entirely on the standard library. HMAC, RSA, RSA-PSS,
+and ECDSA signing; built-in token revocation, rate limiting, and hardened
+validation defaults; struct-based configuration.
 
 **[中文文档](README_zh-CN.md)** | **[www.cybergo.dev/jwt](https://www.cybergo.dev/jwt)**
 
@@ -14,12 +15,12 @@ A **production-ready Go JWT library** with a focus on security, performance, and
 
 ## Key Features
 
-- **Simple API** - Create, validate, and revoke tokens with minimal code
-- **Security Focused** - Input validation, rate limiting, token revocation, and secure key handling
-- **Performance Optimized** - Object pooling and efficient memory management
-- **Zero Dependencies** - Built entirely on Go standard library
-- **Production Ready** - Thread-safe operations, configurable blacklist, and comprehensive error handling
-- **Multiple Algorithms** - HMAC, RSA, RSA-PSS, and ECDSA signing methods supported
+- **Simple API** — create, validate, and revoke tokens with a few lines of code
+- **Input validation** — length limits, control-character filtering, injection-pattern detection, decode-side DoS caps
+- **Performance** — object pooling and single-pass claim encoding on the hot paths (see [PERFORMANCE.md](docs/PERFORMANCE.md))
+- **Zero dependencies** — built entirely on the Go standard library
+- **Thread-safe** — all `Processor` operations are goroutine-safe (see [CONCURRENCY.md](docs/CONCURRENCY.md))
+- **Multiple algorithms** — HMAC, RSA, RSA-PSS, and ECDSA signing methods
 
 ## Installation
 
@@ -110,18 +111,20 @@ func main() {
     cfg.AccessTokenTTL = 15 * time.Minute
     cfg.RefreshTokenTTL = 7 * 24 * time.Hour
     cfg.Issuer = "my-app"
-    cfg.SigningMethod = jwt.SigningMethodHS512
+    // HMAC key minimums: 32/48/64 bytes for HS256/HS384/HS512. The 44-byte
+    // sample key satisfies HS256; use a longer key for HS384/HS512.
+    cfg.SigningMethod = jwt.SigningMethodHS256
 
     // Optional: Enable rate limiting
     cfg.EnableRateLimit = true
     cfg.RateLimitRate = 100
     cfg.RateLimitWindow = time.Minute
 
-    // Optional: Configure blacklist
+    // Optional: Configure blacklist (shown at its defaults; the built-in
+    // store always runs auto-cleanup)
     cfg.Blacklist = jwt.BlacklistConfig{
-        MaxSize:           100000,
-        CleanupInterval:   5 * time.Minute,
-        EnableAutoCleanup: true,
+        MaxSize:         100000,
+        CleanupInterval: 5 * time.Minute,
     }
 
     processor, err := jwt.New(cfg)
@@ -337,19 +340,19 @@ cfg.AccessTokenTTL = 15 * time.Minute
 cfg.RefreshTokenTTL = 7 * 24 * time.Hour
 cfg.Issuer = "my-app"
 cfg.ExpectedAudience = "my-api"                              // Optional: reject tokens without matching aud
-cfg.RequireExpiration = true                                 // Optional: reject tokens missing exp (default false)
-cfg.RequireJTI = true                                        // Optional: reject tokens missing jti — without jti a token bypasses revocation (default false)
-cfg.RejectRefreshAsAccess = true                             // Optional: reject refresh tokens passed to Parse (default false)
-cfg.RejectTypMismatch = true                                 // Optional: reject tokens whose typ header is present but not "JWT" (default false)
+cfg.RequireExpiration = true                                 // Default true: reject tokens missing exp
+cfg.RequireJTI = true                                        // Default true: reject tokens missing jti — without jti a token bypasses revocation
+cfg.RejectRefreshAsAccess = true                             // Default true: reject refresh tokens passed to Parse
+cfg.RejectTypMismatch = true                                 // Default true: reject tokens whose typ header is present but not "JWT"
 cfg.RotateRefreshTokens = true                               // Optional: one-time-use refresh; revoke old token before minting (default false)
 cfg.ClockSkew = 30 * time.Second                             // Optional: leeway for exp/nbf vs clock drift (default 0)
 
 // === Blacklist settings (embedded in Config) ===
 cfg.Blacklist = jwt.BlacklistConfig{
-    MaxSize:           100000,        // Default: 100000
-    CleanupInterval:   5 * time.Minute,  // Default: 5 * time.Minute
-    EnableAutoCleanup: true,          // Default: true
-    Store:             nil,           // Optional: custom BlacklistStore implementation
+    MaxSize:          100000,           // Default: 100000
+    CleanupInterval:  5 * time.Minute,  // Default: 5 * time.Minute
+    OnActiveEviction: nil,              // Optional: built-in store only — invoked once per still-active revocation dropped at saturation (the fail-open moment); ignored when Store is set
+    Store:            nil,              // Optional: custom BlacklistStore implementation
 }
 
 // === Rate limiting ===
@@ -373,25 +376,34 @@ defer processor.Close()
 
 ### Production Security Checklist
 
-`DefaultConfig()` optimizes for backward compatibility, not hardening. Before
-deploying, review these opt-in flags:
+The four hardening flags default to **on** — every token this
+library mints carries `exp`, `jti`, `token_type`, and `typ:"JWT"`, so
+deployments that both issue and validate with this library are unaffected.
+The flags govern foreign tokens; review them when consuming tokens from other
+issuers, and set a flag to `false` to restore the historical acceptance
+behavior:
 
-| Setting | Default | Recommended | Why |
-|---------|---------|-------------|-----|
-| `RequireExpiration` | `false` | `true` | Tokens without `exp` never expire (RFC 8725 §3.1) |
-| `RequireJTI` | `false` | `true` (revocation-dependent apps) | Tokens without `jti` bypass every revocation check and cannot be revoked |
-| `RejectRefreshAsAccess` | `false` | `true` | A 7-day refresh token otherwise works as an access credential via `Parse` |
-| `RejectTypMismatch` | `false` | `true` (single-format apps) | Rejects tokens whose `typ` header is present but not `JWT` (RFC 8725 §3.11) — a present-but-non-string or empty typ counts as present; typ-less tokens stay accepted |
-| `EnableRateLimit` | `false` | `true` | Per-subject limiting keys on Subject → UserID → Username |
-| `EnableGlobalRateLimit` | `false` | `true` | Processor-wide backstop for subject rotation; also covers custom claims types that resolve no rate-limit key |
+| Setting | Default | Why it is on | Turn it off when |
+|---------|---------|--------------|------------------|
+| `RequireExpiration` | `true` | Tokens without `exp` never expire (RFC 8725 §3.1) | Consuming exp-less tokens from a legacy issuer |
+| `RequireJTI` | `true` | Tokens without `jti` bypass every revocation check and cannot be revoked | Consuming jti-less tokens when revocation is not used |
+| `RejectRefreshAsAccess` | `true` | A 7-day refresh token otherwise works as an access credential via `Parse` | Legacy flows that present refresh tokens to access endpoints |
+| `RejectTypMismatch` | `true` | Rejects tokens whose `typ` header is present but not `JWT` (RFC 8725 §3.11) — a present-but-non-string or empty typ counts as present; typ-less tokens stay accepted | Consuming RFC 9068-style tokens (`typ: "at+jwt"`) or other non-JWT typ conventions; note tokens minted by older releases carry the truncated `typ: "JW"` and need re-issuing under this default |
+
+Still opt-in (default `false`):
+
+| Setting | Recommended | Why |
+|---------|-------------|-----|
+| `EnableRateLimit` | `true` | Per-subject limiting keys on Subject → UserID → Username |
+| `EnableGlobalRateLimit` | `true` | Processor-wide backstop for subject rotation; also covers custom claims types that resolve no rate-limit key |
 
 ### Supported Signing Methods
 
 | Method | Type | Description |
 |--------|------|-------------|
-| `SigningMethodHS256` | HMAC | SHA-256 (default, recommended for HMAC) |
-| `SigningMethodHS384` | HMAC | SHA-384 |
-| `SigningMethodHS512` | HMAC | SHA-512 |
+| `SigningMethodHS256` | HMAC | SHA-256 (default; secret key ≥ 32 bytes) |
+| `SigningMethodHS384` | HMAC | SHA-384 (secret key ≥ 48 bytes) |
+| `SigningMethodHS512` | HMAC | SHA-512 (secret key ≥ 64 bytes) |
 | `SigningMethodRS256` | RSA | SHA-256 (2048+ bit key) |
 | `SigningMethodRS384` | RSA | SHA-384 |
 | `SigningMethodRS512` | RSA | SHA-512 |
@@ -501,6 +513,10 @@ func protectedHandler(processor *jwt.Processor) http.HandlerFunc {
     return func(w http.ResponseWriter, r *http.Request) {
         authHeader := r.Header.Get("Authorization")
         tokenString := strings.TrimPrefix(authHeader, "Bearer ")
+        if tokenString == authHeader {
+            http.Error(w, "Invalid authorization format", http.StatusUnauthorized)
+            return
+        }
 
         claims, err := processor.Parse(tokenString)
         if err != nil {
@@ -508,7 +524,7 @@ func protectedHandler(processor *jwt.Processor) http.HandlerFunc {
             return
         }
 
-        json.NewEncoder(w).Encode(map[string]interface{}{
+        json.NewEncoder(w).Encode(map[string]string{
             "message": "Access granted",
             "user":    claims.Username,
             "role":    claims.Role,
@@ -524,7 +540,7 @@ func protectedHandler(processor *jwt.Processor) http.HandlerFunc {
 - **Claims Validation**: String length limits, array size limits, control character filtering
 - **Pattern Detection**: Blocks suspicious patterns (XSS, SQL injection, path traversal)
 - **Size Limits**: Maximum 256 bytes per string field, 100 items per array (creation), 50 keys in Extra
-- **Parse Hardening**: Duplicate `alg` header keys rejected; claims arrays capped at 1000 elements at decode time; a failed `ParseInto`/`RefreshInto` resets the claims struct to zero so no unverified token data survives
+- **Parse Hardening**: Duplicate `alg` header keys rejected; claims arrays capped at 1000 elements and the Extra map capped at 1000 merged entries at decode time; a failed `ParseInto`/`RefreshInto` resets the claims struct to zero so no unverified token data survives
 
 ### Token Security
 - **Algorithm Verification**: Strict signing method validation (prevents algorithm confusion attacks)
@@ -552,9 +568,9 @@ if err != nil {
     case errors.Is(err, jwt.ErrTokenRevoked):
         // Token was revoked
     case errors.Is(err, jwt.ErrInvalidToken):
-        // Token is malformed or invalid signature
-    case errors.Is(err, jwt.ErrRateLimitExceeded):
-        // Rate limit exceeded
+        // Token is malformed or invalid signature (also wraps
+        // ErrAlgorithmMismatch / ErrCritHeaderUnsupported /
+        // ErrClaimsArrayTooLarge from the parse paths)
     case errors.Is(err, jwt.ErrTokenNotValidYet):
         // Token nbf claim is in the future
     case errors.Is(err, jwt.ErrTokenInvalidIssuer):
@@ -578,9 +594,10 @@ if err != nil {
 | Error | Description |
 |-------|-------------|
 | `ErrInvalidConfig` | Configuration validation failed |
-| `ErrInvalidSecretKey` | Secret key is too short or weak |
+| `ErrInvalidSecretKey` | Key is missing, too short, or too weak — also wrong key type, ECDSA curve mismatch, or both HMAC key sources set |
 | `ErrInvalidSigningMethod` | Unsupported signing method |
-| `ErrInvalidToken` | Token is malformed or signature invalid |
+| `ErrInvalidToken` | Token is malformed or signature invalid (parse-path wrapper: `ErrAlgorithmMismatch`, `ErrCritHeaderUnsupported`, and `ErrClaimsArrayTooLarge` are reachable under it via `errors.Is`) |
+| `ErrClaimsArrayTooLarge` | A decoded claims array or the `Extra` map exceeds the 1000-element decode cap (pre-verification DoS guard) |
 | `ErrEmptyToken` | Empty token string provided |
 | `ErrAlgorithmMismatch` | Token algorithm does not match configured method |
 | `ErrCritHeaderUnsupported` | Token header carries a `crit` parameter — never accepted; the library implements no critical extensions (RFC 7515 §4.1.11) |
@@ -589,14 +606,14 @@ if err != nil {
 | `ErrTokenNotValidYet` | Token nbf claim is in the future |
 | `ErrTokenInvalidIssuer` | Token issuer does not match |
 | `ErrTokenInvalidAudience` | Token audience does not match |
-| `ErrTokenMissingID` | Token missing jti claim — rotation requires it; validation rejects jti-less tokens while `RequireJTI` is set |
+| `ErrTokenMissingID` | Token missing jti claim — rotation requires it; validation rejects jti-less tokens while `RequireJTI` is set (default on) |
 | `ErrTokenTypeMismatch` | Refresh received a token of the wrong type |
 | `ErrRefreshRotationFailed` | Rotation enabled and revoking the old refresh token failed |
 | `ErrBlacklistTTLCapped` | Token blacklisted, but its remaining validity exceeds the entry TTL cap (30d) or it has no exp; the entry was written and the token becomes acceptable again once the entry expires |
-| `ErrExpirationRequired` | Token missing exp while `RequireExpiration` set |
-| `ErrTypHeaderMismatch` | Token `typ` header is present but not `JWT` while `RejectTypMismatch` set — non-string and empty typ count as present (typ-less tokens stay accepted) |
+| `ErrExpirationRequired` | Token missing exp while `RequireExpiration` set (default on) |
+| `ErrTypHeaderMismatch` | Token `typ` header is present but not `JWT` while `RejectTypMismatch` set (default on) — non-string and empty typ count as present (typ-less tokens stay accepted) |
 | `ErrInvalidClaims` | Claims validation failed |
-| `ErrRateLimitExceeded` | Rate limit exceeded |
+| `ErrRateLimitExceeded` | Rate limit exceeded (Create/CreateRefresh/Refresh only — Parse never returns it) |
 | `ErrBlacklistNotConfigured` | Blacklist operation without configuration |
 | `ErrProcessorClosed` | Processor has been closed |
 | `ErrProcessorNotInitialized` | Processor constructed as a zero value instead of via `New` |
@@ -628,9 +645,9 @@ processor, err := jwt.New(cfg)
 ```go
 // Full configuration — override what you need
 cfg := jwt.DefaultConfig()
-cfg.SecretKey = "Kx9#mP2$vL8@nQ5!wR7&tY3^uI6*oE4%aS1+dF0-gH9~"
+cfg.SecretKey = "Kx9#mP2$vL8@nQ5!wR7&tY3^uI6*oE4%aS1+dF0-gH9~" // 44 bytes: sized for HS256 (HS384/HS512 need 48/64)
 cfg.Issuer = "my-app"
-cfg.SigningMethod = jwt.SigningMethodHS512
+cfg.SigningMethod = jwt.SigningMethodHS256
 processor, err := jwt.New(cfg)
 ```
 
@@ -692,7 +709,7 @@ type RedisStore struct {
 }
 
 func (s *RedisStore) Add(tokenID string, expiresAt time.Time) error {
-    return s.client.Set(ctx, "blacklist:"+tokenID, "1", time.Until(expiresAt)).Err()
+    return s.client.Set(context.Background(), "blacklist:"+tokenID, "1", time.Until(expiresAt)).Err()
 }
 
 func (s *RedisStore) Contains(tokenID string) (bool, error) {
@@ -735,7 +752,7 @@ rl.Close()
 
 // Default blacklist config
 blCfg := jwt.DefaultBlacklistConfig()
-// MaxSize: 100000, CleanupInterval: 5 * time.Minute, EnableAutoCleanup: true
+// MaxSize: 100000, CleanupInterval: 5 * time.Minute
 ```
 
 ## Detailed Documentation
@@ -754,7 +771,3 @@ blCfg := jwt.DefaultBlacklistConfig()
 ## License
 
 MIT License - See [LICENSE](LICENSE) file for details.
-
----
-
-If this project helps you, please give it a Star!

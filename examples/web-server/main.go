@@ -2,8 +2,8 @@
 //
 // Demonstrates: authentication flow, middleware, RBAC, graceful shutdown.
 //
-// Run with: go run ./examples/web-server
-// (set JWT_PORT and JWT_SECRET_KEY to override the defaults)
+// Run with:
+// go run ./examples/web-server (set JWT_PORT and JWT_SECRET_KEY to override the defaults)
 package main
 
 import (
@@ -22,8 +22,7 @@ import (
 )
 
 // processor is the package-level JWT processor, initialized in main.
-// expiresInSeconds is derived from the access-token TTL and returned to
-// clients as "expires_in" so the value never drifts from the real TTL.
+// expiresInSeconds is derived from the access-token TTL and returned to clients as "expires_in" so the value never drifts from the real TTL.
 var (
 	processor        *jwt.Processor
 	expiresInSeconds int
@@ -85,8 +84,8 @@ func main() {
 	mux.HandleFunc("/profile", authMiddleware(profileHandler))
 	mux.HandleFunc("/admin", authMiddleware(requireRole("admin", adminHandler)))
 	mux.HandleFunc("/logout", authMiddleware(logoutHandler))
-	// /refresh authenticates with the refresh token in the body; it is not
-	// behind the access-token authMiddleware.
+	// /refresh authenticates with the refresh token in the body;
+	// it is not behind the access-token authMiddleware.
 	mux.HandleFunc("/refresh", refreshHandler)
 
 	// Create HTTP server
@@ -142,8 +141,7 @@ func main() {
 }
 
 // newJWTProcessor builds the processor from environment-driven configuration.
-// It returns the processor and the access-token TTL expressed in whole seconds
-// (for the "expires_in" response field).
+// It returns the processor and the access-token TTL expressed in whole seconds (for the "expires_in" response field).
 func newJWTProcessor() (*jwt.Processor, int, error) {
 	secretKey := os.Getenv("JWT_SECRET_KEY")
 	if secretKey == "" {
@@ -306,9 +304,8 @@ func refreshHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Exchange the refresh token for a new access token. For one-time-use
-	// refresh tokens, also revoke it after a successful Refresh (see
-	// examples/security for the rotation pattern).
+	// Exchange the refresh token for a new access token. For one-time-use refresh tokens,
+	// also revoke it after a successful Refresh (see examples/security for the rotation pattern).
 	newAccessToken, err := processor.Refresh(req.RefreshToken)
 	if err != nil {
 		sendError(w, http.StatusUnauthorized, "invalid_token", "Invalid or expired refresh token")
@@ -359,8 +356,8 @@ func authMiddleware(next http.HandlerFunc) http.HandlerFunc {
 			return
 		}
 
-		// Parse verifies the signature and registered claims; a nil error
-		// means the token is valid.
+		// Parse verifies the signature and registered claims;
+		// a nil error means the token is valid.
 		claims, err := processor.Parse(token)
 		if err != nil {
 			sendError(w, http.StatusUnauthorized, "invalid_token", "Invalid or expired token")

@@ -12,11 +12,10 @@ import (
 var tokenIDPattern = regexp.MustCompile(`^tok_[0-9a-f]{32}$`)
 
 // TestGenerateTokenIDFormatAndUniqueness pins GenerateTokenID's contract:
-// every ID matches the documented format, and 20k sequential IDs (buffered
-// across ~79 chunk refills) plus 20k concurrent IDs are all distinct — the
-// uniqueness property the blacklist key depends on. Run with -race, the
-// concurrent leg also exercises randomBytes' chunk reservation protocol
-// under the race detector.
+// every ID matches the documented format,
+// and 20k sequential IDs (buffered across ~79 chunk refills) plus 20k concurrent IDs are all distinct —
+// the uniqueness property the blacklist key depends on. Run with -race,
+// the concurrent leg also exercises randomBytes' chunk reservation protocol under the race detector.
 func TestGenerateTokenIDFormatAndUniqueness(t *testing.T) {
 	seen := make(map[string]struct{}, 40000)
 
@@ -63,8 +62,8 @@ func TestGenerateTokenIDFormatAndUniqueness(t *testing.T) {
 			mu.Lock()
 			for id := range local {
 				if _, dup := seen[id]; dup {
-					// Cross-worker duplicate within one process: a real
-					// collision would break blacklist keying.
+					// Cross-worker duplicate within one process:
+					// a real collision would break blacklist keying.
 					errs <- fmt.Errorf("cross-worker duplicate token ID %q", id)
 				}
 				seen[id] = struct{}{}
@@ -82,9 +81,8 @@ func TestGenerateTokenIDFormatAndUniqueness(t *testing.T) {
 	}
 }
 
-// TestRandomBytesDirectPath covers randomBytes' oversized-input branch that
-// bypasses the chunk buffer (guards against a future caller passing more
-// than half a chunk and silently looping).
+// TestRandomBytesDirectPath covers randomBytes' oversized-input branch that bypasses the chunk buffer,
+// guarding against a future caller passing more than half a chunk and silently looping.
 func TestRandomBytesDirectPath(t *testing.T) {
 	b, err := randomBytes(randChunkSize)
 	if err != nil {

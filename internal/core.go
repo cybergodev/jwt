@@ -34,13 +34,15 @@ var precomputedHeaders = map[string]string{
 	"ES512": "eyJhbGciOiJFUzUxMiIsInR5cCI6IkpXVCJ9",
 }
 
-// Method defines the interface for JWT signing algorithms: the operations
-// the token pipeline actually consumes. The hot paths sign via SignTo
-// (encoding directly into the caller's buffer); Sign is the convenience
-// primitive for direct use and tests, sizing its own buffer.
+// Method defines the interface for JWT signing algorithms:
+// the operations the token pipeline actually consumes.
+// The hot paths sign via SignTo (encoding directly into the caller's buffer);
+// Sign is the convenience primitive for direct use and tests, sizing its own buffer.
+// Alg returns the JOSE algorithm name for tests and diagnostics —
+// the production sign/verify pipeline resolves methods by name and never calls it.
 //
-// Concrete implementations additionally expose Hash() crypto.Hash; it is
-// intentionally not part of this contract because no pipeline path reads it.
+// Concrete implementations carry a HashFunc field (the digest they sign with);
+// callers that need the digest type read that field on the concrete struct rather than through the interface.
 type Method interface {
 	// Alg returns the algorithm identifier (e.g., "HS256", "RS256").
 	Alg() string
@@ -87,8 +89,7 @@ var signingBufPool = sync.Pool{
 }
 
 // encoderBuf pairs a pooled bytes.Buffer with a reusable json.Encoder.
-// Sharing the encoder across calls eliminates the json.NewEncoder heap
-// allocation (~80 bytes) per SignToken invocation.
+// Sharing the encoder across calls eliminates the json.NewEncoder heap allocation (~80 bytes) per SignToken invocation.
 type encoderBuf struct {
 	buf *bytes.Buffer
 	enc *json.Encoder
@@ -105,10 +106,9 @@ var encoderBufPool = sync.Pool{
 }
 
 // claimsBufPool pools the plain byte slices the JSONAppender path encodes into.
-// A raw slice (rather than encoderBuf's bytes.Buffer) lets AppendJSON write
-// straight into the pooled capacity: no Buffer.Write copy for any payload,
-// and payloads that outgrow the initial capacity allocate once (append growth)
-// instead of twice (append growth plus the buffer's own growth).
+// A raw slice (rather than encoderBuf's bytes.Buffer) lets AppendJSON write straight into the pooled capacity:
+// no Buffer.Write copy for any payload,
+// and payloads that outgrow the initial capacity allocate once (append growth) instead of twice (append growth plus the buffer's own growth).
 var claimsBufPool = sync.Pool{
 	New: func() any {
 		buf := make([]byte, 0, 512)
@@ -116,9 +116,8 @@ var claimsBufPool = sync.Pool{
 	},
 }
 
-// putClaimsBuf returns a claims buffer to the pool. Buffers grown past 4096
-// bytes are dropped so one large token cannot inflate every pooled slot
-// (mirrors signingJob.release's guard).
+// putClaimsBuf returns a claims buffer to the pool.
+// Buffers grown past 4096 bytes are dropped so one large token cannot inflate every pooled slot (mirrors signingJob.release's guard).
 func putClaimsBuf(bufPtr *[]byte) {
 	if cap(*bufPtr) <= 4096 {
 		*bufPtr = (*bufPtr)[:0]
@@ -126,32 +125,28 @@ func putClaimsBuf(bufPtr *[]byte) {
 	}
 }
 
-// putEncoderBuf returns an encoder buffer to the pool. Buffers grown past
-// 4096 bytes are dropped so one large token cannot inflate every pooled slot
-// until GC (mirrors putClaimsBuf; a bytes.Buffer retains its backing capacity
-// across Reset, so an unguarded Put would pin the largest seen payload in
-// every pooled entry).
+// putEncoderBuf returns an encoder buffer to the pool.
+// Buffers grown past 4096 bytes are dropped so one large token cannot inflate every pooled slot until GC (mirrors putClaimsBuf;
+// a bytes.Buffer retains its backing capacity across Reset,
+// so an unguarded Put would pin the largest seen payload in every pooled entry).
 func putEncoderBuf(eb *encoderBuf) {
 	if eb.buf.Cap() <= 4096 {
 		encoderBufPool.Put(eb)
 	}
 }
 
-// JSONAppender is implemented by claims types that can append their JSON
-// encoding directly to a byte slice (the built-in jwt.Claims does). Encoding
-// into the caller's buffer skips both encoding/json's reflection walk and
-// the marshal-then-copy pass its Encoder performs.
+// JSONAppender is implemented by claims types that can append their JSON encoding directly to a byte slice (the built-in jwt.Claims does).
+// Encoding into the caller's buffer skips both encoding/json's reflection walk and the marshal-then-copy pass its Encoder performs.
 type JSONAppender interface {
-	// AppendJSON appends the JSON encoding to dst and returns the extended
-	// slice. The appended bytes must be exactly what json.Marshal would
-	// produce for the claims value.
+	// AppendJSON appends the JSON encoding to dst and returns the extended slice.
+	// The appended bytes must be exactly what json.Marshal would produce for the claims value.
 	AppendJSON(dst []byte) ([]byte, error)
 }
 
 // signingJob holds the pooled state shared by the SignToken entry points.
 // Declared on the caller's stack so the shared prologue adds no allocation.
-// Exactly one of eb (json.Encoder path) and claimsPtr (JSONAppender path) is
-// set by beginSigning; release returns whichever it finds.
+// Exactly one of eb (json.Encoder path) and claimsPtr (JSONAppender path) is set by beginSigning;
+// release returns whichever it finds.
 type signingJob struct {
 	eb            *encoderBuf
 	claimsPtr     *[]byte
@@ -161,26 +156,25 @@ type signingJob struct {
 	sigOffset     int
 }
 
-// beginSigning is the prologue shared by SignToken and SignTokenHMAC: resolve
-// the precomputed header, marshal the claims into a pooled buffer (JSONAppender
-// claims encode directly into a pooled byte slice; everything else goes through
-// a pooled json.Encoder), and build the signing string and signature
-// destination in a pooled buffer via prepareSigning.
+// beginSigning is the prologue shared by SignToken and SignTokenHMAC:
+// resolve the precomputed header,
+// marshal the claims into a pooled buffer (JSONAppender claims encode directly into a pooled byte slice;
+// everything else goes through a pooled json.Encoder),
+// and build the signing string and signature destination in a pooled buffer via prepareSigning.
 //
-// On success the caller MUST call job.release() (usually deferred) — it owns
-// the pooled entries from that point. On failure every pooled entry has
-// already been returned and job is left zeroed.
+// On success the caller MUST call job.release() (usually deferred) —
+// it owns the pooled entries from that point.
+// On failure every pooled entry has already been returned and job is left zeroed.
 func beginSigning(alg string, claims any, sigReserve int, job *signingJob) error {
 	headerEncoded := precomputedHeaders[alg]
 	if headerEncoded == "" {
-		return fmt.Errorf("no precomputed header for algorithm: %s", alg)
+		return fmt.Errorf("no precomputed header for algorithm: %s", SanitizeEcho(alg, 64))
 	}
 
 	var claimsJSON []byte
 	if ja, ok := claims.(JSONAppender); ok {
-		// Fast path: claims append their JSON directly into the pooled
-		// slice's capacity — no reflection, no intermediate copy, no
-		// bytes.Buffer round-trip.
+		// Fast path: claims append their JSON directly into the pooled slice's capacity —
+		// no reflection, no intermediate copy, no bytes.Buffer round-trip.
 		bufPtr := claimsBufPool.Get().(*[]byte)
 		dst, err := ja.AppendJSON((*bufPtr)[:0])
 		if err != nil {
@@ -210,8 +204,8 @@ func beginSigning(alg string, claims any, sigReserve int, job *signingJob) error
 	return nil
 }
 
-// release returns the job's pooled entries. Buffers grown past 4096 bytes are
-// dropped instead of pooled so one large token cannot inflate every pooled slot.
+// release returns the job's pooled entries.
+// Buffers grown past 4096 bytes are dropped instead of pooled so one large token cannot inflate every pooled slot.
 func (job *signingJob) release() {
 	if job.eb != nil {
 		putEncoderBuf(job.eb)
@@ -224,18 +218,16 @@ func (job *signingJob) release() {
 	}
 }
 
-// token builds the final token string. SAFETY: signingString aliases
-// bufPtr's [0:signingStringLen) and sigDst is the region after the trailing
-// '.', so they never overlap; both stay valid until release returns bufPtr
-// to signingBufPool.
+// token builds the final token string. SAFETY:
+// signingString aliases bufPtr's [0:signingStringLen) and sigDst is the region after the trailing '.',
+// so they never overlap; both stay valid until release returns bufPtr to signingBufPool.
 func (job *signingJob) token(sigLen int) string {
 	return string((*job.bufPtr)[:job.sigOffset+sigLen])
 }
 
-// SignToken creates a signed JWT token string directly without allocating
-// a Core struct or header map. Uses precomputed headers for all built-in algorithms.
-// Encodes claims with a pooled JSON buffer and signs directly into the output buffer
-// to minimize allocations.
+// SignToken creates a signed JWT token string directly without allocating a Core struct or header map.
+// Uses precomputed headers for all built-in algorithms.
+// Encodes claims with a pooled JSON buffer and signs directly into the output buffer to minimize allocations.
 func SignToken(alg string, claims any, method Method, key any) (string, error) {
 	var job signingJob
 	if err := beginSigning(alg, claims, signatureReserve(key), &job); err != nil {
@@ -251,8 +243,8 @@ func SignToken(alg string, claims any, method Method, key any) (string, error) {
 }
 
 // SignTokenHMAC is a type-specialized variant of SignToken for HMAC algorithms.
-// It accepts the HMAC key as []byte directly, avoiding the interface boxing that
-// causes the key to escape to heap.
+// It accepts the HMAC key as []byte directly,
+// avoiding the interface boxing that causes the key to escape to heap.
 func SignTokenHMAC(alg string, claims any, method Method, key []byte) (string, error) {
 	var job signingJob
 	if err := beginSigning(alg, claims, defaultSigReserve, &job); err != nil {
@@ -272,26 +264,25 @@ func SignTokenHMAC(alg string, claims any, method Method, key []byte) (string, e
 	return job.token(sigLen), nil
 }
 
-// prepareSigning builds the "header.payload" signing string in bufPtr's pooled
-// capacity and prepares the signature destination, returning:
-//   - signingString: the header.payload portion, aliased to bufPtr's [0:signingStringLen)
-//     via unsafe.String (valid until the caller returns bufPtr to the pool);
-//   - sigDst: the slice (fullBuf[sigOffset:]) the caller passes verbatim to its
-//     type-specialized SignTo/SignToHMAC — must not be re-derived by the caller;
-//   - sigOffset: the byte offset where the signature begins, so the caller can
-//     slice the final token as (*bufPtr)[:sigOffset+sigLen].
+// prepareSigning builds the "header.payload" signing string in bufPtr's pooled capacity and prepares the signature destination,
+// returning:
+//   - signingString: the header.payload portion,
+//     aliased to bufPtr's [0:signingStringLen) via unsafe.String (valid until the caller returns bufPtr to the pool);
+//   - sigDst: the slice (fullBuf[sigOffset:]) the caller passes verbatim to its type-specialized SignTo/SignToHMAC —
+//     must not be re-derived by the caller;
+//   - sigOffset: the byte offset where the signature begins,
+//     so the caller can slice the final token as (*bufPtr)[:sigOffset+sigLen].
 //
-// The caller owns bufPtr and the deferred pool return; prepareSigning neither
-// acquires nor returns pool entries. signingString and sigDst are separated by
-// the '.' written at sigOffset-1, so they never overlap.
+// The caller owns bufPtr and the deferred pool return;
+// prepareSigning neither acquires nor returns pool entries.
+// signingString and sigDst are separated by the '.' written at sigOffset-1, so they never overlap.
 func prepareSigning(headerEncoded string, claimsJSON []byte, bufPtr *[]byte, sigReserve int) (signingString string, sigDst []byte, sigOffset int) {
 	claimsEncodedLen := base64.RawURLEncoding.EncodedLen(len(claimsJSON))
 	signingStringLen := len(headerEncoded) + 1 + claimsEncodedLen
 
-	// Ensure capacity for signing string + separator + signature. sigReserve
-	// is the worst-case base64 signature length for THIS key (see
-	// signatureReserve): a fixed reserve undersized RSA keys above 4096 bits
-	// and made Create fail with "signature buffer too small".
+	// Ensure capacity for signing string + separator + signature.
+	// sigReserve is the worst-case base64 signature length for THIS key (see signatureReserve):
+	// a fixed reserve undersized RSA keys above 4096 bits and made Create fail with "signature buffer too small".
 	needed := signingStringLen + 1 + sigReserve
 	if cap(*bufPtr) < needed {
 		*bufPtr = make([]byte, 0, needed+128)
@@ -306,23 +297,24 @@ func prepareSigning(headerEncoded string, claimsJSON []byte, bufPtr *[]byte, sig
 
 	fullBuf := (*bufPtr)[:cap(*bufPtr)]
 	sigOffset = signingStringLen + 1
+	// Second separator:
+	// payload.signature (the header.payload dot at index len(headerEncoded) was written above —
+	// a different position).
 	fullBuf[sigOffset-1] = '.'
 	return signingString, fullBuf[sigOffset:], sigOffset
 }
 
-// defaultSigReserve is the base64-encoded worst-case signature capacity
-// reserved after the signing string. It covers HMAC (86), ECDSA (176), and
-// RSA up to 4096 bits (684); larger RSA keys are sized from the key itself
-// by signatureReserve.
+// defaultSigReserve is the base64-encoded worst-case signature capacity reserved after the signing string.
+// It covers HMAC (86), ECDSA (176), and RSA up to 4096 bits (684);
+// larger RSA keys are sized from the key itself by signatureReserve.
 const defaultSigReserve = 1024
 
-// signatureReserve returns the base64-encoded worst-case signature length
-// for key. The RSA modulus length is unbounded above the enforced 2048-bit
-// minimum (an 8192-bit key yields a 1366-char signature), so RSA reserves
-// capacity derived from the key; every other algorithm fits defaultSigReserve.
+// signatureReserve returns the base64-encoded worst-case signature length for key.
+// The RSA modulus length is unbounded above the enforced 2048-bit minimum (an 8192-bit key yields a 1366-char signature),
+// so RSA reserves capacity derived from the key; every other algorithm fits defaultSigReserve.
 func signatureReserve(key any) int {
-	// The N != nil guard mirrors rsaSignBuf: an empty key struct would panic
-	// in Size() before validation rejects it.
+	// The N != nil guard mirrors rsaSignBuf:
+	// an empty key struct would panic in Size() before validation rejects it.
 	if k, ok := key.(*rsa.PrivateKey); ok && k != nil && k.N != nil {
 		return base64.RawURLEncoding.EncodedLen(k.Size()) + 16
 	}

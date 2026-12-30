@@ -19,28 +19,25 @@ type hmacSigningMethod struct {
 	pool     sync.Pool
 }
 
-// hashOutputSize is the largest hash digest produced by any supported algorithm
-// (SHA-512 = 64 bytes, used by HS512/RS512/PS512/ES512). It sizes the reusable
-// Sum output buffer stored on each pooled hasher.
+// hashOutputSize is the largest hash digest produced by any supported algorithm (SHA-512 = 64 bytes,
+// used by HS512/RS512/PS512/ES512).
+// It sizes the reusable Sum output buffer stored on each pooled hasher.
 const hashOutputSize = 64
 
-// hasherBuf wraps a plain hash.Hash (used by the RSA/ECDSA paths) with a
-// reusable Sum output buffer. Co-locating sum with the pooled hasher avoids the
-// per-call [64]byte stack escape that hasher.Sum would otherwise incur — Sum is
-// an interface method, so the compiler conservatively escapes its append
-// argument; a heap-resident buffer (the pooled entry) is not re-allocated.
+// hasherBuf wraps a plain hash.Hash (used by the RSA/ECDSA paths) with a reusable Sum output buffer.
+// Co-locating sum with the pooled hasher avoids the per-call [64]byte stack escape that hasher.Sum would otherwise incur —
+// Sum is an interface method, so the compiler conservatively escapes its append argument;
+// a heap-resident buffer (the pooled entry) is not re-allocated.
 type hasherBuf struct {
 	hash.Hash
 	sum [hashOutputSize]byte
 }
 
-// beginHash borrows a pooled hasher, feeds it signingString, and returns the
-// hasher together with the digest. The digest aliases the pooled sum buffer,
-// so the caller MUST keep the hasher out of the pool (typically via
-// `defer pool.Put(hb)`) until it is done reading the digest — returning it
-// earlier would let another goroutine mutate the aliased bytes. Shared by the
-// RSA (PKCS#1 v1.5 / PSS) and ECDSA method families so the pooled-hash
-// sequence cannot drift between them.
+// beginHash borrows a pooled hasher, feeds it signingString,
+// and returns the hasher together with the digest. The digest aliases the pooled sum buffer,
+// so the caller MUST keep the hasher out of the pool (typically via `defer pool.Put(hb)`) until it is done reading the digest —
+// returning it earlier would let another goroutine mutate the aliased bytes.
+// Shared by the RSA (PKCS#1 v1.5 / PSS) and ECDSA method families so the pooled-hash sequence cannot drift between them.
 func beginHash(pool *sync.Pool, signingString string) (*hasherBuf, []byte) {
 	hb := pool.Get().(*hasherBuf)
 	hb.Reset()
@@ -48,24 +45,22 @@ func beginHash(pool *sync.Pool, signingString string) (*hasherBuf, []byte) {
 	return hb, hb.Sum(hb.sum[:0])
 }
 
-// hasherEntry wraps a pooled HMAC hasher with its associated key (for identity
-// verification on retrieval) and a reusable Sum output buffer.
+// hasherEntry wraps a pooled HMAC hasher with its associated key (for identity verification on retrieval) and a reusable Sum output buffer.
 //
-// sum is heap-resident because the entry is pooled. Passing sum[:0] to
-// hasher.Sum therefore avoids the per-call [64]byte stack escape that a local
-// `var buf [64]byte` incurs — Sum is an interface method, so the compiler
-// conservatively escapes its append argument. Co-locating the scratch buffer
-// with the pooled hasher removes one allocation from every sign and verify.
+// sum is heap-resident because the entry is pooled.
+// Passing sum[:0] to hasher.Sum therefore avoids the per-call [64]byte stack escape that a local `var buf [64]byte` incurs —
+// Sum is an interface method, so the compiler conservatively escapes its append argument.
+// Co-locating the scratch buffer with the pooled hasher removes one allocation from every sign and verify.
 type hasherEntry struct {
 	key    []byte
 	hasher hash.Hash
 	sum    [hashOutputSize]byte
 }
 
-// getHasher returns a pooled hasherEntry keyed by key. On a key match the entry
-// is reused as-is; on a mismatch or pool miss the entry is (re)built in place,
-// so the returned entry always carries hasher/key consistent with key. Callers
-// must return the entry via putHasher.
+// getHasher returns a pooled hasherEntry keyed by key. On a key match the entry is reused as-is;
+// on a mismatch or pool miss the entry is (re)built in place,
+// so the returned entry always carries hasher/key consistent with key.
+// Callers must return the entry via putHasher.
 func (h *hmacSigningMethod) getHasher(key []byte) *hasherEntry {
 	if v := h.pool.Get(); v != nil {
 		entry := v.(*hasherEntry)
@@ -73,9 +68,8 @@ func (h *hmacSigningMethod) getHasher(key []byte) *hasherEntry {
 			return entry
 		}
 		// Key changed: reuse the entry struct for the new hasher + key copy.
-		// The old hasher is simply dropped unreferenced; ZeroBytes scrubs only
-		// the retained key copy (the hmac key pads live inside the discarded
-		// hasher and are released with it).
+		// The old hasher is simply dropped unreferenced;
+		// ZeroBytes scrubs only the retained key copy (the hmac key pads live inside the discarded hasher and are released with it).
 		ZeroBytes(entry.key)
 		keyCopy := make([]byte, len(key))
 		copy(keyCopy, key)
@@ -92,8 +86,8 @@ func (h *hmacSigningMethod) getHasher(key []byte) *hasherEntry {
 	return entry
 }
 
-// putHasher returns a hasher entry to the pool. getHasher keeps the entry's
-// hasher/key fields in sync, so there is nothing to repair here.
+// putHasher returns a hasher entry to the pool.
+// getHasher keeps the entry's hasher/key fields in sync, so there is nothing to repair here.
 func (h *hmacSigningMethod) putHasher(entry *hasherEntry) {
 	h.pool.Put(entry)
 }
@@ -113,8 +107,8 @@ func (h *hmacSigningMethod) VerifyHMAC(signingString string, signature string, k
 	return h.verify(signingString, signature, key)
 }
 
-// verify holds the shared verification body. Callers pass key as []byte so the
-// HMAC-specialized path (VerifyHMAC) avoids the any-boxing that Verify incurs.
+// verify holds the shared verification body.
+// Callers pass key as []byte so the HMAC-specialized path (VerifyHMAC) avoids the any-boxing that Verify incurs.
 func (h *hmacSigningMethod) verify(signingString string, signature string, key []byte) error {
 	if !h.HashFunc.Available() {
 		return fmt.Errorf("hash function %v not available", h.HashFunc)
@@ -165,11 +159,6 @@ func (h *hmacSigningMethod) Alg() string {
 	return h.Name
 }
 
-// Hash returns the digest the method signs and verifies with.
-func (h *hmacSigningMethod) Hash() crypto.Hash {
-	return h.HashFunc
-}
-
 // SignTo signs signingString and writes the base64url MAC into dst.
 func (h *hmacSigningMethod) SignTo(dst []byte, signingString string, key any) (int, error) {
 	keyBytes, ok := key.([]byte)
@@ -212,17 +201,17 @@ var (
 	hmacHS512 = &hmacSigningMethod{"HS512", crypto.SHA512, sync.Pool{}}
 )
 
-// ClearHMACCaches drains all HMAC hasher pools, allowing GC to reclaim
-// hasher objects that may retain secret key material in their internal state.
+// ClearHMACCaches drains all HMAC hasher pools,
+// allowing GC to reclaim hasher objects that may retain secret key material in their internal state.
 func ClearHMACCaches() {
 	hmacHS256.drainPool()
 	hmacHS384.drainPool()
 	hmacHS512.drainPool()
 }
 
-// drainPool removes all entries from the pool, zeroing each retained key copy
-// and resetting hashers before GC reclaims them. Reset does not wipe the key
-// pads inside the hmac state; dropping the entry releases that memory.
+// drainPool removes all entries from the pool,
+// zeroing each retained key copy and resetting hashers before GC reclaims them.
+// Reset does not wipe the key pads inside the hmac state; dropping the entry releases that memory.
 func (h *hmacSigningMethod) drainPool() {
 	for {
 		v := h.pool.Get()

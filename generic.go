@@ -12,15 +12,15 @@ import (
 // CustomClaims defines the interface for custom claims types.
 // Types implementing this interface can be used with Processor methods that accept CustomClaims.
 //
-// Validation contract (creation paths — Create/CreateRefresh):
-// For types other than *Claims, creation calls Validate() followed by
-// registered claims string sanitization (length limits and injection pattern
-// checks on Issuer, Subject, ID, Audience). Custom struct fields are NOT
-// deeply validated — implementers are responsible for validating their own
-// fields in the Validate() method.
-// The parse paths (Parse/ParseInto) run only the standard registered-claim
-// checks plus the claims' Validate method; string sanitization is not
-// re-applied there.
+// Validation contract (creation paths — Create/CreateRefresh,
+// and RefreshInto before it mints the replacement access token): For types other than *Claims,
+// creation calls Validate() followed by registered claims string sanitization (length limits and injection pattern checks on Issuer,
+// Subject, ID, Audience). Custom struct fields are NOT deeply validated —
+// implementers are responsible for validating their own fields in the Validate() method.
+// The parse paths (Parse/ParseInto) run only the standard registered-claim checks plus the claims' Validate method;
+// string sanitization is not re-applied there. Validate is caller code:
+// a panic inside its body propagates to the caller of the Processor method —
+// the library's panic-protection contract covers nil receivers, not user function bodies.
 //
 // Example:
 //
@@ -50,13 +50,13 @@ type CustomClaims interface {
 	Validate() error
 }
 
-// RateLimitKeyer is an optional interface that custom claims types can implement
-// to provide a rate limit key when the Subject field is empty. (The built-in
-// *Claims does not need it: its key resolves Subject → UserID → Username.)
-// If not implemented, rate limiting is skipped for requests whose custom claims
-// carry an empty Subject. The returned string is used verbatim as the subject
-// limiter's key — it does not go through claims-field validation, so keep it
-// a stable identifier (the built-in fields reject control characters;
+// RateLimitKeyer is an optional interface that custom claims types implement;
+// it supplies a rate-limit key when the Subject field is empty.
+// The built-in *Claims does not need it: its key resolves Subject → UserID → Username.
+// Without it, rate limiting is skipped for requests whose claims carry an empty Subject.
+// The returned string is used verbatim as the subject limiter's key —
+// it does not go through claims-field validation,
+// so keep it a stable identifier (the built-in fields reject control characters;
 // RateLimitKey output is trusted to do the same).
 //
 // Example:
@@ -68,16 +68,13 @@ type RateLimitKeyer interface {
 	RateLimitKey() string
 }
 
-// requireNonNilClaims rejects a nil claims value — a nil interface, a
-// typed-nil *Claims, or a typed-nil pointer of any other CustomClaims
-// implementation. All three box as a non-nil interface value yet would
-// nil-panic on the first pointer-receiver method call (Validate /
-// GetRegisteredClaims); every claims-taking entry point reports
-// ErrInvalidClaims instead (SEC-003). Shared by the create paths (via
-// validateCustomClaims) and the *Into parse paths so the error is identical
-// for the same misuse. Non-*Claims typed nils are detected via reflection —
-// the only way to see through the interface box; value-type implementations
-// cannot be nil.
+// requireNonNilClaims rejects a nil claims value — a nil interface, a typed-nil *Claims,
+// or a typed-nil pointer of any other CustomClaims implementation.
+// All three box as a non-nil interface value yet would nil-panic on the first pointer-receiver method call (Validate / GetRegisteredClaims);
+// every claims-taking entry point reports ErrInvalidClaims instead.
+// Shared by the create paths (via validateCustomClaims) and the *Into parse paths so the error is identical for the same misuse.
+// Non-*Claims typed nils are detected via reflection —
+// the only way to see through the interface box; value-type implementations cannot be nil.
 func requireNonNilClaims(claims CustomClaims) error {
 	if claims == nil {
 		return fmt.Errorf("%w: claims must not be nil", ErrInvalidClaims)
@@ -95,8 +92,8 @@ func requireNonNilClaims(claims CustomClaims) error {
 }
 
 // validateCustomClaims validates custom claims before token operations.
-// Uses deep validation for built-in Claims, standard Validate() plus
-// registered claims string sanitization for other types.
+// Uses deep validation for built-in Claims,
+// standard Validate() plus registered claims string sanitization for other types.
 func validateCustomClaims(claims CustomClaims) error {
 	if err := requireNonNilClaims(claims); err != nil {
 		return err
@@ -121,11 +118,10 @@ func validateCustomClaims(claims CustomClaims) error {
 	return nil
 }
 
-// requireRegisteredClaims returns the RegisteredClaims pointer from a custom
-// claims implementation. A nil return — which would otherwise nil-panic at the
-// next field access inside the Processor — is converted to a returned error,
-// so a broken CustomClaims implementation surfaces as ErrInvalidClaims instead
-// of a panic (SEC-003).
+// requireRegisteredClaims returns the RegisteredClaims pointer from a custom claims implementation.
+// A nil return — which would otherwise nil-panic at the next field access inside the Processor —
+// is converted to a returned error,
+// so a broken CustomClaims implementation surfaces as ErrInvalidClaims instead of a panic.
 func requireRegisteredClaims(claims CustomClaims) (*RegisteredClaims, error) {
 	rc := claims.GetRegisteredClaims()
 	if rc == nil {
@@ -134,14 +130,12 @@ func requireRegisteredClaims(claims CustomClaims) (*RegisteredClaims, error) {
 	return rc, nil
 }
 
-// resetClaimsOnFailure zeroes the struct behind a CustomClaims pointer after
-// a failed parse or validation: the payload is decoded before the signature
-// is verified (cheap malformed-payload rejection ahead of expensive RSA
-// work), so a rejected token's claims may already have landed in the
-// caller's struct — zeroing guarantees no unverified data survives (SEC-M1).
+// resetClaimsOnFailure zeroes the struct behind a CustomClaims pointer after a failed parse or validation:
+// the payload is decoded before the signature is verified (cheap malformed-payload rejection ahead of expensive RSA work),
+// so a rejected token's claims may already have landed in the caller's struct —
+// zeroing guarantees no unverified data survives.
 // Pointer implementations are guaranteed non-nil by requireNonNilClaims;
-// value-type implementations are never decoded into and hold no unverified
-// state.
+// value-type implementations are never decoded into and hold no unverified state.
 func resetClaimsOnFailure(claims CustomClaims) {
 	if v := reflect.ValueOf(claims); v.Kind() == reflect.Pointer && !v.IsNil() {
 		v.Elem().SetZero()
@@ -149,13 +143,13 @@ func resetClaimsOnFailure(claims CustomClaims) {
 }
 
 // rateLimitKeyFor resolves the rate-limit key for claims: the subject,
-// falling back to *Claims.UserID, then to *Claims.Username, then to a
-// RateLimitKeyer implementation. The Username fallback closes the per-subject
-// limiter bypass for username-only claims: Claims.Validate accepts them, so
-// without the fallback their key resolved empty and Create was unlimited.
-// The result is still empty for custom claims types that neither carry a
-// Subject nor implement RateLimitKeyer — rate limiting is skipped for those;
-// implement RateLimitKeyer to key them.
+// falling back to *Claims.UserID, then to *Claims.Username,
+// then to a RateLimitKeyer implementation.
+// The Username fallback closes the per-subject limiter bypass for username-only claims:
+// Claims.Validate accepts them,
+// so without the fallback their key resolved empty and Create was unlimited.
+// The result is still empty for custom claims types that neither carry a Subject nor implement RateLimitKeyer —
+// rate limiting is skipped for those; implement RateLimitKeyer to key them.
 func rateLimitKeyFor(claims CustomClaims, rc *RegisteredClaims) string {
 	if rc.Subject != "" {
 		return rc.Subject
@@ -172,9 +166,9 @@ func rateLimitKeyFor(claims CustomClaims, rc *RegisteredClaims) string {
 	return ""
 }
 
-// applySigningDefaults fills the registered-claims defaults (iat/exp/iss/jti)
-// and sets the token type in place. The caller must own the target (a pool or
-// local copy); the mutation stays invisible to the original claims holder.
+// applySigningDefaults fills the registered-claims defaults (iat/exp/iss/jti) and sets the token type in place.
+// The caller must own the target (a pool or local copy);
+// the mutation stays invisible to the original claims holder.
 func (p *Processor) applySigningDefaults(rc *RegisteredClaims, ttl time.Duration, tokenType string) error {
 	if err := p.setRegisteredDefaults(rc, ttl); err != nil {
 		return err
@@ -195,11 +189,10 @@ func createTokenWithCustomClaims(p *Processor, claims CustomClaims, ttl time.Dur
 		return "", err
 	}
 
-	// For *Claims, use pool copy to avoid mutating caller's struct.
-	// Shallow struct copy is safe: we only modify scalar RegisteredClaims fields
-	// (IssuedAt, ExpiresAt, Issuer, ID, TokenType). Slice/map headers are shared
-	// with the caller's struct, but json.Encoder only reads them and the pool
-	// Claims is reset before reuse.
+	// For *Claims, use pool copy to avoid mutating caller's struct. Shallow struct copy is safe:
+	// we only modify scalar RegisteredClaims fields (IssuedAt, ExpiresAt, Issuer, ID, TokenType).
+	// Slice/map headers are shared with the caller's struct,
+	// but json.Encoder only reads them and the pool Claims is reset before reuse.
 	if c, ok := claims.(*Claims); ok {
 		claimsCopy := getClaims()
 		defer putClaims(claimsCopy)
@@ -210,8 +203,8 @@ func createTokenWithCustomClaims(p *Processor, claims CustomClaims, ttl time.Dur
 		return p.signClaims(claimsCopy)
 	}
 
-	// For other custom types, save and restore RegisteredClaims to avoid
-	// mutating the caller's struct (consistent with built-in Claims behavior).
+	// For other custom types,
+	// save and restore RegisteredClaims to avoid mutating the caller's struct (consistent with built-in Claims behavior).
 	orig := *rc
 	defer func() { *rc = orig }()
 
@@ -225,8 +218,8 @@ func createTokenWithCustomClaims(p *Processor, claims CustomClaims, ttl time.Dur
 func validateTokenIntoCustomClaims(p *Processor, tokenString string, claims CustomClaims) error {
 	token, err := p.parseToken(tokenString, claims)
 	if err != nil {
-		// %w twice: keep the underlying sentinel (e.g. ErrAlgorithmMismatch)
-		// reachable via errors.Is, as on the Validate paths.
+		// %w twice: keep the underlying sentinel (e.g.
+		// ErrAlgorithmMismatch) reachable via errors.Is, as on the Validate paths.
 		return fmt.Errorf("%w: %w", ErrInvalidToken, err)
 	}
 
@@ -259,10 +252,9 @@ func (c *Claims) GetRegisteredClaims() *RegisteredClaims {
 // Validate performs validation on the Claims.
 // This implements the CustomClaims interface.
 //
-// It returns a descriptive error rather than the ErrInvalidClaims sentinel so
-// that validateCustomClaims can wrap it once — otherwise the Create path
-// produces a redundant "invalid claims: invalid claims" message. Callers that
-// need the sentinel should use errors.Is on the error returned by Create,
+// It returns a descriptive error rather than the ErrInvalidClaims sentinel so that validateCustomClaims can wrap it once —
+// otherwise the Create path produces a redundant "invalid claims: invalid claims" message.
+// Callers that need the sentinel should use errors.Is on the error returned by Create,
 // which wraps this with ErrInvalidClaims.
 func (c *Claims) Validate() error {
 	if c.UserID == "" && c.Username == "" {

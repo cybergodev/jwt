@@ -8,19 +8,25 @@ import (
 
 // Processor benchmarks. RateLimiter benchmarks live in ratelimit_test.go.
 // TokenCreation/BenchmarkTokenValidation cover the two halves separately;
-// the former combined Create+Validate benchmark was removed as their sum.
+// a combined Create+Validate benchmark was rejected as roughly their sum.
 
-// newBenchProcessor builds a benchmark processor with rate limiting disabled
-// so token-budget counters cannot gate the loop. Mutate is applied to
-// DefaultConfig before construction; the processor closes at benchmark end.
+// benchClaims is the shared benchmark claims fixture.
+var benchClaims = Claims{
+	UserID:   "user123",
+	Username: "testuser",
+	Role:     "admin",
+}
+
+// newBenchProcessor builds a benchmark processor:
+// the shared test key with a shorter refresh TTL and a distinct issuer (the only non-default fields).
+// Mutate is applied before construction; the processor closes at benchmark end.
+// Rate limiting stays off by default so token-budget counters cannot gate the loop.
 func newBenchProcessor(b *testing.B, mutate func(*Config)) *Processor {
 	b.Helper()
 	cfg := DefaultConfig()
 	cfg.SecretKey = testSecretKey
-	cfg.AccessTokenTTL = 15 * time.Minute
 	cfg.RefreshTokenTTL = 24 * time.Hour
 	cfg.Issuer = "test-service"
-	cfg.Blacklist = DefaultBlacklistConfig()
 	if mutate != nil {
 		mutate(&cfg)
 	}
@@ -28,18 +34,13 @@ func newBenchProcessor(b *testing.B, mutate func(*Config)) *Processor {
 	if err != nil {
 		b.Fatalf("Failed to create processor: %v", err)
 	}
-	processor.rateLimiter = nil
 	b.Cleanup(func() { _ = processor.Close() })
 	return processor
 }
 
 func BenchmarkTokenCreation(b *testing.B) {
 	processor := newBenchProcessor(b, nil)
-	claims := Claims{
-		UserID:   "user123",
-		Username: "testuser",
-		Role:     "admin",
-	}
+	claims := benchClaims
 
 	b.ReportAllocs()
 	for b.Loop() {
@@ -51,11 +52,7 @@ func BenchmarkTokenCreation(b *testing.B) {
 
 func BenchmarkTokenValidation(b *testing.B) {
 	processor := newBenchProcessor(b, nil)
-	claims := Claims{
-		UserID:   "user123",
-		Username: "testuser",
-		Role:     "admin",
-	}
+	claims := benchClaims
 
 	token, err := processor.Create(&claims)
 	if err != nil {
@@ -72,11 +69,7 @@ func BenchmarkTokenValidation(b *testing.B) {
 
 func BenchmarkBlacklistOperations(b *testing.B) {
 	processor := newBenchProcessor(b, nil)
-	claims := Claims{
-		UserID:   "user123",
-		Username: "testuser",
-		Role:     "admin",
-	}
+	claims := benchClaims
 
 	// Pre-create tokens for revocation benchmark
 	tokens := make([]string, b.N)
@@ -88,8 +81,8 @@ func BenchmarkBlacklistOperations(b *testing.B) {
 		tokens[i] = token
 	}
 
-	// Exclude the setup creates from the metric: without this, ns/op and
-	// B/op roughly double (the setup performs one Create per measured Revoke).
+	// Exclude the setup creates from the metric: without this,
+	// ns/op and B/op roughly double (the setup performs one Create per measured Revoke).
 	b.ResetTimer()
 	b.ReportAllocs()
 	for i := 0; i < b.N; i++ {
@@ -101,11 +94,7 @@ func BenchmarkBlacklistOperations(b *testing.B) {
 
 func BenchmarkBlacklistValidation(b *testing.B) {
 	processor := newBenchProcessor(b, nil)
-	claims := Claims{
-		UserID:   "user123",
-		Username: "testuser",
-		Role:     "admin",
-	}
+	claims := benchClaims
 
 	// Create and revoke some tokens
 	const numRevokedTokens = 1000
@@ -135,11 +124,7 @@ func BenchmarkBlacklistValidation(b *testing.B) {
 
 func BenchmarkConcurrentTokenCreation(b *testing.B) {
 	processor := newBenchProcessor(b, nil)
-	claims := Claims{
-		UserID:   "user123",
-		Username: "testuser",
-		Role:     "admin",
-	}
+	claims := benchClaims
 
 	b.ReportAllocs()
 	b.RunParallel(func(pb *testing.PB) {
@@ -153,11 +138,7 @@ func BenchmarkConcurrentTokenCreation(b *testing.B) {
 
 func BenchmarkConcurrentTokenValidation(b *testing.B) {
 	processor := newBenchProcessor(b, nil)
-	claims := Claims{
-		UserID:   "user123",
-		Username: "testuser",
-		Role:     "admin",
-	}
+	claims := benchClaims
 
 	token, err := processor.Create(&claims)
 	if err != nil {
@@ -175,11 +156,7 @@ func BenchmarkConcurrentTokenValidation(b *testing.B) {
 }
 
 func BenchmarkDifferentSigningMethods(b *testing.B) {
-	claims := Claims{
-		UserID:   "user123",
-		Username: "testuser",
-		Role:     "admin",
-	}
+	claims := benchClaims
 
 	for _, method := range []SigningMethod{SigningMethodHS256, SigningMethodHS384, SigningMethodHS512} {
 		b.Run(string(method), func(b *testing.B) {
@@ -199,19 +176,16 @@ func BenchmarkDifferentSigningMethods(b *testing.B) {
 	}
 }
 
-// BenchmarkAsymmetricSignVerify covers Create+Parse for the asymmetric
-// families (RSA PKCS#1 v1.5, RSA-PSS, ECDSA P-256) in the same combined shape
-// as BenchmarkDifferentSigningMethods, which covers the HMAC family only.
-// docs/PERFORMANCE.md's algorithm table quotes RS256/ES256 figures; before
-// this benchmark existed they came from out-of-repo runs. RSA signing
-// dominates its iteration; keys come from the cached testdata fixtures via
-// asymKeyFor (testing.TB), so no keygen sits in the timed loop.
+// BenchmarkAsymmetricSignVerify covers Create+Parse for the asymmetric families (RSA PKCS#1 v1.5,
+// RSA-PSS, ECDSA P-256) in the same combined shape as BenchmarkDifferentSigningMethods,
+// which covers the HMAC family only.
+// docs/PERFORMANCE.md's algorithm table quotes RS256/ES256 figures;
+// before this benchmark existed they came from out-of-repo runs.
+// RSA signing dominates its iteration;
+// keys come from the cached testdata fixtures via asymKeyFor (testing.TB),
+// so no keygen sits in the timed loop.
 func BenchmarkAsymmetricSignVerify(b *testing.B) {
-	claims := Claims{
-		UserID:   "user123",
-		Username: "testuser",
-		Role:     "admin",
-	}
+	claims := benchClaims
 
 	for _, method := range []SigningMethod{SigningMethodRS256, SigningMethodPS256, SigningMethodES256} {
 		b.Run(string(method), func(b *testing.B) {
@@ -222,9 +196,9 @@ func BenchmarkAsymmetricSignVerify(b *testing.B) {
 				c.SigningMethod = method
 			})
 
-			// Round-trip once before the timer starts: it exercises the full
-			// sign/verify path so a shape the benchmark would reject on every
-			// iteration fails loudly here, not as N identical Fatalf calls.
+			// Round-trip once before the timer starts:
+			// it exercises the full sign/verify path so a shape the benchmark would reject on every iteration fails loudly here,
+			// not as N identical Fatalf calls.
 			token, err := processor.Create(&claims)
 			if err != nil {
 				b.Fatalf("Failed to create token: %v", err)
@@ -248,8 +222,8 @@ func BenchmarkAsymmetricSignVerify(b *testing.B) {
 	}
 }
 
-// BenchmarkLargeClaimsToken measures the Create+Validate cycle at a large
-// claims size (20 permissions, 10 extra fields), isolating claims-scaling cost.
+// BenchmarkLargeClaimsToken measures the Create+Validate cycle at a large claims size (20 permissions,
+// 10 extra fields), isolating claims-scaling cost.
 func BenchmarkLargeClaimsToken(b *testing.B) {
 	processor := newBenchProcessor(b, nil)
 
@@ -293,16 +267,11 @@ func BenchmarkProcessorCreation(b *testing.B) {
 	}
 }
 
-// BenchmarkHighConcurrencyMixed exercises Create/Validate/Revoke interleaved
-// across parallel workers — the mixed-workload shape, including blacklist
-// interplay, rather than any single operation.
+// BenchmarkHighConcurrencyMixed exercises Create/Validate/Revoke interleaved across parallel workers —
+// the mixed-workload shape, including blacklist interplay, rather than any single operation.
 func BenchmarkHighConcurrencyMixed(b *testing.B) {
 	processor := newBenchProcessor(b, nil)
-	claims := Claims{
-		UserID:   "user123",
-		Username: "testuser",
-		Role:     "admin",
-	}
+	claims := benchClaims
 
 	// Pre-create some tokens
 	const numPreTokens = 100

@@ -6,34 +6,75 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 )
 
-func TestConfigDefaultValues(t *testing.T) {
-	config := DefaultConfig()
+// TestConfigDefaults pins the default-configuration truth table on both construction paths —
+// the DefaultConfig() literal and the normalizeConfig() fill-in for a from-scratch Config —
+// plus the boundary pins: normalization must not touch the hardening bools,
+// and DefaultBlacklistConfig carries its documented defaults.
+func TestConfigDefaults(t *testing.T) {
+	t.Run("DefaultConfig truth table", func(t *testing.T) {
+		config := DefaultConfig()
 
-	if config.SecretKey != "" {
-		t.Error("Default config should not have a preset secret key")
-	}
-	if config.AccessTokenTTL != 15*time.Minute {
-		t.Errorf("Expected AccessTokenTTL=15m, got %v", config.AccessTokenTTL)
-	}
-	if config.RefreshTokenTTL != 7*24*time.Hour {
-		t.Errorf("Expected RefreshTokenTTL=7d, got %v", config.RefreshTokenTTL)
-	}
-	if config.SigningMethod != SigningMethodHS256 {
-		t.Errorf("Expected SigningMethod=HS256, got %s", config.SigningMethod)
-	}
-	if config.Issuer != "jwt-service" {
-		t.Errorf("Expected Issuer=jwt-service, got %s", config.Issuer)
-	}
-	if config.RateLimitRate != 100 {
-		t.Errorf("Expected RateLimitRate=100, got %d", config.RateLimitRate)
-	}
-	if config.RateLimitWindow != time.Minute {
-		t.Errorf("Expected RateLimitWindow=1m, got %v", config.RateLimitWindow)
-	}
+		if config.SecretKey != "" {
+			t.Error("Default config should not have a preset secret key")
+		}
+		if config.AccessTokenTTL != 15*time.Minute {
+			t.Errorf("Expected AccessTokenTTL=15m, got %v", config.AccessTokenTTL)
+		}
+		if config.RefreshTokenTTL != 7*24*time.Hour {
+			t.Errorf("Expected RefreshTokenTTL=7d, got %v", config.RefreshTokenTTL)
+		}
+		if config.SigningMethod != SigningMethodHS256 {
+			t.Errorf("Expected SigningMethod=HS256, got %s", config.SigningMethod)
+		}
+		if config.Issuer != "jwt-service" {
+			t.Errorf("Expected Issuer=jwt-service, got %s", config.Issuer)
+		}
+		if config.RateLimitRate != 100 {
+			t.Errorf("Expected RateLimitRate=100, got %d", config.RateLimitRate)
+		}
+		if config.RateLimitWindow != time.Minute {
+			t.Errorf("Expected RateLimitWindow=1m, got %v", config.RateLimitWindow)
+		}
+	})
+
+	t.Run("normalizeConfig fills the same defaults", func(t *testing.T) {
+		cfg := Config{SecretKey: testSecretKey}
+		normalized := normalizeConfig(cfg)
+
+		if normalized.AccessTokenTTL != 15*time.Minute {
+			t.Errorf("Expected default AccessTokenTTL=15m, got %v", normalized.AccessTokenTTL)
+		}
+		if normalized.RefreshTokenTTL != 7*24*time.Hour {
+			t.Errorf("Expected default RefreshTokenTTL=7d, got %v", normalized.RefreshTokenTTL)
+		}
+		if normalized.Issuer != "jwt-service" {
+			t.Errorf("Expected default Issuer=jwt-service, got %s", normalized.Issuer)
+		}
+		if normalized.SigningMethod != SigningMethodHS256 {
+			t.Errorf("Expected default SigningMethod=HS256, got %s", normalized.SigningMethod)
+		}
+		// Bools are deliberately not normalized:
+		// a from-scratch Config literal keeps the historical false (build on DefaultConfig for the hardened posture).
+		if normalized.RequireExpiration || normalized.RequireJTI ||
+			normalized.RejectRefreshAsAccess || normalized.RejectTypMismatch {
+			t.Errorf("normalizeConfig must not touch the hardening bools; got %+v", normalized)
+		}
+	})
+
+	t.Run("BlacklistConfig defaults", func(t *testing.T) {
+		cfg := DefaultBlacklistConfig()
+		if cfg.CleanupInterval != 5*time.Minute {
+			t.Errorf("CleanupInterval = %v, want 5m", cfg.CleanupInterval)
+		}
+		if cfg.MaxSize != 100000 {
+			t.Errorf("MaxSize = %d, want 100000", cfg.MaxSize)
+		}
+	})
 }
 
 func TestConfigValidateBasic(t *testing.T) {
@@ -234,10 +275,9 @@ func TestConfigValidateBasic(t *testing.T) {
 }
 
 // TestConfigValidateSigningMethodPriority guards the check order in Validate:
-// an unrecognized signing method must be reported even when other fields are
-// also invalid. Previously the TTL error masked it, because validateSigningKey
-// matches neither the HMAC nor the asymmetric family for an unknown method
-// and silently passed.
+// an unrecognized signing method must be reported even when other fields are also invalid.
+// Previously the TTL error masked it,
+// because validateSigningKey matches neither the HMAC nor the asymmetric family for an unknown method and silently passed.
 func TestConfigValidateSigningMethodPriority(t *testing.T) {
 	cfg := Config{
 		SecretKey:       testSecretKey,
@@ -250,24 +290,6 @@ func TestConfigValidateSigningMethodPriority(t *testing.T) {
 	err := cfg.Validate()
 	if !errors.Is(err, ErrInvalidSigningMethod) {
 		t.Errorf("Expected ErrInvalidSigningMethod to take priority, got %v", err)
-	}
-}
-
-func TestNormalizeConfigDefaults(t *testing.T) {
-	cfg := Config{SecretKey: testSecretKey}
-	normalized := normalizeConfig(cfg)
-
-	if normalized.AccessTokenTTL != 15*time.Minute {
-		t.Errorf("Expected default AccessTokenTTL=15m, got %v", normalized.AccessTokenTTL)
-	}
-	if normalized.RefreshTokenTTL != 7*24*time.Hour {
-		t.Errorf("Expected default RefreshTokenTTL=7d, got %v", normalized.RefreshTokenTTL)
-	}
-	if normalized.Issuer != "jwt-service" {
-		t.Errorf("Expected default Issuer=jwt-service, got %s", normalized.Issuer)
-	}
-	if normalized.SigningMethod != SigningMethodHS256 {
-		t.Errorf("Expected default SigningMethod=HS256, got %s", normalized.SigningMethod)
 	}
 }
 
@@ -320,9 +342,8 @@ func TestNormalizeConfigRateLimit(t *testing.T) {
 		}
 	})
 
-	// Global defaults: zero rate becomes 10x the effective subject rate (with
-	// the default-rate fallback when the subject rate is unset), zero window
-	// falls back to the subject window, then the default window.
+	// Global defaults: zero rate becomes 10x the effective subject rate (with the default-rate fallback when the subject rate is unset),
+	// zero window falls back to the subject window, then the default window.
 	t.Run("global defaults from unset config", func(t *testing.T) {
 		cfg := Config{SecretKey: testSecretKey, EnableGlobalRateLimit: true}
 		normalized := normalizeConfig(cfg)
@@ -446,9 +467,8 @@ func TestConfigRSAKeySize(t *testing.T) {
 	})
 }
 
-// TestConfigDegenerateKeysNoPanic guards the nil-modulus/nil-curve checks in
-// the key validators: type-correct but empty key structs previously panicked
-// in BitLen()/Params() during Validate instead of returning ErrInvalidSecretKey.
+// TestConfigDegenerateKeysNoPanic guards the nil-modulus/nil-curve checks in the key validators:
+// type-correct but empty key structs previously panicked in BitLen()/Params() during Validate instead of returning ErrInvalidSecretKey.
 func TestConfigDegenerateKeysNoPanic(t *testing.T) {
 	validRSAKey, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
@@ -496,8 +516,8 @@ func TestConfigDegenerateKeysNoPanic(t *testing.T) {
 	}
 }
 
-// TestWeakSecretKeys covers the IsWeakKey gate applied to SecretKey at
-// construction: weak patterns are rejected, high-entropy keys are accepted.
+// TestWeakSecretKeys covers the IsWeakKey gate applied to SecretKey at construction:
+// weak patterns are rejected, high-entropy keys are accepted.
 func TestWeakSecretKeys(t *testing.T) {
 	tests := []struct {
 		name string
@@ -543,16 +563,16 @@ func TestWeakSecretKeys(t *testing.T) {
 	}
 }
 
-// TestDocExampleKeysAccepted pins that every key shown in the package godoc
-// and README quickstarts passes the library's own strength validation. These
-// literals previously read "your-32-byte-secret-key-here-minimum" — rejected
-// by IsWeakKey ("secret" substring), so New failed on the documented example.
+// TestDocExampleKeysAccepted pins that every key shown in the package godoc and README quickstarts passes the library's own strength validation.
+// These literals previously read "your-32-byte-secret-key-here-minimum" —
+// rejected by IsWeakKey ("secret" substring), so New failed on the documented example.
 // Update this table whenever a doc example key changes.
 func TestDocExampleKeysAccepted(t *testing.T) {
 	keys := []string{
 		// processor.go package doc + New() example.
 		"Kx9#mP2$vL8@nQ5!wR7&tY3^uI6*oE4%aS1+dF0-gH9~",
-		// README / docs quickstart key.
+		// Shared test-suite key (helpers_test.go testSecretKey);
+		// the README and doc.go quickstarts use the SHORT key above.
 		"Kx9#mP2$vL8@nQ5!wR7&tY3^uI6*oE4%aS1+dF0-gH9~jK2#bN5$cM8@xZ7&vB4!",
 	}
 	for _, key := range keys {
@@ -564,9 +584,9 @@ func TestDocExampleKeysAccepted(t *testing.T) {
 	}
 }
 
-// TestGlobalRateLimitDerivedDefaultCapped pins the derived-default cap: 10x a
-// subject rate near maxRateLimitRate would otherwise produce a default the
-// Validate bound rejects, failing New on inputs that are themselves valid.
+// TestGlobalRateLimitDerivedDefaultCapped pins the derived-default cap:
+// 10x a subject rate near maxRateLimitRate would otherwise produce a default the Validate bound rejects,
+// failing New on inputs that are themselves valid.
 func TestGlobalRateLimitDerivedDefaultCapped(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.SecretKey = testSecretKey
@@ -592,5 +612,248 @@ func TestGlobalRateLimitDerivedDefaultCapped(t *testing.T) {
 	cfg.RateLimitRate = 100
 	if got := normalizeConfig(cfg).GlobalRateLimitRate; got != 1000 {
 		t.Errorf("derived GlobalRateLimitRate = %d, want 1000 (uncapped 10x)", got)
+	}
+}
+
+// --- SEC-m4: HMAC key length tiering (RFC 7518 §3.2) ---
+
+func TestHMACKeyLengthTiering(t *testing.T) {
+	tests := []struct {
+		method    SigningMethod
+		keyLen    int
+		wantErr   bool
+		errSubstr string
+	}{
+		{SigningMethodHS256, 32, false, ""},
+		{SigningMethodHS256, 31, true, "minimum 32 bytes required for HS256"},
+		{SigningMethodHS384, 48, false, ""},
+		{SigningMethodHS384, 47, true, "minimum 48 bytes required for HS384"},
+		{SigningMethodHS512, 64, false, ""},
+		{SigningMethodHS512, 63, true, "minimum 64 bytes required for HS512"},
+	}
+	for _, tt := range tests {
+		t.Run(string(tt.method)+"-"+string(rune('0'+tt.keyLen%10)), func(t *testing.T) {
+			cfg := DefaultConfig()
+			cfg.SigningMethod = tt.method
+			cfg.SecretKey = strongTestKey(tt.keyLen)
+			p, err := New(cfg)
+			if tt.wantErr {
+				if err == nil {
+					_ = p.Close() // best-effort cleanup
+					t.Fatalf("New(%s, %d-byte key) must fail", tt.method, tt.keyLen)
+				}
+				if !errors.Is(err, ErrInvalidSecretKey) || !strings.Contains(err.Error(), tt.errSubstr) {
+					t.Errorf("New(%s, %d-byte key) error = %v, want ErrInvalidSecretKey with %q", tt.method, tt.keyLen, err, tt.errSubstr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("New(%s, %d-byte key) error = %v", tt.method, tt.keyLen, err)
+			}
+			_ = p.Close() // best-effort cleanup
+		})
+	}
+}
+
+// --- Secret key sources ([]byte key + RFC 7518 §3.2 tiering;
+// the hardening audit's A5/SEC-m4 pins, now co-located with the rest of Config.Validate) ---
+
+// TestSecretKeyBytes covers the []byte key source: acceptance and round trip,
+// exclusivity against SecretKey, RFC 7518 §3.2 tiering,
+// and zeroization on Close.
+func TestSecretKeyBytes(t *testing.T) {
+	t.Run("accepted and round-trips", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.SecretKeyBytes = []byte(strongTestKey(48))
+		p, err := New(cfg)
+		if err != nil {
+			t.Fatalf("New(SecretKeyBytes) error = %v", err)
+		}
+		defer func() { _ = p.Close() }() // best-effort cleanup
+
+		token, err := p.Create(&Claims{UserID: "u1", Username: "alice"})
+		if err != nil {
+			t.Fatalf("Create() error = %v", err)
+		}
+		if _, err := p.Parse(token); err != nil {
+			t.Errorf("Parse() error = %v, want round-trip success", err)
+		}
+	})
+
+	t.Run("exclusive with SecretKey", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.SecretKey = strongTestKey(32)
+		cfg.SecretKeyBytes = []byte(strongTestKey(32))
+		_, err := New(cfg)
+		if err == nil || !errors.Is(err, ErrInvalidConfig) {
+			t.Fatalf("New(dual key sources) error = %v, want ErrInvalidConfig", err)
+		}
+		if !strings.Contains(err.Error(), "exactly one") {
+			t.Errorf("error = %v, want 'exactly one' guidance", err)
+		}
+	})
+
+	t.Run("RFC tiering applies", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.SigningMethod = SigningMethodHS512
+		cfg.SecretKeyBytes = []byte(strongTestKey(33))
+		_, err := New(cfg)
+		if err == nil || !errors.Is(err, ErrInvalidSecretKey) || !strings.Contains(err.Error(), "minimum 64 bytes") {
+			t.Fatalf("New(HS512, 33-byte SecretKeyBytes) error = %v, want RFC tiering error", err)
+		}
+	})
+
+	t.Run("zeroed on Close", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.SecretKeyBytes = []byte(strongTestKey(32))
+		p, err := New(cfg)
+		if err != nil {
+			t.Fatalf("New() error = %v", err)
+		}
+		if err := p.Close(); err != nil {
+			t.Fatalf("Close() error = %v", err)
+		}
+		for i, b := range p.secretKey {
+			if b != 0 {
+				t.Fatalf("secretKey not zeroed at offset %d after Close", i)
+			}
+		}
+	})
+}
+
+// --- Typed-nil interface guards ---
+
+func TestTypedNilConfigRejected(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.SecretKey = testSecretKey
+
+	t.Run("typed-nil clock", func(t *testing.T) {
+		c := cfg
+		c.Clock = (*testClock)(nil)
+		if err := c.Validate(); !errors.Is(err, ErrInvalidConfig) {
+			t.Errorf("Validate(typed-nil Clock) err = %v, want ErrInvalidConfig", err)
+		}
+	})
+	t.Run("typed-nil rate limiter", func(t *testing.T) {
+		c := cfg
+		c.RateLimiter = (*RateLimiter)(nil)
+		if err := c.Validate(); !errors.Is(err, ErrInvalidConfig) {
+			t.Errorf("Validate(typed-nil RateLimiter) err = %v, want ErrInvalidConfig", err)
+		}
+	})
+	t.Run("typed-nil blacklist store", func(t *testing.T) {
+		c := cfg
+		c.Blacklist.Store = (*testMockStore)(nil)
+		if err := c.Validate(); !errors.Is(err, ErrInvalidConfig) {
+			t.Errorf("Validate(typed-nil Blacklist.Store) err = %v, want ErrInvalidConfig", err)
+		}
+	})
+	t.Run("New fails fast on typed-nil clock", func(t *testing.T) {
+		c := cfg
+		c.Clock = (*testClock)(nil)
+		if _, err := New(c); !errors.Is(err, ErrInvalidConfig) {
+			t.Errorf("New(typed-nil Clock) err = %v, want ErrInvalidConfig", err)
+		}
+	})
+	t.Run("nil interfaces stay legal", func(t *testing.T) {
+		c := cfg
+		if err := c.Validate(); err != nil {
+			t.Errorf("Validate(unset optionals) err = %v, want nil", err)
+		}
+	})
+}
+
+// --- Asymmetric key configuration validation (validateAsymmetricSigningKey / validateVerificationKey / validateECDSACurve;
+// moved from asymmetric_test.go) ---
+
+func TestAsymmetricVerificationKeyValidation(t *testing.T) {
+	rsaKey := testRSAKey(t, 2048)
+	ecdsaKey := testECDSAKey(t, elliptic.P256())
+	ecdsaP384Key := testECDSAKey(t, elliptic.P384())
+
+	tests := []struct {
+		name    string
+		method  SigningMethod
+		signKey any
+		verKey  any
+	}{
+		{"RSA wrong VerificationKey type", SigningMethodRS256, rsaKey, "string-key"},
+		{"RSA nil typed VerificationKey", SigningMethodRS256, rsaKey, (*rsa.PublicKey)(nil)},
+		{"ECDSA wrong VerificationKey type", SigningMethodES256, ecdsaKey, 12345},
+		{"ECDSA nil typed VerificationKey", SigningMethodES256, ecdsaKey, (*ecdsa.PublicKey)(nil)},
+		// Curve-method match mirrors the signing-key rule: without it,
+		// New accepts the mismatch and every verification fails at request time.
+		{"ECDSA curve-mismatched VerificationKey (P-384 for ES256)", SigningMethodES256, ecdsaKey, &ecdsaP384Key.PublicKey},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := DefaultConfig()
+			cfg.SigningKey = tt.signKey
+			cfg.VerificationKey = tt.verKey
+			cfg.SigningMethod = tt.method
+			_, err := New(cfg)
+			if err == nil {
+				t.Error("Expected error for invalid verification key")
+			}
+		})
+	}
+}
+
+func TestECDSACurveMismatch(t *testing.T) {
+	tests := []struct {
+		name   string
+		method SigningMethod
+		curve  elliptic.Curve
+	}{
+		{"ES256 with P-384 key", SigningMethodES256, elliptic.P384()},
+		{"ES256 with P-521 key", SigningMethodES256, elliptic.P521()},
+		{"ES384 with P-256 key", SigningMethodES384, elliptic.P256()},
+		{"ES384 with P-521 key", SigningMethodES384, elliptic.P521()},
+		{"ES512 with P-256 key", SigningMethodES512, elliptic.P256()},
+		{"ES512 with P-384 key", SigningMethodES512, elliptic.P384()},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			privateKey, err := ecdsa.GenerateKey(tt.curve, rand.Reader)
+			if err != nil {
+				t.Fatalf("Failed to generate ECDSA key: %v", err)
+			}
+
+			cfg := DefaultConfig()
+			cfg.SigningKey = privateKey
+			cfg.SigningMethod = tt.method
+
+			_, err = New(cfg)
+			if err == nil {
+				t.Fatal("Expected error for curve mismatch")
+			}
+		})
+	}
+}
+
+func TestAsymmetricInvalidKeyType(t *testing.T) {
+	tests := []struct {
+		name   string
+		method SigningMethod
+		key    any
+	}{
+		{"nil RSA key", SigningMethodRS256, (*rsa.PrivateKey)(nil)},
+		{"nil ECDSA key", SigningMethodES256, (*ecdsa.PrivateKey)(nil)},
+		{"string key for RSA", SigningMethodRS256, "string-key"},
+		{"string key for ECDSA", SigningMethodES256, "string-key"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := DefaultConfig()
+			cfg.SigningKey = tt.key
+			cfg.SigningMethod = tt.method
+			_, err := New(cfg)
+			if err == nil {
+				t.Error("Expected error for wrong key type")
+			}
+		})
 	}
 }

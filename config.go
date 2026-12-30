@@ -11,169 +11,154 @@ import (
 	"github.com/cybergodev/jwt/internal"
 )
 
-// Config sanity bounds. Validate rejects values beyond them up front as a
-// fail-fast UX guard; RateLimiter.AllowN additionally guards its refill
-// arithmetic against overflow, so exceeding maxRateLimitRate is a UX concern
-// rather than a safety one (direct NewRateLimiter users are covered by the
-// AllowN guard alone).
+// Config sanity bounds. Validate rejects values beyond them up front as a fail-fast UX guard;
+// RateLimiter.AllowN additionally guards its refill arithmetic against overflow,
+// so exceeding maxRateLimitRate is a UX concern rather than a safety one (direct NewRateLimiter users are covered by the AllowN guard alone).
 const (
 	maxRateLimitRate   = 1_000_000
 	maxRateLimitWindow = 30 * 24 * time.Hour
-	// maxClockSkew bounds the exp/nbf leeway: a leeway beyond this would
-	// effectively disable expiration checking for tokens expiring within it.
+	// maxClockSkew bounds the exp/nbf leeway:
+	// a leeway beyond this would effectively disable expiration checking for tokens expiring within it.
 	maxClockSkew = time.Hour
 )
 
 // Config is the unified configuration for JWT Processor.
 // Use DefaultConfig() to get a configuration with sensible defaults.
 //
-// The optional interface fields (Clock, RateLimiter, Blacklist.Store) must not
-// be set to typed-nil pointers (e.g. (*FixedClock)(nil)): the interface value
-// compares non-nil, so configuration passes and the first method call panics
-// inside the nil implementation — user-supplied code, outside this library's
-// panic-protection contract. Use an untyped nil to leave a field unset.
+// The optional interface fields (Clock, RateLimiter,
+// Blacklist.Store) must not be set to typed-nil pointers (e.g. (*FixedClock)(nil)):
+// the interface value compares non-nil,
+// so configuration passes and the first method call panics inside the nil implementation —
+// user-supplied code, outside this library's panic-protection contract.
+// Use an untyped nil to leave a field unset.
 type Config struct {
-	// Signing configuration (choose one). Fields not applicable to the chosen
-	// SigningMethod are silently ignored: SecretKey applies only to HMAC
-	// methods, SigningKey/VerificationKey only to asymmetric methods.
-	SecretKey string // For HMAC algorithms (minimum 32/48/64 bytes for HS256/HS384/HS512, RFC 7518 §3.2)
-	// SecretKeyBytes is the HMAC signing key as bytes — same length and
-	// entropy requirements as SecretKey. When set it is the sole key source:
-	// Validate rejects configurations that set both fields. Prefer it when the
-	// key is available as bytes — the Processor copies the key at New and
-	// zeroes its copy on Close, and the caller can zero the original slice
-	// right afterwards, which a string-based key never allows.
-	SecretKeyBytes  []byte
-	SigningKey      any           // For asymmetric algorithms (*rsa.PrivateKey or *ecdsa.PrivateKey)
-	VerificationKey any           // Optional: public key for verification only (*rsa.PublicKey or *ecdsa.PublicKey)
-	SigningMethod   SigningMethod // HS256, HS384, HS512, RS256, RS384, RS512, PS256, PS384, PS512, ES256, ES384, ES512
+	// SecretKey is the HMAC signing key;
+	// minimum 32/48/64 bytes for HS256/HS384/HS512 (RFC 7518 §3.2 sizes the key at the hash output).
+	SecretKey string
+	// SecretKeyBytes is the HMAC signing key as bytes —
+	// same length and entropy requirements as SecretKey. When set it is the sole key source:
+	// Validate rejects configurations that set both fields.
+	// Prefer it when the key is available as bytes —
+	// the Processor copies the key at New and zeroes its copy on Close,
+	// and the caller can zero the original slice right afterwards,
+	// which a string-based key never allows.
+	SecretKeyBytes []byte
+	// SigningKey is the private key for asymmetric methods: *rsa.PrivateKey or *ecdsa.PrivateKey.
+	SigningKey any
+	// VerificationKey optionally supplies the public key used for verification (*rsa.PublicKey or *ecdsa.PublicKey).
+	// When nil, SigningKey is used for both signing and verification.
+	VerificationKey any
+	// SigningMethod selects the signing algorithm;
+	// it must be one of the SigningMethod constants (HS256 through ES512).
+	// Fields not applicable to the chosen method are silently ignored:
+	// SecretKey applies only to HMAC methods, SigningKey/VerificationKey only to asymmetric ones.
+	SigningMethod SigningMethod
 
-	// Token configuration
 	// AccessTokenTTL is the lifetime of access tokens issued by Create.
 	AccessTokenTTL time.Duration `yaml:"access_token_ttl" json:"access_token_ttl"`
 	// RefreshTokenTTL is the lifetime of refresh tokens issued by CreateRefresh.
 	// Must be greater than AccessTokenTTL.
 	RefreshTokenTTL time.Duration `yaml:"refresh_token_ttl" json:"refresh_token_ttl"`
 	// Issuer is written to the token's iss claim and checked during validation.
-	// An empty value is replaced by the default ("jwt-service") before
-	// validation, so issuer checking cannot be disabled through Config.
+	// An empty value is replaced by the default ("jwt-service") before validation,
+	// so issuer checking cannot be disabled through Config.
 	Issuer string `yaml:"issuer" json:"issuer"`
-	// ExpectedAudience, when non-empty, rejects tokens whose aud claim does not
-	// contain this value during validation.
+	// ExpectedAudience, when non-empty,
+	// rejects tokens whose aud claim does not contain this value during validation.
+	// Token creation never stamps aud automatically (unlike Issuer, which is defaulted):
+	// set RegisteredClaims.Audience explicitly on the claims you pass to Create / CreateRefresh,
+	// or the processor's own tokens fail validation with ErrTokenInvalidAudience.
 	ExpectedAudience string `yaml:"expected_audience" json:"expected_audience"`
-	// RequireExpiration, when true, rejects tokens that lack an exp claim during
-	// validation (Parse/ParseInto/Refresh/RefreshInto) with ErrExpirationRequired.
-	// Tokens issued by this processor always carry exp (derived from the TTL), so
-	// this primarily governs tokens from other issuers or tokens missing exp —
-	// without it, such a token never expires (RFC 7519 makes exp optional).
-	// Default: false (historical behavior).
+	// RequireExpiration, when true,
+	// rejects tokens that lack an exp claim during validation (Parse/ParseInto/Refresh/RefreshInto) with ErrExpirationRequired:
+	// without exp such a token never expires (RFC 7519 makes exp optional).
+	// Tokens issued by this processor always carry exp,
+	// so this primarily governs tokens from other issuers. Default: true.
 	RequireExpiration bool `yaml:"require_expiration" json:"require_expiration"`
-	// RequireJTI, when true, rejects tokens that lack a jti claim during
-	// validation (Parse/ParseInto/Refresh/RefreshInto) with ErrTokenMissingID.
-	// Without it, a token without jti bypasses every revocation check
-	// (checkBlacklist skips the lookup for an empty ID) and can never be
-	// revoked — an unrevokable credential for its whole lifetime. Tokens issued
-	// by this processor always carry a generated jti, so this governs tokens
-	// from other issuers; RFC 7519 makes jti optional. Deployments that rely on
-	// revocation (RotateRefreshTokens, Revoke) SHOULD enable it. Revoke still
-	// rejects jti-less tokens with ErrTokenMissingID regardless of this flag.
-	// Default: false (historical behavior).
+	// RequireJTI, when true,
+	// rejects tokens that lack a jti claim during validation (Parse/ParseInto/Refresh/RefreshInto) with ErrTokenMissingID:
+	// without jti a token bypasses every revocation check and can never be revoked.
+	// Tokens issued by this processor always carry a generated jti;
+	// deployments that rely on revocation (RotateRefreshTokens, Revoke) should keep this enabled.
+	// Revoke rejects jti-less tokens regardless of this flag. Default: true.
 	RequireJTI bool `yaml:"require_jti" json:"require_jti"`
-	// RejectRefreshAsAccess, when true, makes Parse and ParseInto reject
-	// tokens whose token_type is "refresh", mirroring Refresh's rejection of
-	// access tokens. Without it, a long-lived refresh token (RefreshTokenTTL,
-	// default 7d) passes Parse for its full lifetime and can serve as an
-	// access credential. Refresh and RefreshInto are never affected.
-	// Default: false (historical behavior).
+	// RejectRefreshAsAccess, when true,
+	// makes Parse and ParseInto reject tokens whose token_type is "refresh",
+	// mirroring Refresh's rejection of access tokens. Without it,
+	// a long-lived refresh token (RefreshTokenTTL,
+	// default 7d) passes Parse for its full lifetime and can serve as an access credential.
+	// Refresh and RefreshInto are never affected. Default: true.
 	RejectRefreshAsAccess bool `yaml:"reject_refresh_as_access" json:"reject_refresh_as_access"`
-	// RejectTypMismatch, when true, makes Parse, ParseInto, Refresh, and
-	// RefreshInto reject tokens whose typ header parameter is present but not
-	// exactly "JWT" (RFC 8725 §3.11 type-confusion guard for applications
-	// handling multiple JOSE token formats). Presence includes a
-	// present-but-non-string or present-but-empty typ (both map to "" and are
-	// rejected); only a genuinely absent typ is accepted — many external
-	// issuers omit it; tokens created by this library always carry
-	// typ:"JWT". Revoke, IsRevoked, and ParseUnverified are never affected.
-	// Default: false (historical behavior).
+	// RejectTypMismatch, when true, makes Parse, ParseInto, Refresh,
+	// and RefreshInto reject tokens whose typ header parameter is present but not exactly "JWT" (RFC 8725 §3.11 type-confusion guard).
+	// A non-string or empty typ counts as present; only a genuinely absent typ is accepted —
+	// many external issuers omit it, and tokens created by this library always carry typ:"JWT".
+	// Revoke, IsRevoked, and ParseUnverified are never affected. Default: true.
 	RejectTypMismatch bool `yaml:"reject_typ_mismatch" json:"reject_typ_mismatch"`
-	// RotateRefreshTokens, when true, gives refresh tokens one-time-use
-	// semantics: Refresh and RefreshInto revoke the supplied refresh token
-	// (by its jti) before minting the new access token, so an accepted
-	// refresh token cannot be replayed after the fact.
+	// RotateRefreshTokens, when true, gives refresh tokens one-time-use semantics:
+	// Refresh and RefreshInto revoke the supplied refresh token (by its jti) before minting the new access token,
+	// so an accepted refresh token cannot be replayed after the fact.
 	//
-	// Revocation runs before minting (fail-closed): if minting subsequently
-	// fails — e.g. the rate limit trips — the old token is already revoked
-	// and the subject must re-authenticate. A refresh token without a jti
-	// cannot be revoked and is rejected with ErrTokenMissingID.
+	// Revocation runs before minting (fail-closed): if minting subsequently fails,
+	// the old token is already revoked and the subject must re-authenticate.
+	// A refresh token without a jti is rejected with ErrTokenMissingID.
+	// The revocation entry TTL is capped at 30 days,
+	// so a refresh token with a longer remaining validity becomes acceptable again once the entry expires (see ErrBlacklistTTLCapped);
+	// rotation itself still succeeds.
+	// Two concurrent Refresh calls can both pass validation before either revocation lands —
+	// a strict single-use guarantee requires an atomic check-and-add in a custom BlacklistStore.
 	//
-	// Coverage note: the revocation entry TTL is capped at 30 days, so a
-	// refresh token with a longer remaining validity becomes acceptable
-	// again once the entry expires; rotation still succeeds (see
-	// ErrBlacklistTTLCapped).
-	//
-	// Concurrency: rotation narrows but does not eliminate the replay window
-	// across racing requests — two concurrent Refresh calls can both pass
-	// validation before either revocation lands. A strict single-use
-	// guarantee requires an atomic check-and-add in a custom BlacklistStore.
-	//
-	// Default: false (historical behavior: the old refresh token remains
-	// valid until it expires or is explicitly revoked).
+	// Default: false — the old refresh token remains valid until it expires or is explicitly revoked.
 	RotateRefreshTokens bool `yaml:"rotate_refresh_tokens" json:"rotate_refresh_tokens"`
-	// ClockSkew is the leeway applied to exp and nbf during validation, to
-	// tolerate clock drift between the token issuer and this validator. A token
-	// is accepted up to ClockSkew after its exp, and from ClockSkew before its
-	// nbf. Zero (the default) applies no leeway; Validate rejects negative
-	// values and values above maxClockSkew (one hour) — a leeway that large
-	// would effectively disable expiration checking.
+	// ClockSkew is the leeway applied to exp and nbf during validation,
+	// to tolerate clock drift between the token issuer and this validator.
+	// A token is accepted up to ClockSkew after its exp, and from ClockSkew before its nbf.
+	// Zero (the default) applies no leeway;
+	// Validate rejects negative values and values above maxClockSkew (one hour) —
+	// a leeway that large would effectively disable expiration checking.
 	ClockSkew time.Duration `yaml:"clock_skew" json:"clock_skew"`
 
 	// Blacklist configuration (embedded)
 	Blacklist BlacklistConfig `yaml:"blacklist" json:"blacklist"`
 
-	// Rate limiting
 	// EnableRateLimit enables per-subject rate limiting on token creation.
-	// When false (the default), RateLimitRate and RateLimitWindow are ignored.
-	// Note: an explicitly provided RateLimiter always takes effect regardless
-	// of this flag — supplying one is treated as explicit intent.
+	// When false (the default), RateLimitRate and RateLimitWindow are ignored. Note:
+	// an explicitly provided RateLimiter always takes effect regardless of this flag —
+	// supplying one is treated as explicit intent.
 	EnableRateLimit bool `yaml:"enable_rate_limit" json:"enable_rate_limit"`
 	// RateLimitRate is the maximum number of tokens allowed per subject per window.
 	RateLimitRate int `yaml:"rate_limit_rate" json:"rate_limit_rate"`
 	// RateLimitWindow is the duration over which RateLimitRate is measured.
 	RateLimitWindow time.Duration `yaml:"rate_limit_window" json:"rate_limit_window"`
-	// RateLimiter optionally supplies a custom rate limiter. When nil and
-	// EnableRateLimit is true, a built-in limiter is built from the fields above.
-	// Config.Clock applies only to that built-in limiter; a custom RateLimiter
-	// owns its own time source.
-	// Ownership note: Processor.Close closes this limiter; do not share one
-	// limiter instance across processors that may outlive each other — after
-	// one processor closes it, Allow returns false and the others' token
-	// creation fails with ErrRateLimitExceeded.
+	// RateLimiter optionally supplies a custom rate limiter. When nil and EnableRateLimit is true,
+	// a built-in limiter is built from the fields above.
+	// Config.Clock applies only to that built-in limiter;
+	// a custom RateLimiter owns its own time source. Ownership note:
+	// Processor.Close closes this limiter;
+	// do not share one limiter instance across processors that may outlive each other —
+	// after one processor closes it,
+	// Allow returns false and the others' token creation fails with ErrRateLimitExceeded.
 	RateLimiter RateLimitProvider `yaml:"-" json:"-"`
-	// EnableGlobalRateLimit adds a processor-wide token bucket over ALL token
-	// operations (Create/CreateRefresh/Refresh) on top of the per-subject
-	// limit, backstopping the subject-keyed limiter against subjects rotating
-	// faster than keys can be tracked. The global limiter is always built-in —
-	// an injected RateLimiter keeps owning only the subject dimension — and is
-	// scoped to this process; multi-instance deployments need an edge limit of
-	// their own. Zero GlobalRateLimitRate defaults to 10x the effective subject
-	// rate capped at the maxRateLimitRate bound (a backstop, not the primary
-	// constraint); zero GlobalRateLimitWindow defaults to the effective subject
-	// window.
+	// EnableGlobalRateLimit adds a processor-wide token bucket over ALL token operations (Create/CreateRefresh/Refresh) on top of the per-subject limit,
+	// backstopping the subject-keyed limiter against subjects rotating faster than keys can be tracked.
+	// The global limiter is always built-in —
+	// an injected RateLimiter keeps owning only the subject dimension —
+	// and is scoped to this process; multi-instance deployments need an edge limit of their own.
+	// Zero GlobalRateLimitRate defaults to 10x the effective subject rate capped at the maxRateLimitRate bound (a backstop,
+	// not the primary constraint);
+	// zero GlobalRateLimitWindow defaults to the effective subject window.
 	EnableGlobalRateLimit bool `yaml:"enable_global_rate_limit" json:"enable_global_rate_limit"`
-	// GlobalRateLimitRate is the maximum number of token operations allowed
-	// per GlobalRateLimitWindow across all subjects (see EnableGlobalRateLimit).
+	// GlobalRateLimitRate is the maximum number of token operations allowed per GlobalRateLimitWindow across all subjects (see EnableGlobalRateLimit).
 	GlobalRateLimitRate int `yaml:"global_rate_limit_rate" json:"global_rate_limit_rate"`
-	// GlobalRateLimitWindow is the duration over which GlobalRateLimitRate is
-	// measured.
+	// GlobalRateLimitWindow is the duration over which GlobalRateLimitRate is measured.
 	GlobalRateLimitWindow time.Duration `yaml:"global_rate_limit_window" json:"global_rate_limit_window"`
 
 	// Clock provider for time operations (optional, defaults to SystemClock)
 	Clock ClockProvider `yaml:"-" json:"-"`
 }
 
-// typedNilPointer reports whether v is an interface value holding a nil
-// pointer (the typed-nil trap the Config doc warns about). An untyped nil or
-// a non-pointer implementation reports false — both are legitimate values.
+// typedNilPointer reports whether v is an interface value holding a nil pointer (the typed-nil trap the Config doc warns about).
+// An untyped nil or a non-pointer implementation reports false — both are legitimate values.
 // Called only from Config.Validate (once per processor construction).
 func typedNilPointer(v any) bool {
 	if v == nil {
@@ -186,24 +171,35 @@ func typedNilPointer(v any) bool {
 // DefaultConfig returns a Config with sensible defaults.
 // The caller must set SecretKey (for HMAC) or SigningKey (for asymmetric) before use.
 //
-// Production baseline: the security hardening flags (RequireExpiration,
-// RejectRefreshAsAccess, RejectTypMismatch, and the rate-limit switches) all
-// default to false for backward compatibility — see the "Production Security
-// Checklist" section of the README before deploying.
+// Security posture: the hardening flags (RequireExpiration, RequireJTI, RejectRefreshAsAccess,
+// RejectTypMismatch) default to true. Every token this library mints carries exp, jti, token_type,
+// and typ:"JWT",
+// so a deployment that both issues and validates with this library sees no behavior change;
+// the flags govern foreign tokens.
+// Set a flag to false to restore the historical acceptance behavior for foreign tokens of that shape.
+// New fills defaults only for zero-valued non-bool fields — bools keep whatever the caller set,
+// so build on DefaultConfig to get the hardened posture.
+// See docs/BEST_PRACTICES.md for the hardening-defaults migration notes.
 func DefaultConfig() Config {
 	return Config{
-		AccessTokenTTL:  15 * time.Minute,
-		RefreshTokenTTL: 7 * 24 * time.Hour,
-		Issuer:          "jwt-service",
-		SigningMethod:   SigningMethodHS256,
-		Blacklist:       DefaultBlacklistConfig(),
-		RateLimitRate:   100,
-		RateLimitWindow: time.Minute,
+		AccessTokenTTL:        15 * time.Minute,
+		RefreshTokenTTL:       7 * 24 * time.Hour,
+		Issuer:                "jwt-service",
+		SigningMethod:         SigningMethodHS256,
+		RequireExpiration:     true,
+		RequireJTI:            true,
+		RejectRefreshAsAccess: true,
+		RejectTypMismatch:     true,
+		Blacklist:             DefaultBlacklistConfig(),
+		RateLimitRate:         100,
+		RateLimitWindow:       time.Minute,
 	}
 }
 
 // normalizeConfig fills in default values for zero fields.
 // This allows users to provide minimal configuration while still getting sensible defaults.
+// Bools are deliberately not normalized (false is a meaningful explicit value):
+// the hardening flags come from DefaultConfig, not from here.
 func normalizeConfig(c Config) Config {
 	defaults := DefaultConfig()
 
@@ -227,10 +223,10 @@ func normalizeConfig(c Config) Config {
 	}
 	if c.EnableGlobalRateLimit {
 		if c.GlobalRateLimitRate == 0 {
-			// 10x the effective subject rate keeps the global cap a backstop
-			// rather than the primary constraint. Capped at maxRateLimitRate:
-			// a subject rate near the bound would otherwise derive a default
-			// that fails Validate, rejecting inputs that are themselves valid.
+			// 10x the effective subject rate keeps the global cap a backstop rather than the primary constraint.
+			// Capped at maxRateLimitRate:
+			// a subject rate near the bound would otherwise derive a default that fails Validate,
+			// rejecting inputs that are themselves valid.
 			base := c.RateLimitRate
 			if base == 0 {
 				base = defaults.RateLimitRate
@@ -252,10 +248,8 @@ func normalizeConfig(c Config) Config {
 		if c.Blacklist.CleanupInterval == 0 {
 			c.Blacklist.CleanupInterval = defaults.Blacklist.CleanupInterval
 		}
-		// For the built-in store, auto-cleanup is always enabled to prevent
-		// unbounded memory growth. EnableAutoCleanup only takes effect with
-		// a custom BlacklistStore.
-		c.Blacklist.EnableAutoCleanup = true
+		// Auto-cleanup is always on for the built-in store (createManager passes true)
+		// to prevent unbounded memory growth; a custom BlacklistStore owns its own expiry handling.
 	}
 
 	return c
@@ -263,34 +257,34 @@ func normalizeConfig(c Config) Config {
 
 // Validate validates the configuration.
 //
-// Note: New fills in defaults for zero-valued optional fields before
-// validating, so a Config that fails when Validate is called directly may
-// still be accepted by New. Start from DefaultConfig to match New's behavior.
+// Note: New fills in defaults for zero-valued optional fields before validating,
+// so a Config that fails when Validate is called directly may still be accepted by New.
+// Start from DefaultConfig to match New's behavior.
 //
 // Returns errors:
-//   - [ErrInvalidConfig]: nil config, a typed-nil Clock / RateLimiter /
-//     Blacklist.Store pointer, invalid TTL values, or invalid blacklist config
-//   - [ErrInvalidSecretKey]: missing key, key too short, weak key, wrong key type, or ECDSA curve mismatch
+//   - [ErrInvalidConfig]: nil config, a typed-nil Clock / RateLimiter / Blacklist.Store pointer,
+//     invalid TTL values, or invalid blacklist config
+//   - [ErrInvalidSecretKey]: missing key, key too short, weak key, wrong key type,
+//     or ECDSA curve mismatch
 //   - [ErrInvalidSigningMethod]: unrecognized signing method
 func (c *Config) Validate() error {
 	if c == nil {
 		return ErrInvalidConfig
 	}
 
-	// Typed-nil interface guards: a nil *T boxed into an interface field
-	// (Config.Clock, Config.RateLimiter, Config.Blacklist.Store) compares
-	// non-nil, so construction would pass and the first method call would
-	// panic inside the nil implementation — user code, beyond this library's
-	// panic-protection contract. Fail fast here instead (the Config doc
-	// already warns; this makes the mistake loud at construction time).
+	// Typed-nil interface guards: a nil *T boxed into an interface field (Config.Clock,
+	// Config.RateLimiter, Config.Blacklist.Store) compares non-nil,
+	// so construction would pass and the first method call would panic inside the nil implementation —
+	// user code, beyond this library's panic-protection contract.
+	// Fail fast here instead (the Config doc already warns;
+	// this makes the mistake loud at construction time).
 	if typedNilPointer(c.Clock) || typedNilPointer(c.RateLimiter) || typedNilPointer(c.Blacklist.Store) {
 		return fmt.Errorf("%w: Clock / RateLimiter / Blacklist.Store must not be set to typed-nil pointers", ErrInvalidConfig)
 	}
 
 	// Reject an unrecognized signing method before anything else:
-	// validateSigningKey's branches match neither family for an unknown
-	// method and would silently pass, letting downstream errors (TTL,
-	// blacklist, ...) mask the actual problem.
+	// validateSigningKey's branches match neither family for an unknown method and would silently pass,
+	// letting downstream errors (TTL, blacklist, ...) mask the actual problem.
 	if !c.SigningMethod.isValid() {
 		return ErrInvalidSigningMethod
 	}
@@ -315,9 +309,9 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("%w: clock skew must not exceed %s", ErrInvalidConfig, maxClockSkew)
 	}
 
-	// Rate limiting: reject absurd parameters up front. AllowN additionally
-	// guards its refill arithmetic against overflow, so these bounds exist to
-	// fail fast on misconfiguration rather than to guarantee the math.
+	// Rate limiting: reject absurd parameters up front.
+	// AllowN additionally guards its refill arithmetic against overflow,
+	// so these bounds exist to fail fast on misconfiguration rather than to guarantee the math.
 	if c.EnableRateLimit {
 		if c.RateLimitRate < 0 || c.RateLimitWindow < 0 {
 			return fmt.Errorf("%w: rate limit parameters must not be negative", ErrInvalidConfig)
@@ -349,9 +343,9 @@ func (c *Config) Validate() error {
 	return nil
 }
 
-// hmacMinKeyLength returns the minimum HMAC secret length for the method per
-// RFC 7518 §3.2, which requires the key to be at least as long as the hash
-// output: HS256 32 bytes, HS384 48 bytes, HS512 64 bytes.
+// hmacMinKeyLength returns the minimum HMAC secret length for the method per RFC 7518 §3.2,
+// which requires the key to be at least as long as the hash output: HS256 32 bytes,
+// HS384 48 bytes, HS512 64 bytes.
 func hmacMinKeyLength(method SigningMethod) int {
 	switch method {
 	case SigningMethodHS384:
@@ -363,14 +357,14 @@ func hmacMinKeyLength(method SigningMethod) int {
 	}
 }
 
-// validateSigningKey validates the signing key based on the signing method.
-// Precondition: Validate has already confirmed the method is recognized, so
-// exactly one of the two branches below matches.
+// validateSigningKey validates the signing key based on the signing method. Precondition:
+// Validate has already confirmed the method is recognized,
+// so exactly one of the two branches below matches.
 func (c *Config) validateSigningKey() error {
 	switch {
 	case c.SigningMethod.isHMAC():
-		// Exactly one key source: SecretKey (string) or SecretKeyBytes. A
-		// dual-set config is rejected rather than silently preferring one,
+		// Exactly one key source: SecretKey (string) or SecretKeyBytes.
+		// A dual-set config is rejected rather than silently preferring one,
 		// which could mask a stale or wrong key.
 		if len(c.SecretKey) > 0 && c.SecretKeyBytes != nil {
 			return fmt.Errorf("%w: set exactly one of SecretKey / SecretKeyBytes", ErrInvalidConfig)
@@ -403,10 +397,10 @@ func (c *Config) validateSigningKey() error {
 	return nil
 }
 
-// checkRSAKeyShape validates the RSA key invariants shared by the signing-key
-// and verification-key validators: non-nil pointer, non-nil modulus, and the
-// 2048-bit minimum. what names the key's role in error messages ("key" for the
-// signing key, "VerificationKey" for the optional verification key),
+// checkRSAKeyShape validates the RSA key invariants shared by the signing-key and verification-key validators:
+// non-nil pointer, non-nil modulus, and the 2048-bit minimum.
+// what names the key's role in error messages ("key" for the signing key,
+// "VerificationKey" for the optional verification key),
 // reproducing both paths' existing error texts.
 func checkRSAKeyShape(k *rsa.PublicKey, what string) error {
 	if k == nil {
@@ -436,8 +430,8 @@ func validateAsymmetricSigningKey(method SigningMethod, key any) error {
 			return fmt.Errorf("%w: RSA method requires *rsa.PrivateKey, got %T", ErrInvalidSecretKey, key)
 		}
 		if rsaKey == nil {
-			// Typed-nil private key: the shape check would dereference it for
-			// the embedded public part.
+			// Typed-nil private key:
+			// the shape check would dereference it for the embedded public part.
 			return fmt.Errorf("%w: RSA key cannot be nil", ErrInvalidSecretKey)
 		}
 		if err := checkRSAKeyShape(&rsaKey.PublicKey, "key"); err != nil {
@@ -509,9 +503,8 @@ func validateVerificationKey(method SigningMethod, key any) error {
 		if ecdsaKey.Curve == nil {
 			return fmt.Errorf("%w: ECDSA VerificationKey has nil curve", ErrInvalidSecretKey)
 		}
-		// Curve-method match mirrors the signing-key rule (validateECDSACurve):
-		// without it, an ES256 processor with a P-384 verification key passes
-		// New and fails every signature verification at request time.
+		// Curve-method match mirrors the signing-key rule (validateECDSACurve): without it,
+		// an ES256 processor with a P-384 verification key passes New and fails every signature verification at request time.
 		if err := validateECDSACurve(method, ecdsaKey.Curve); err != nil {
 			return fmt.Errorf("verification key: %w", err)
 		}

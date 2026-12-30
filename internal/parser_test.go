@@ -7,11 +7,12 @@ import (
 	"testing"
 )
 
-// Parser tests: fastSplit3, insecure-algorithm classification, the
-// ParseWithClaims and ParseUnverified error matrices, escaped-key headers
-// (the structure-aware fast path reads those), and the genuine slow-path
-// variants (headers the fast walker cannot verify, e.g. nesting beyond
-// maxHeaderWalkDepth) for both the general and HMAC pipelines.
+// Parser tests: fastSplit3, insecure-algorithm classification,
+// the ParseWithClaims and ParseUnverified error matrices,
+// escaped-key headers the structure-aware fast path reads,
+// the genuine slow-path variants (headers the fast walker cannot verify,
+// e.g. nesting beyond maxHeaderWalkDepth) for both the general and HMAC pipelines,
+// and token-size boundary arithmetic.
 
 func TestFastSplit3(t *testing.T) {
 	tests := []struct {
@@ -77,8 +78,8 @@ func TestFastSplit3(t *testing.T) {
 
 func TestIsInsecureAlgorithm(t *testing.T) {
 	tests := []struct {
-		alg        string
-		wantSecure bool
+		alg          string
+		wantInsecure bool
 	}{
 		{"", true},
 		{"none", true},
@@ -106,9 +107,8 @@ func TestIsInsecureAlgorithm(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.alg, func(t *testing.T) {
-			result := isInsecureAlgorithm(tt.alg)
-			if result != tt.wantSecure {
-				t.Errorf("isInsecureAlgorithm(%q) = %v, want %v", tt.alg, result, tt.wantSecure)
+			if got := isInsecureAlgorithm(tt.alg); got != tt.wantInsecure {
+				t.Errorf("isInsecureAlgorithm(%q) = %v, want %v", tt.alg, got, tt.wantInsecure)
 			}
 		})
 	}
@@ -198,65 +198,65 @@ func (e *testError) Error() string {
 }
 
 func TestParseWithClaimsKeyFuncError(t *testing.T) {
-	// Create a valid token first
-	method, err := GetInternalSigningMethod("HS256")
-	if err != nil {
-		t.Fatalf("GetInternalSigningMethod failed: %v", err)
-	}
-	claims := map[string]any{
-		"user_id": "test",
-	}
-	key := []byte("test-secret-key-with-sufficient-length-32bytes")
-	tokenString, err := SignToken("HS256", claims, method, key)
+	tokenString, err := SignToken("HS256", map[string]any{"user_id": "test"},
+		mustInternalMethod(t, "HS256"), testHMACKey)
 	if err != nil {
 		t.Fatalf("Failed to create token: %v", err)
 	}
 
-	// Parse with key function that returns error
 	keyFunc := func(token *Core) (any, error) {
 		return nil, &testError{msg: "test key function error"}
 	}
 
-	parsedClaims := make(map[string]any)
-	_, err = ParseWithClaims(tokenString, &parsedClaims, keyFunc, "")
+	_, err = ParseWithClaims(tokenString, &map[string]any{}, keyFunc, "")
 	if err == nil {
-		t.Error("Expected error from key function")
+		t.Fatal("Expected error from key function")
 	}
 	if !strings.Contains(err.Error(), "failed to get key") {
 		t.Errorf("Expected 'failed to get key' error, got %v", err)
 	}
 }
 
+// TestParseWithClaimsInvalidSignature verifies a wrong-key or tampered signature marks the token invalid (Valid=false) on both pipelines —
+// the generic keyFunc entry and the HMAC entry — rather than erroring.
 func TestParseWithClaimsInvalidSignature(t *testing.T) {
-	// Create a valid token
-	method, err := GetInternalSigningMethod("HS256")
-	if err != nil {
-		t.Fatalf("GetInternalSigningMethod failed: %v", err)
-	}
-	claims := map[string]any{
-		"user_id": "test",
-	}
-	key := []byte("test-secret-key-with-sufficient-length-32bytes")
-	tokenString, err := SignToken("HS256", claims, method, key)
+	tokenString, err := SignToken("HS256", map[string]any{"user_id": "test"},
+		mustInternalMethod(t, "HS256"), testHMACKey)
 	if err != nil {
 		t.Fatalf("Failed to create token: %v", err)
 	}
 
-	// Parse with different key (signature verification should fail)
-	wrongKey := []byte("wrong-secret-key-with-sufficient-length-32bytes")
-	keyFunc := func(token *Core) (any, error) {
-		return wrongKey, nil
-	}
+	t.Run("generic wrong key", func(t *testing.T) {
+		wrongKey := []byte("wrong-secret-key-with-sufficient-length-32bytes")
+		keyFunc := func(token *Core) (any, error) {
+			return wrongKey, nil
+		}
 
-	parsedClaims := make(map[string]any)
-	parsedToken, err := ParseWithClaims(tokenString, &parsedClaims, keyFunc, "")
-	if err != nil {
-		t.Fatalf("Parse should not return error, got %v", err)
-	}
+		parsedClaims := make(map[string]any)
+		parsedToken, err := ParseWithClaims(tokenString, &parsedClaims, keyFunc, "")
+		if err != nil {
+			t.Fatalf("Parse should not return error, got %v", err)
+		}
+		if parsedToken.Valid {
+			t.Error("Token should not be valid with wrong key")
+		}
+	})
 
-	if parsedToken.Valid {
-		t.Error("Token should not be valid with wrong key")
-	}
+	t.Run("HMAC tampered signature", func(t *testing.T) {
+		header := escapedAlgHeaderBytes("HS256")
+		headerB64 := base64.RawURLEncoding.EncodeToString(header)
+		payloadB64 := base64.RawURLEncoding.EncodeToString([]byte(`{"sub":"test"}`))
+		tampered := headerB64 + "." + payloadB64 + ".aW52YWxpZHNpZ25hdHVyZQ"
+
+		core, err := ParseWithClaimsHMAC(tampered, &map[string]any{}, testHMACKey, "HS256")
+		if err != nil {
+			t.Fatalf("ParseWithClaimsHMAC failed: %v", err)
+		}
+		defer ReleaseCore(core)
+		if core.Valid {
+			t.Error("Expected invalid token due to tampered signature")
+		}
+	})
 }
 
 func TestParseUnverifiedErrors(t *testing.T) {
@@ -296,8 +296,15 @@ func TestParseUnverifiedErrors(t *testing.T) {
 			wantErr:     "failed to decode claims",
 		},
 		{
-			// ParseUnverified runs the duplicate-alg rejection too (it shares
-			// the header policy with the verified paths).
+			// Structural parity with the verified paths:
+			// a token with an empty signature segment is not a JWT (RFC 7519 requires three parts),
+			// so inspection is rejected where verification would reject it.
+			name:        "empty signature segment",
+			tokenString: "eyJhbGciOiJIUzI1NiJ9.e30.",
+			wantErr:     "empty signature",
+		},
+		{
+			// ParseUnverified runs the duplicate-alg rejection too (it shares the header policy with the verified paths).
 			name:        "duplicate alg header",
 			tokenString: "eyJhbGciOiJIUzI1NiIsImFsZyI6IkhTMzg0In0.e30.c2ln",
 			wantErr:     "duplicate alg",
@@ -306,8 +313,7 @@ func TestParseUnverifiedErrors(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			claims := make(map[string]any)
-			err := ParseUnverified(tt.tokenString, claims)
+			err := ParseUnverified(tt.tokenString, &map[string]any{})
 			if err == nil {
 				t.Error("Expected error, got nil")
 			} else if !strings.Contains(err.Error(), tt.wantErr) {
@@ -319,10 +325,9 @@ func TestParseUnverifiedErrors(t *testing.T) {
 
 // --- Escaped-key headers (fast path) and unverifiable headers (slow path) ---
 
-// TestParseNestedAlgHeaderFallsBack guards the header-walk fallback: a legal
-// header whose nested object holds an "alg" key before the real one must not
-// confuse the structure-aware fast scan (values are skipped as units), and
-// the token still parses.
+// TestParseNestedAlgHeaderFallsBack guards the header-walk fallback:
+// a legal header whose nested object holds an "alg" key before the real one must not confuse the structure-aware fast scan,
+// which skips values as units, and the token still parses — on both pipelines.
 func TestParseNestedAlgHeaderFallsBack(t *testing.T) {
 	header := `{"info":{"alg":"FAKE"},"alg":"HS256"}` // legal JSON, real alg last
 	headerSeg := base64.RawURLEncoding.EncodeToString([]byte(header))
@@ -339,30 +344,79 @@ func TestParseNestedAlgHeaderFallsBack(t *testing.T) {
 	// SignToHMAC writes the base64-encoded signature; n is its length.
 	token := signingString + "." + string(sig[:n])
 
-	got := map[string]any{}
-	core, err := ParseWithClaimsHMAC(token, &got, key, "HS256")
-	if err != nil {
-		t.Fatalf("ParseWithClaimsHMAC should fall back and succeed, got %v", err)
+	t.Run("generic", func(t *testing.T) {
+		got := map[string]any{}
+		core, err := ParseWithClaims(token, &got, func(*Core) (any, error) {
+			return key, nil
+		}, "HS256")
+		if err != nil {
+			t.Fatalf("ParseWithClaims should fall back and succeed, got %v", err)
+		}
+		defer ReleaseCore(core)
+		if !core.Valid {
+			t.Fatal("generic path: token should be valid after fallback")
+		}
+		if got["sub"] != "nested-alg-user" {
+			t.Fatalf("claims not decoded, got %v", got)
+		}
+	})
+
+	t.Run("HMAC", func(t *testing.T) {
+		got := map[string]any{}
+		core, err := ParseWithClaimsHMAC(token, &got, key, "HS256")
+		if err != nil {
+			t.Fatalf("ParseWithClaimsHMAC should fall back and succeed, got %v", err)
+		}
+		defer ReleaseCore(core)
+		if !core.Valid {
+			t.Fatal("token should be valid after slow-path fallback")
+		}
+		if got["sub"] != "nested-alg-user" {
+			t.Fatalf("claims not decoded, got %v", got)
+		}
+	})
+}
+
+// TestFastCanonicalHeader pins the canonical-header fast path:
+// the exact precomputed header bytes this package issues must resolve to the same header facts DecodeHeaderAlg's strict walk derives,
+// and any other header segment (canonical for another algorithm, empty expectedAlg,
+// foreign JSON) must defer to the walk.
+func TestFastCanonicalHeader(t *testing.T) {
+	algs := []string{
+		"HS256", "HS384", "HS512",
+		"RS256", "RS384", "RS512",
+		"PS256", "PS384", "PS512",
+		"ES256", "ES384", "ES512",
 	}
-	defer ReleaseCore(core)
-	if !core.Valid {
-		t.Fatal("token should be valid after slow-path fallback")
-	}
-	if got["sub"] != "nested-alg-user" {
-		t.Fatalf("claims not decoded, got %v", got)
+	for _, alg := range algs {
+		canonical := precomputedHeaders[alg]
+		gotAlg, typ, typPresent, critPresent, fastSafe, ok := fastCanonicalHeader(canonical, alg)
+		if !ok {
+			t.Fatalf("%s: canonical header must take the fast path", alg)
+		}
+		if gotAlg != alg || typ != "JWT" || !typPresent || critPresent || !fastSafe {
+			t.Fatalf("%s: fast facts mismatch: alg=%q typ=%q typPresent=%v crit=%v fastSafe=%v",
+				alg, gotAlg, typ, typPresent, critPresent, fastSafe)
+		}
+		// The walk must agree with the shortcut on the same bytes.
+		walg, wtyp, wtypPresent, wcritPresent, wfastSafe := DecodeHeaderAlg(canonical)
+		if walg != gotAlg || wtyp != typ || wtypPresent != typPresent || wcritPresent != critPresent || wfastSafe != fastSafe {
+			t.Fatalf("%s: walk disagrees with canonical shortcut: walk alg=%q typ=%q typPresent=%v crit=%v fastSafe=%v",
+				alg, walg, wtyp, wtypPresent, wcritPresent, wfastSafe)
+		}
 	}
 
-	// The generic (keyFunc) entry point must fall back the same way.
-	got2 := map[string]any{}
-	core2, err := ParseWithClaims(token, &got2, func(*Core) (any, error) {
-		return key, nil
-	}, "HS256")
-	if err != nil {
-		t.Fatalf("ParseWithClaims should fall back and succeed, got %v", err)
-	}
-	defer ReleaseCore(core2)
-	if !core2.Valid {
-		t.Fatal("generic path: token should be valid after fallback")
+	for _, tc := range []struct{ part1, expectedAlg string }{
+		{precomputedHeaders["HS384"], "HS256"}, // canonical for another algorithm
+		{precomputedHeaders["HS256"], ""},      // empty expectedAlg: no canonical form applies
+		{"", "HS256"},                          // empty segment
+		{"", "CUSTOM"},                         // empty segment + unregistered alg: the map miss must not match an empty part1
+		{"e30", "CUSTOM"},                      // "{}" with unregistered alg: no canonical form exists
+		{"e30", "HS256"},                       // "{}" — legal JSON, not canonical
+	} {
+		if _, _, _, _, _, ok := fastCanonicalHeader(tc.part1, tc.expectedAlg); ok {
+			t.Fatalf("fastCanonicalHeader(%q, %q) must defer to the walk", tc.part1, tc.expectedAlg)
+		}
 	}
 }
 
@@ -374,10 +428,9 @@ func buildTokenWithHeader(t *testing.T, headerJSON, payload, signature string) s
 	return headerB64 + "." + payloadB64 + "." + signature
 }
 
-// escapedAlgHeaderBytes returns a JSON header where the "alg" KEY is
-// unicode-escaped (the value stays plain). The structure-aware fast path
-// unescapes keys, so these tokens parse on the FAST path — the tests below
-// pin that key-unescaping contract.
+// escapedAlgHeaderBytes returns a JSON header where the "alg" KEY is unicode-escaped (the value stays plain).
+// The structure-aware fast path unescapes keys, so these tokens parse on the FAST path —
+// the tests below pin that key-unescaping contract.
 func escapedAlgHeaderBytes(alg string) []byte {
 	prefix := []byte("{\"" +
 		string([]byte{0x5c, 0x75, 0x30, 0x30, 0x36, 0x31}) +
@@ -387,49 +440,91 @@ func escapedAlgHeaderBytes(alg string) []byte {
 	return prefix
 }
 
-// slowPathHeaderBytes is the historical name for escapedAlgHeaderBytes; the
-// slow-path error tables below still build their fixtures with it.
-func slowPathHeaderBytes(alg string) []byte {
-	return escapedAlgHeaderBytes(alg)
-}
-
-func buildSlowPathToken(t *testing.T, method Method, key []byte, payload string) string {
-	t.Helper()
-	header := escapedAlgHeaderBytes("HS256")
-	headerB64 := base64.RawURLEncoding.EncodeToString(header)
-	payloadB64 := base64.RawURLEncoding.EncodeToString([]byte(payload))
-	signingString := headerB64 + "." + payloadB64
-	sig, err := method.Sign(signingString, key)
-	if err != nil {
-		t.Fatalf("Sign failed: %v", err)
-	}
-	return signingString + "." + sig
-}
-
-// deepNestedHeaderJSON builds a header whose "nest" value is nested one level
-// beyond maxHeaderWalkDepth: the fast walker bails (ok=false), while
-// encoding/json (depth limit 10000) decodes it fine — the genuine slow-path
-// vehicle now that escaped keys are read by the fast path.
+// deepNestedHeaderJSON builds a header whose "nest" value is nested one level beyond maxHeaderWalkDepth:
+// the fast walker bails (ok=false), while encoding/json (depth limit 10000) decodes it fine —
+// the genuine slow-path vehicle now that escaped keys are read by the fast path.
 func deepNestedHeaderJSON(depth int) string {
 	deep := strings.Repeat(`{"n":`, depth) + "1" + strings.Repeat("}", depth)
 	return `{"nest":` + deep + `,"alg":"HS256","typ":"JWT"}`
 }
 
-// TestParseSlowPathDeepNestedHeader drives parseSlowPath's success and
-// keyFunc-error tails, unreachable via escaped-key headers since the fast
-// path became key-unescaping: a header nested beyond the walker's depth
-// bound falls to the slow path, whose full map decode succeeds.
-func TestParseSlowPathDeepNestedHeader(t *testing.T) {
-	key := []byte("test-secret-key-with-sufficient-length-32bytes")
-	method, err := GetInternalSigningMethod("HS256")
-	if err != nil {
-		t.Fatalf("GetInternalSigningMethod failed: %v", err)
+// TestParseFastPathEscapedKeys pins the fast-path key-unescaping contract on both pipelines:
+// a unicode-escaped "alg" key parses like encoding/json would,
+// with and without extra header fields,
+// and the header map stays undecoded (Core.Alg carries the cached algorithm by design).
+func TestParseFastPathEscapedKeys(t *testing.T) {
+	method := mustInternalMethod(t, "HS256")
+
+	// Append extra fields before the closing brace of the escaped-key header.
+	extraHeader := func() []byte {
+		base := escapedAlgHeaderBytes("HS256")
+		header := make([]byte, 0, len(base)+30)
+		header = append(header, base[:len(base)-1]...)
+		return append(header, []byte(`,"kid":"test-key","x5t":"abc"}`)...)
 	}
 
+	tests := []struct {
+		name   string
+		entry  string // "generic" | "hmac"
+		header []byte
+		userID string
+	}{
+		{"generic plain", "generic", escapedAlgHeaderBytes("HS256"), "plain_generic"},
+		{"HMAC plain", "hmac", escapedAlgHeaderBytes("HS256"), "plain_hmac"},
+		{"generic with extra fields", "generic", extraHeader(), "extra_generic"},
+		{"HMAC with extra fields", "hmac", extraHeader(), "extra_hmac"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			headerB64 := base64.RawURLEncoding.EncodeToString(tt.header)
+			payloadB64 := base64.RawURLEncoding.EncodeToString([]byte(`{"user_id":"` + tt.userID + `","role":"admin"}`))
+			signingString := headerB64 + "." + payloadB64
+			sig, err := method.Sign(signingString, testHMACKey)
+			if err != nil {
+				t.Fatalf("Sign failed: %v", err)
+			}
+			tokenString := signingString + "." + sig
+
+			claims := make(map[string]any)
+			var core *Core
+			if tt.entry == "generic" {
+				core, err = ParseWithClaims(tokenString, &claims, func(*Core) (any, error) { return testHMACKey, nil }, "")
+			} else {
+				core, err = ParseWithClaimsHMAC(tokenString, &claims, testHMACKey, "HS256")
+			}
+			if err != nil {
+				t.Fatalf("Parse (%s entry) failed: %v", tt.entry, err)
+			}
+			defer ReleaseCore(core)
+
+			if !core.Valid {
+				t.Error("Expected valid token")
+			}
+			if core.Alg != "HS256" {
+				t.Errorf("Expected Alg=HS256, got %q", core.Alg)
+			}
+			if uid, _ := claims["user_id"].(string); uid != tt.userID {
+				t.Errorf("user_id = %v, want %q", claims["user_id"], tt.userID)
+			}
+			// The fast path never decodes the header map —
+			// extra fields must not appear even when present in the header JSON.
+			if kid, _ := core.Header["kid"].(string); kid != "" {
+				t.Errorf("fast path must not decode the header map; got Header[kid]=%v", core.Header["kid"])
+			}
+		})
+	}
+}
+
+// TestParseSlowPathDeepNestedHeader drives parseSlowPath's success and keyFunc-error tails,
+// unreachable via escaped-key headers since the fast path became key-unescaping:
+// a header nested beyond the walker's depth bound falls to the slow path,
+// whose full map decode succeeds.
+func TestParseSlowPathDeepNestedHeader(t *testing.T) {
 	headerB64 := base64.RawURLEncoding.EncodeToString([]byte(deepNestedHeaderJSON(maxHeaderWalkDepth + 1)))
 	payloadB64 := base64.RawURLEncoding.EncodeToString([]byte(`{"sub":"deep-nest"}`))
 	signingString := headerB64 + "." + payloadB64
-	sig, err := method.Sign(signingString, key)
+	sig, err := mustInternalMethod(t, "HS256").Sign(signingString, testHMACKey)
 	if err != nil {
 		t.Fatalf("Sign failed: %v", err)
 	}
@@ -437,7 +532,7 @@ func TestParseSlowPathDeepNestedHeader(t *testing.T) {
 
 	t.Run("generic success tail", func(t *testing.T) {
 		claims := map[string]any{}
-		core, err := ParseWithClaims(token, &claims, func(*Core) (any, error) { return key, nil }, "")
+		core, err := ParseWithClaims(token, &claims, func(*Core) (any, error) { return testHMACKey, nil }, "")
 		if err != nil {
 			t.Fatalf("slow-path parse must succeed, err = %v", err)
 		}
@@ -460,8 +555,7 @@ func TestParseSlowPathDeepNestedHeader(t *testing.T) {
 	})
 
 	t.Run("HMAC success tail", func(t *testing.T) {
-		claims := map[string]any{}
-		core, err := ParseWithClaimsHMAC(token, &claims, key, "HS256")
+		core, err := ParseWithClaimsHMAC(token, &map[string]any{}, testHMACKey, "HS256")
 		if err != nil {
 			t.Fatalf("slow-path HMAC parse must succeed, err = %v", err)
 		}
@@ -472,265 +566,94 @@ func TestParseSlowPathDeepNestedHeader(t *testing.T) {
 	})
 }
 
-func TestParseEscapedAlgKey(t *testing.T) {
-	method, err := GetInternalSigningMethod("HS256")
-	if err != nil {
-		t.Fatalf("GetInternalSigningMethod failed: %v", err)
-	}
-	key := []byte("test-secret-key-with-sufficient-length-32bytes")
-
-	tokenString := buildSlowPathToken(t, method, key, `{"user_id":"slowpath_test"}`)
-
-	claims := make(map[string]any)
-	keyFunc := func(token *Core) (any, error) { return key, nil }
-
-	core, err := ParseWithClaims(tokenString, &claims, keyFunc, "")
-	if err != nil {
-		t.Fatalf("ParseWithClaims (slow path) failed: %v", err)
-	}
-	defer ReleaseCore(core)
-
-	if !core.Valid {
-		t.Error("Expected valid token")
-	}
-	if core.Alg != "HS256" {
-		t.Errorf("Expected Alg=HS256, got %q", core.Alg)
-	}
-	if uid, _ := claims["user_id"].(string); uid != "slowpath_test" {
-		t.Errorf("Expected user_id=slowpath_test, got %v", claims["user_id"])
-	}
-}
-
+// TestParseSlowPathErrors drives the slow-path error branches on both pipelines:
+// missing/empty alg, alg appearing only inside a value,
+// insecure and unsupported algorithms delivered via unicode-escaped keys,
+// invalid header JSON (generic only — the shared walker cases),
+// and the HMAC entry's expected-alg mismatch.
 func TestParseSlowPathErrors(t *testing.T) {
-	tests := []struct {
-		name    string
-		token   func() string
-		wantErr string
-	}{
-		{
-			name: "header with no alg field",
-			token: func() string {
-				return buildTokenWithHeader(t,
-					`{"typ":"JWT","kid":"abc"}`,
-					`{"sub":"test"}`,
-					"fakesignature")
-			},
-			wantErr: "missing or invalid algorithm",
-		},
-		{
-			name: "empty header JSON object",
-			token: func() string {
-				return buildTokenWithHeader(t,
-					`{}`,
-					`{"sub":"test"}`,
-					"fakesignature")
-			},
-			wantErr: "empty header",
-		},
-		{
-			name: "header with alg in value but not as key",
-			token: func() string {
-				return buildTokenWithHeader(t,
-					`{"typ":"JWT","kid":"alg"}`,
-					`{"sub":"test"}`,
-					"fakesignature")
-			},
-			wantErr: "missing or invalid algorithm",
-		},
-		{
-			name: "header with insecure algorithm via unicode escape",
-			token: func() string {
-				header := slowPathHeaderBytes("NONE")
-				headerB64 := base64.RawURLEncoding.EncodeToString(header)
-				payloadB64 := base64.RawURLEncoding.EncodeToString([]byte(`{"sub":"test"}`))
-				return headerB64 + "." + payloadB64 + ".fakesig"
-			},
-			wantErr: "insecure algorithm",
-		},
-		{
-			name: "header with unsupported algorithm via unicode escape",
-			token: func() string {
-				header := slowPathHeaderBytes("XYZ999")
-				headerB64 := base64.RawURLEncoding.EncodeToString(header)
-				payloadB64 := base64.RawURLEncoding.EncodeToString([]byte(`{"sub":"test"}`))
-				return headerB64 + "." + payloadB64 + ".fakesig"
-			},
-			wantErr: "unsupported signing method",
-		},
-		{
-			name: "invalid JSON in header",
-			token: func() string {
-				return buildTokenWithHeader(t,
-					`{broken json`,
-					`{"sub":"test"}`,
-					"fakesignature")
-			},
-			wantErr: "failed to decode header",
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			claims := make(map[string]any)
-			keyFunc := func(token *Core) (any, error) {
-				return []byte("test-secret-key-with-sufficient-length-32bytes"), nil
-			}
-			_, err := ParseWithClaims(tt.token(), &claims, keyFunc, "")
-			if err == nil {
-				t.Error("Expected error, got nil")
-			} else if !strings.Contains(err.Error(), tt.wantErr) {
-				t.Errorf("Expected error containing %q, got %q", tt.wantErr, err.Error())
-			}
-		})
-	}
-}
-
-func TestParseWithEscapedAlgKeyAndExtraFields(t *testing.T) {
-	method, err := GetInternalSigningMethod("HS256")
-	if err != nil {
-		t.Fatalf("GetInternalSigningMethod failed: %v", err)
-	}
-	key := []byte("test-secret-key-with-sufficient-length-32bytes")
-
-	// Unicode-escaped alg + extra header fields. The structure-aware fast
-	// path unescapes keys and reads alg exactly like encoding/json's map
-	// decode, so this token parses on the fast path; the header map stays
-	// unparsed by design — Core.Alg carries the cached algorithm.
-	baseHeader := slowPathHeaderBytes("HS256")
-	// Append extra field before closing brace
-	header := make([]byte, 0, len(baseHeader)+30)
-	header = append(header, baseHeader[:len(baseHeader)-1]...) // remove closing }
-	header = append(header, []byte(`,"kid":"test-key","x5t":"abc"}`)...)
-	headerB64 := base64.RawURLEncoding.EncodeToString(header)
-	payload := `{"user_id":"extra_fields_test","role":"admin"}`
-	payloadB64 := base64.RawURLEncoding.EncodeToString([]byte(payload))
-
-	signingString := headerB64 + "." + payloadB64
-	sig, err := method.Sign(signingString, key)
-	if err != nil {
-		t.Fatalf("Sign failed: %v", err)
-	}
-	tokenString := signingString + "." + sig
-
-	claims := make(map[string]any)
-	keyFunc := func(token *Core) (any, error) { return key, nil }
-
-	core, err := ParseWithClaims(tokenString, &claims, keyFunc, "")
-	if err != nil {
-		t.Fatalf("ParseWithClaims failed: %v", err)
-	}
-	defer ReleaseCore(core)
-
-	if !core.Valid {
-		t.Error("Expected valid token")
-	}
-	if core.Alg != "HS256" {
-		t.Errorf("Expected Alg=HS256, got %q", core.Alg)
-	}
-	if kid, _ := core.Header["kid"].(string); kid != "" {
-		t.Errorf("fast path must not decode the header map; got Header[kid]=%v", core.Header["kid"])
-	}
-	if uid, _ := claims["user_id"].(string); uid != "extra_fields_test" {
-		t.Errorf("Expected user_id=extra_fields_test, got %v", claims["user_id"])
-	}
-}
-
-// (TestParseSlowPathInvalidSignature and TestParseSlowPathKeyFuncError
-// removed: since the fast path unescapes keys, their escaped-key fixtures
-// route through the fast path, duplicating TestParseWithClaimsInvalidSignature
-// and TestParseWithClaimsKeyFuncError. The genuine slow-path keyFunc tail is
-// covered by TestParseSlowPathDeepNestedHeader.)
-
-// TestParseEscapedAlgKeyHMAC routes a unicode-escaped-key header through
-// ParseWithClaimsHMAC — the fast path reads it and the token verifies.
-func TestParseEscapedAlgKeyHMAC(t *testing.T) {
-	method, err := GetInternalSigningMethod("HS256")
-	if err != nil {
-		t.Fatalf("GetInternalSigningMethod failed: %v", err)
-	}
-	key := []byte("test-secret-key-with-sufficient-length-32bytes")
-
-	tokenString := buildSlowPathToken(t, method, key, `{"user_id":"hmac_slow"}`)
-
-	claims := make(map[string]any)
-	core, err := ParseWithClaimsHMAC(tokenString, &claims, key, "HS256")
-	if err != nil {
-		t.Fatalf("ParseWithClaimsHMAC failed: %v", err)
-	}
-	defer ReleaseCore(core)
-
-	if !core.Valid {
-		t.Error("Expected valid token")
-	}
-	if core.Alg != "HS256" {
-		t.Errorf("Expected Alg=HS256, got %q", core.Alg)
-	}
-	if uid, _ := claims["user_id"].(string); uid != "hmac_slow" {
-		t.Errorf("Expected user_id=hmac_slow, got %v", claims["user_id"])
-	}
-}
-
-// TestParseHMACInvalidSignature verifies a tampered signature marks the HMAC
-// token invalid (rather than erroring).
-func TestParseHMACInvalidSignature(t *testing.T) {
-	header := slowPathHeaderBytes("HS256")
-	headerB64 := base64.RawURLEncoding.EncodeToString(header)
-	payloadB64 := base64.RawURLEncoding.EncodeToString([]byte(`{"sub":"test"}`))
-	tokenString := headerB64 + "." + payloadB64 + ".aW52YWxpZHNpZ25hdHVyZQ"
-
-	claims := make(map[string]any)
-	core, err := ParseWithClaimsHMAC(tokenString, &claims,
-		[]byte("test-secret-key-with-sufficient-length-32bytes"), "HS256")
-	if err != nil {
-		t.Fatalf("ParseWithClaimsHMAC failed: %v", err)
-	}
-	defer ReleaseCore(core)
-
-	if core.Valid {
-		t.Error("Expected invalid token due to wrong signature")
-	}
-}
-
-// TestParseSlowPathHMACErrors drives the slow-path error branches that the
-// valid-path test does not reach: alg mismatch, insecure alg, unsupported alg,
-// missing alg, and empty header.
-func TestParseSlowPathHMACErrors(t *testing.T) {
-	key := []byte("test-secret-key-with-sufficient-length-32bytes")
-
-	tokenWithAlg := func(alg string) string {
-		headerB64 := base64.RawURLEncoding.EncodeToString(slowPathHeaderBytes(alg))
+	escapedKeyToken := func(alg string) string {
+		headerB64 := base64.RawURLEncoding.EncodeToString(escapedAlgHeaderBytes(alg))
 		payloadB64 := base64.RawURLEncoding.EncodeToString([]byte(`{"sub":"test"}`))
 		return headerB64 + "." + payloadB64 + ".fakesig"
 	}
 
 	tests := []struct {
 		name        string
+		entry       string // "generic" | "hmac"
 		token       func() string
 		expectedAlg string
 		wantErr     string
 	}{
 		{
-			name:        "algorithm mismatch",
-			token:       func() string { return tokenWithAlg("HS384") },
+			name:  "generic missing alg field",
+			entry: "generic",
+			token: func() string {
+				return buildTokenWithHeader(t, `{"typ":"JWT","kid":"abc"}`, `{"sub":"test"}`, "fakesignature")
+			},
+			wantErr: "missing or invalid algorithm",
+		},
+		{
+			name:  "generic empty header JSON object",
+			entry: "generic",
+			token: func() string {
+				return buildTokenWithHeader(t, `{}`, `{"sub":"test"}`, "fakesignature")
+			},
+			wantErr: "empty header",
+		},
+		{
+			name:  "generic alg in value but not as key",
+			entry: "generic",
+			token: func() string {
+				return buildTokenWithHeader(t, `{"typ":"JWT","kid":"alg"}`, `{"sub":"test"}`, "fakesignature")
+			},
+			wantErr: "missing or invalid algorithm",
+		},
+		{
+			name:    "generic insecure algorithm via unicode escape",
+			entry:   "generic",
+			token:   func() string { return escapedKeyToken("NONE") },
+			wantErr: "insecure algorithm",
+		},
+		{
+			name:    "generic unsupported algorithm via unicode escape",
+			entry:   "generic",
+			token:   func() string { return escapedKeyToken("XYZ999") },
+			wantErr: "unsupported signing method",
+		},
+		{
+			name:  "generic invalid JSON in header",
+			entry: "generic",
+			token: func() string {
+				return buildTokenWithHeader(t, `{broken json`, `{"sub":"test"}`, "fakesignature")
+			},
+			wantErr: "failed to decode header",
+		},
+		{
+			name:        "HMAC algorithm mismatch",
+			entry:       "hmac",
+			token:       func() string { return escapedKeyToken("HS384") },
 			expectedAlg: "HS256",
 			wantErr:     "does not match",
 		},
 		{
-			// expectedAlg must equal the alg so the HMAC slow path's mismatch
-			// check is bypassed and the insecure-algorithm branch is reached.
-			name:        "insecure algorithm",
-			token:       func() string { return tokenWithAlg("NONE") },
+			// expectedAlg must equal the alg so the HMAC slow path's mismatch check is bypassed and the insecure-algorithm branch is reached.
+			name:        "HMAC insecure algorithm",
+			entry:       "hmac",
+			token:       func() string { return escapedKeyToken("NONE") },
 			expectedAlg: "NONE",
 			wantErr:     "insecure algorithm",
 		},
 		{
-			name:        "unsupported algorithm",
-			token:       func() string { return tokenWithAlg("XYZ999") },
+			name:        "HMAC unsupported algorithm",
+			entry:       "hmac",
+			token:       func() string { return escapedKeyToken("XYZ999") },
 			expectedAlg: "XYZ999",
 			wantErr:     "unsupported signing method",
 		},
 		{
-			name: "missing algorithm",
+			name:  "HMAC missing algorithm",
+			entry: "hmac",
 			token: func() string {
 				return buildTokenWithHeader(t, `{"typ":"JWT","kid":"abc"}`, `{"sub":"test"}`, "fakesig")
 			},
@@ -738,7 +661,8 @@ func TestParseSlowPathHMACErrors(t *testing.T) {
 			wantErr:     "missing or invalid algorithm",
 		},
 		{
-			name: "empty header",
+			name:  "HMAC empty header",
+			entry: "hmac",
 			token: func() string {
 				return buildTokenWithHeader(t, `{}`, `{"sub":"test"}`, "fakesig")
 			},
@@ -750,7 +674,13 @@ func TestParseSlowPathHMACErrors(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			claims := make(map[string]any)
-			_, err := ParseWithClaimsHMAC(tt.token(), &claims, key, tt.expectedAlg)
+			var err error
+			if tt.entry == "generic" {
+				keyFunc := func(*Core) (any, error) { return testHMACKey, nil }
+				_, err = ParseWithClaims(tt.token(), &claims, keyFunc, "")
+			} else {
+				_, err = ParseWithClaimsHMAC(tt.token(), &claims, testHMACKey, tt.expectedAlg)
+			}
 			if err == nil {
 				t.Fatal("Expected error, got nil")
 			}
@@ -763,8 +693,8 @@ func TestParseSlowPathHMACErrors(t *testing.T) {
 
 // --- Boundary additions: previously-unreached branches ---
 
-// TestSplitTokenEmptySignature covers splitToken's empty-third-segment branch
-// ("a.b."): neither the error tables nor the fuzz seeds reached it.
+// TestSplitTokenEmptySignature covers splitToken's empty-third-segment branch ("a.b."):
+// neither the error tables nor the fuzz seeds reached it.
 func TestSplitTokenEmptySignature(t *testing.T) {
 	if _, _, _, err := splitToken("a.b."); err != errEmptySignature {
 		t.Errorf("splitToken(a.b.) err = %v, want errEmptySignature", err)
@@ -779,9 +709,8 @@ func TestSplitTokenEmptySignature(t *testing.T) {
 	}
 }
 
-// TestResolveFastClaimsFallbackBranches covers resolveFastClaims' two
-// decline branches (unregistered algorithm, undecodable claims segment) plus
-// the enforceAlg=false bypass.
+// TestResolveFastClaimsFallbackBranches covers resolveFastClaims' two decline branches (unregistered algorithm,
+// undecodable claims segment) plus the enforceAlg=false bypass.
 func TestResolveFastClaimsFallbackBranches(t *testing.T) {
 	if _, err := resolveFastClaims("HS999", "HS999", true, "e30", &map[string]any{}); err == nil {
 		t.Error("unknown algorithm should fail the registry lookup")
@@ -794,10 +723,10 @@ func TestResolveFastClaimsFallbackBranches(t *testing.T) {
 	}
 }
 
-// TestParseClaimsSegmentDecodeError drives the claims-decode failure: a
-// structurally valid token whose payload segment is not base64.
+// TestParseClaimsSegmentDecodeError drives the claims-decode failure:
+// a structurally valid token whose payload segment is not base64.
 func TestParseClaimsSegmentDecodeError(t *testing.T) {
-	hdr := base64.RawURLEncoding.EncodeToString(slowPathHeaderBytes("HS256"))
+	hdr := base64.RawURLEncoding.EncodeToString(escapedAlgHeaderBytes("HS256"))
 	token := hdr + ".!!!not-base64!!!." + "c2ln"
 	keyFunc := func(*Core) (any, error) { return []byte("k"), nil }
 	if _, err := ParseWithClaims(token, &map[string]any{}, keyFunc, ""); err == nil {
@@ -805,17 +734,13 @@ func TestParseClaimsSegmentDecodeError(t *testing.T) {
 	}
 }
 
-// TestParseUnverifiedDecodesClaims covers ParseUnverified's success path: the
-// payload is decoded into the caller's claims value without any signature
-// check. The function returns only an error — no Core is assembled, since the
-// sole production caller discards one.
+// TestParseUnverifiedDecodesClaims covers ParseUnverified's success path:
+// the payload is decoded into the caller's claims value without any signature check.
+// The function returns only an error — no Core is assembled,
+// since the sole production caller discards one.
 func TestParseUnverifiedDecodesClaims(t *testing.T) {
-	hm, err := GetInternalSigningMethod("HS256")
-	if err != nil {
-		t.Fatalf("GetInternalSigningMethod failed: %v", err)
-	}
-	key := []byte("test-secret-key-with-sufficient-length-32bytes")
-	tokenString, err := SignTokenHMAC("HS256", map[string]any{"sub": "pu"}, hm, key)
+	tokenString, err := SignTokenHMAC("HS256", map[string]any{"sub": "pu"},
+		mustInternalMethod(t, "HS256"), testHMACKey)
 	if err != nil {
 		t.Fatalf("SignTokenHMAC failed: %v", err)
 	}
@@ -829,8 +754,8 @@ func TestParseUnverifiedDecodesClaims(t *testing.T) {
 	}
 }
 
-// TestParseUnverifiedEmptyHeader covers the errEmptyHeader branch: a token
-// whose header segment decodes to an empty JSON object.
+// TestParseUnverifiedEmptyHeader covers the errEmptyHeader branch:
+// a token whose header segment decodes to an empty JSON object.
 func TestParseUnverifiedEmptyHeader(t *testing.T) {
 	token := base64.RawURLEncoding.EncodeToString([]byte("{}")) + ".e30.c2ln"
 	if err := ParseUnverified(token, &map[string]any{}); err != errEmptyHeader {
@@ -838,14 +763,11 @@ func TestParseUnverifiedEmptyHeader(t *testing.T) {
 	}
 }
 
-// TestVerifyAndReturnHMACDefensiveBranch covers the non-HMAC-method guard in
-// verifyAndReturnHMAC: unreachable via the public paths, but the pooled Core
-// must still be released rather than dropped.
+// TestVerifyAndReturnHMACDefensiveBranch covers the non-HMAC-method guard in verifyAndReturnHMAC:
+// unreachable via the public paths,
+// but the pooled Core must still be released rather than dropped.
 func TestVerifyAndReturnHMACDefensiveBranch(t *testing.T) {
-	rsaMethod, err := GetInternalSigningMethod("RS256")
-	if err != nil {
-		t.Fatalf("GetInternalSigningMethod(RS256) failed: %v", err)
-	}
+	rsaMethod := mustInternalMethod(t, "RS256")
 	token := newPooledCore("a.b", "c", "HS256", &map[string]any{})
 	core, err := verifyAndReturnHMAC(token, "a", "b", "c", rsaMethod, []byte("k"))
 	if err == nil {
@@ -857,9 +779,9 @@ func TestVerifyAndReturnHMACDefensiveBranch(t *testing.T) {
 	}
 }
 
-// TestBuildSigningStringRegrowsPoolBuffer covers buildSigningString's grow
-// branch (signing string longer than the pooled buffer's 512-byte initial
-// capacity) and the aliasing contract: the string views the caller's buffer.
+// TestBuildSigningStringRegrowsPoolBuffer covers buildSigningString's grow branch,
+// with the signing string longer than the pooled buffer's 512-byte initial capacity,
+// and the aliasing contract: the string views the caller's buffer.
 func TestBuildSigningStringRegrowsPoolBuffer(t *testing.T) {
 	part1 := strings.Repeat("h", 3000)
 	part2 := strings.Repeat("p", 3000)
@@ -875,21 +797,17 @@ func TestBuildSigningStringRegrowsPoolBuffer(t *testing.T) {
 	}
 }
 
-// TestTokenSizeCapBoundary pins maxTokenLength's exact edges: a VALID token of
-// exactly maxTokenLength chars parses (the guard is a strict greater-than and
-// must not reject legal large tokens), junk at exactly maxTokenLength passes
-// the size check and fails on format, and maxTokenLength+1 is the smallest
-// size-guard rejection. The size is split across header (big kid) and payload
-// (big pad) because a single segment is itself capped at maxSegmentLength;
-// the 43-char HS256 signature (not a multiple of 4) lets the loop land on the
-// exact cap.
+// TestTokenSizeCapBoundary pins maxTokenLength's exact edges:
+// a VALID token of exactly maxTokenLength chars parses (the guard is a strict greater-than and must not reject legal large tokens),
+// junk at exactly maxTokenLength passes the size check and fails on format,
+// and maxTokenLength+1 is the smallest size-guard rejection.
+// The size is split across header (big kid) and payload (big pad) because a single segment is itself capped at maxSegmentLength;
+// the 43-char HS256 signature (not a multiple of 4) lets the loop land on the exact cap.
 func TestTokenSizeCapBoundary(t *testing.T) {
-	key := []byte("test-secret-key-with-sufficient-length-32bytes")
 	target := maxTokenLength
 
-	// Both raw segments stay under maxDecodedSize (65536); tune the header's
-	// kid padding in +3-byte steps (+4 base64 chars) until the total reaches
-	// the target exactly.
+	// Both raw segments stay under maxDecodedSize (65536);
+	// tune the header's kid padding in +3-byte steps (+4 base64 chars) until the total reaches the target exactly.
 	payload := `{"sub":"cap","pad":"` + strings.Repeat("p", 40000) + `"}`
 	var token string
 	for kid := 30000; ; kid += 3 {
@@ -898,7 +816,7 @@ func TestTokenSizeCapBoundary(t *testing.T) {
 		payloadB64 := base64.RawURLEncoding.EncodeToString([]byte(payload))
 		signingString := headerB64 + "." + payloadB64
 		var sig [64]byte
-		n, err := hmacHS256.SignToHMAC(sig[:], signingString, key)
+		n, err := hmacHS256.SignToHMAC(sig[:], signingString, testHMACKey)
 		if err != nil {
 			t.Fatalf("SignToHMAC: %v", err)
 		}
@@ -912,20 +830,20 @@ func TestTokenSizeCapBoundary(t *testing.T) {
 	}
 
 	claims := map[string]any{}
-	core, err := ParseWithClaimsHMAC(token, &claims, key, "HS256")
+	core, err := ParseWithClaimsHMAC(token, &claims, testHMACKey, "HS256")
 	if err != nil {
 		t.Fatalf("valid token at %d chars must parse, err = %v", target, err)
 	}
 	ReleaseCore(core)
 
 	// Junk at exactly maxTokenLength passes the size guard and fails on FORMAT.
-	if _, err := ParseWithClaimsHMAC(strings.Repeat("a", maxTokenLength), &claims, key, "HS256"); err == nil ||
+	if _, err := ParseWithClaimsHMAC(strings.Repeat("a", maxTokenLength), &claims, testHMACKey, "HS256"); err == nil ||
 		!strings.Contains(err.Error(), "invalid token format") {
 		t.Errorf("junk at exactly maxTokenLength must fail on format, not size, err = %v", err)
 	}
 
 	// len == maxTokenLength+1 is the smallest size-guard rejection.
-	_, err = ParseWithClaimsHMAC(strings.Repeat("a", maxTokenLength+1), &claims, key, "HS256")
+	_, err = ParseWithClaimsHMAC(strings.Repeat("a", maxTokenLength+1), &claims, testHMACKey, "HS256")
 	if !errors.Is(err, errTokenTooLarge) {
 		t.Errorf("maxTokenLength+1: errors.Is(err, errTokenTooLarge) = false, err = %v", err)
 	}

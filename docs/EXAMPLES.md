@@ -43,6 +43,8 @@ const claimsKey contextKey = "claims"
 
 func main() {
     cfg := jwt.DefaultConfig()
+    // Production: load the secret from a secret manager or environment
+    // variable, not a literal in source.
     cfg.SecretKey = "Kx9#mP2$vL8@nQ5!wR7&tY3^uI6*oE4%aS1+dF0-gH9~"
     cfg.AccessTokenTTL = 15 * time.Minute
     cfg.RefreshTokenTTL = 7 * 24 * time.Hour
@@ -75,7 +77,7 @@ func (h *Handler) login(w http.ResponseWriter, r *http.Request) {
         return
     }
 
-    // Verify credentials (implement your own logic)
+    // Verify credentials (placeholder — implement your own credential check)
     if !verifyCredentials(creds.Username, creds.Password) {
         http.Error(w, "Invalid credentials", http.StatusUnauthorized)
         return
@@ -101,11 +103,11 @@ func (h *Handler) login(w http.ResponseWriter, r *http.Request) {
         return
     }
 
-    json.NewEncoder(w).Encode(map[string]string{
+    json.NewEncoder(w).Encode(map[string]any{
         "access_token":  accessToken,
         "refresh_token": refreshToken,
         "token_type":    "Bearer",
-        "expires_in":    "900", // 15 minutes in seconds
+        "expires_in":    900, // seconds (OAuth 2.0 expires_in is a number)
     })
 }
 
@@ -125,10 +127,10 @@ func (h *Handler) refresh(w http.ResponseWriter, r *http.Request) {
         return
     }
 
-    json.NewEncoder(w).Encode(map[string]string{
+    json.NewEncoder(w).Encode(map[string]any{
         "access_token": newAccessToken,
         "token_type":   "Bearer",
-        "expires_in":   "900",
+        "expires_in":   900, // seconds
     })
 }
 

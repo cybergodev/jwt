@@ -1,5 +1,5 @@
-// Package main demonstrates custom claims types implementing
-// jwt.CustomClaims, plus the built-in Claims type with its Extra field.
+// Package main demonstrates custom claims types implementing jwt.CustomClaims,
+// plus the built-in Claims type with its Extra field.
 //
 // Run with: go run ./examples/custom-claims
 package main
@@ -27,8 +27,8 @@ func (c *AppClaims) GetRegisteredClaims() *jwt.RegisteredClaims {
 	return &c.RegisteredClaims
 }
 
-// Validate implements jwt.CustomClaims. Called after standard JWT validation
-// (signature, exp, nbf, iss, aud, blacklist) passes.
+// Validate implements jwt.CustomClaims. Called after standard JWT validation (signature, exp, nbf,
+// iss, aud, blacklist) passes.
 func (c *AppClaims) Validate() error {
 	if c.UserID == "" {
 		return errors.New("user_id is required")
@@ -39,9 +39,9 @@ func (c *AppClaims) Validate() error {
 	return nil
 }
 
-// RateLimitKey implements the optional jwt.RateLimitKeyer interface. Without
-// it, token creation for claims with an empty Subject skips rate limiting;
-// with it, the processor rate-limits on UserID.
+// RateLimitKey implements the optional jwt.RateLimitKeyer interface. Without it,
+// token creation for claims with an empty Subject skips rate limiting; with it,
+// the processor rate-limits on UserID.
 func (c *AppClaims) RateLimitKey() string {
 	return c.UserID
 }
@@ -103,8 +103,7 @@ func customClaimsExample(processor *jwt.Processor) {
 	}
 	fmt.Println("Token created with custom claims")
 
-	// ParseInto verifies the token and populates the provided struct in
-	// place.
+	// ParseInto verifies the token and populates the provided struct in place.
 	parsed := &AppClaims{}
 	if _, err := processor.ParseInto(token, parsed); err != nil {
 		log.Fatalf("Failed to validate token: %v", err)
@@ -116,8 +115,7 @@ func customClaimsExample(processor *jwt.Processor) {
 }
 
 func builtInClaimsExample(processor *jwt.Processor) {
-	// Use the built-in Claims type with OAuth-style scopes and the Extra
-	// map for arbitrary additional fields
+	// Use the built-in Claims type with OAuth-style scopes and the Extra map for arbitrary additional fields
 	claims := jwt.Claims{
 		UserID:   "user456",
 		Username: "developer",
@@ -150,8 +148,8 @@ func builtInClaimsExample(processor *jwt.Processor) {
 }
 
 func refreshIntoExample(processor *jwt.Processor) {
-	// RefreshInto parses a refresh token, populates the custom claims struct
-	// with the parsed data, and returns a new access token
+	// RefreshInto parses a refresh token, populates the custom claims struct with the parsed data,
+	// and returns a new access token
 	claims := &AppClaims{
 		UserID: "user999",
 		TeamID: "team-refresh",
@@ -181,8 +179,8 @@ func refreshIntoExample(processor *jwt.Processor) {
 }
 
 func customValidationExample(processor *jwt.Processor) {
-	// AppClaims.Validate runs on both Create and ParseInto; missing required
-	// fields surface as ErrInvalidClaims
+	// AppClaims.Validate runs on both Create and ParseInto;
+	// missing required fields surface as ErrInvalidClaims
 	invalidClaims := &AppClaims{
 		UserID: "", // Missing required field
 		TeamID: "team-abc",
@@ -192,8 +190,8 @@ func customValidationExample(processor *jwt.Processor) {
 		fmt.Printf("Validation correctly rejected: %v\n", err)
 	}
 
-	// Parse without verification (for debugging/inspection only — never trust
-	// the result for authorization decisions)
+	// Parse without verification (for debugging/inspection only —
+	// never trust the result for authorization decisions)
 	validClaims := &AppClaims{UserID: "user888", TeamID: "team-debug"}
 	refreshToken, err := processor.CreateRefresh(validClaims)
 	if err != nil {
@@ -209,8 +207,8 @@ func customValidationExample(processor *jwt.Processor) {
 }
 
 func rateLimitKeyExample(secretKey string) {
-	// Custom claims types have an empty Subject claim, so without RateLimitKeyer
-	// their token creation would not be rate-limited at all.
+	// Custom claims types have an empty Subject claim,
+	// so without RateLimitKeyer their token creation would not be rate-limited at all.
 	cfg := jwt.DefaultConfig()
 	cfg.SecretKey = secretKey
 	cfg.EnableRateLimit = true

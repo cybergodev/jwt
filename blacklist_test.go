@@ -3,7 +3,9 @@ package jwt
 import (
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -43,6 +45,16 @@ func TestBlacklistOperationsBasic(t *testing.T) {
 		tokens[i] = token
 	}
 
+	// Initial state: a fresh token is not revoked;
+	// use the last token, which is never revoked.
+	revoked, err := processor.IsRevoked(tokens[numTokens-1])
+	if err != nil {
+		t.Fatalf("IsRevoked(fresh) error = %v", err)
+	}
+	if revoked {
+		t.Error("fresh token must not be revoked")
+	}
+
 	// Revoke half of the tokens
 	for i := 0; i < numTokens/2; i++ {
 		if err := processor.Revoke(tokens[i]); err != nil {
@@ -65,20 +77,19 @@ func TestBlacklistOperationsBasic(t *testing.T) {
 	}
 }
 
-// TestBlacklistCleanupCycleFollowsClock replaces the former sleep-driven
-// cleanup test. Config.Clock flows into the memory store's nowFunc, so the
-// store's expiry judgment is fully deterministic: phase 1 proves an active
-// (unexpired) entry survives several cleanup cycles; phase 2 advances the
-// clock past the entry's expiry and asserts the revocation lapses.
+// TestBlacklistCleanupCycleFollowsClock drives cleanup via the injected clock.
+// Config.Clock flows into the memory store's nowFunc,
+// so the store's expiry judgment is fully deterministic:
+// phase 1 proves an active (unexpired) entry survives several cleanup cycles;
+// phase 2 advances the clock past the entry's expiry and asserts the revocation lapses.
 func TestBlacklistCleanupCycleFollowsClock(t *testing.T) {
 	base := time.Now()
 	clock := &testClock{t: base}
 	p := newTestProcessorWithConfig(t, func(c *Config) {
 		c.Clock = clock
 		c.Blacklist = BlacklistConfig{
-			CleanupInterval:   10 * time.Millisecond,
-			EnableAutoCleanup: true,
-			MaxSize:           1000,
+			CleanupInterval: 10 * time.Millisecond,
+			MaxSize:         1000,
 		}
 	})
 	defer func() { _ = p.Close() }() // best-effort cleanup
@@ -93,8 +104,8 @@ func TestBlacklistCleanupCycleFollowsClock(t *testing.T) {
 		t.Fatalf("Revoke() error = %v", err)
 	}
 
-	// Phase 1: the entry is still active — cleanup cycles must leave it in
-	// place (several cycles run during the polling window).
+	// Phase 1: the entry is still active —
+	// cleanup cycles must leave it in place (several cycles run during the polling window).
 	deadline := time.Now().Add(100 * time.Millisecond)
 	for time.Now().Before(deadline) {
 		revoked, err := p.IsRevoked(token)
@@ -104,8 +115,8 @@ func TestBlacklistCleanupCycleFollowsClock(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 
-	// Phase 2: past the entry expiry the revocation no longer holds. The
-	// entry expires with the token (exp = base+1h), so a 2h advance lapses it —
+	// Phase 2: past the entry expiry the revocation no longer holds.
+	// The entry expires with the token (exp = base+1h), so a 2h advance lapses it —
 	// pinning the "expires with the token" contract from docs/BLACKLIST.md.
 	clock.Advance(2 * time.Hour)
 	if revoked, err := p.IsRevoked(token); revoked || err != nil {
@@ -113,10 +124,10 @@ func TestBlacklistCleanupCycleFollowsClock(t *testing.T) {
 	}
 }
 
-// TestRevokeEntryCoversClockSkewWindow pins the entry-TTL padding: validation
-// accepts a token until exp+ClockSkew, so a revocation entry expiring at exp
-// alone would let a revoked token revive inside the skew window. The entry
-// must cover exp+skew and lapse right after it.
+// TestRevokeEntryCoversClockSkewWindow pins the entry-TTL padding:
+// validation accepts a token until exp+ClockSkew,
+// so a revocation entry expiring at exp alone would let a revoked token revive inside the skew window.
+// The entry must cover exp+skew and lapse right after it.
 func TestRevokeEntryCoversClockSkewWindow(t *testing.T) {
 	base := time.Now()
 	clock := &testClock{t: base}
@@ -136,8 +147,8 @@ func TestRevokeEntryCoversClockSkewWindow(t *testing.T) {
 		t.Fatalf("Revoke() error = %v", err)
 	}
 
-	// Mid-skew window (exp passed, exp+ClockSkew not): the validator accepts
-	// the token on exp grounds, so only the blacklist can reject it.
+	// Mid-skew window (exp passed, exp+ClockSkew not):
+	// the validator accepts the token on exp grounds, so only the blacklist can reject it.
 	clock.Advance(90 * time.Minute)
 	if revoked, err := p.IsRevoked(token); err != nil || !revoked {
 		t.Errorf("IsRevoked inside skew window = %v, %v; want true, nil", revoked, err)
@@ -146,91 +157,14 @@ func TestRevokeEntryCoversClockSkewWindow(t *testing.T) {
 		t.Errorf("Parse inside skew window err = %v; want ErrTokenRevoked", err)
 	}
 
-	// Past exp+ClockSkew the entry lapses with the acceptance window; Parse
-	// fails on exp (checked before the blacklist).
+	// Past exp+ClockSkew the entry lapses with the acceptance window;
+	// Parse fails on exp (checked before the blacklist).
 	clock.Advance(45 * time.Minute)
 	if revoked, err := p.IsRevoked(token); revoked || err != nil {
 		t.Errorf("IsRevoked past skew window = %v, %v; want false, nil", revoked, err)
 	}
 	if _, err := p.Parse(token); !errors.Is(err, ErrTokenExpired) {
 		t.Errorf("Parse past skew window err = %v; want ErrTokenExpired", err)
-	}
-}
-
-func TestIsRevokedFunction(t *testing.T) {
-	cfg := DefaultConfig()
-	cfg.SecretKey = testSecretKey
-	cfg.Blacklist = DefaultBlacklistConfig()
-	processor, err := New(cfg)
-	if err != nil {
-		t.Fatalf("Failed to create processor: %v", err)
-	}
-	defer func() { _ = processor.Close() }() // best-effort cleanup
-
-	claims := Claims{UserID: "user123", Username: "testuser"}
-	token, err := processor.Create(&claims)
-	if err != nil {
-		t.Fatalf("Failed to create token: %v", err)
-	}
-
-	// Token should not be revoked initially
-	revoked, err := processor.IsRevoked(token)
-	if err != nil {
-		t.Fatalf("IsRevoked failed: %v", err)
-	}
-	if revoked {
-		t.Error("Token should not be revoked initially")
-	}
-
-	// Revoke the token
-	if err := processor.Revoke(token); err != nil {
-		t.Fatalf("Failed to revoke token: %v", err)
-	}
-
-	// Token should now be revoked
-	revoked, err = processor.IsRevoked(token)
-	if err != nil {
-		t.Fatalf("IsRevoked failed: %v", err)
-	}
-	if !revoked {
-		t.Error("Token should be revoked after Revoke")
-	}
-}
-
-// (TestIsRevokedNoBlacklist removed: its "no blacklist" claim was wrong —
-// DefaultConfig always configures the built-in store; the non-revoked-token
-// check it actually performed duplicates TestIsRevokedFunction.)
-func TestBlacklistConfigDefaults(t *testing.T) {
-	cfg := DefaultBlacklistConfig()
-
-	if cfg.CleanupInterval != 5*time.Minute {
-		t.Errorf("Expected CleanupInterval=5m, got %v", cfg.CleanupInterval)
-	}
-	if cfg.MaxSize != 100000 {
-		t.Errorf("Expected MaxSize=100000, got %d", cfg.MaxSize)
-	}
-	if !cfg.EnableAutoCleanup {
-		t.Error("Expected EnableAutoCleanup=true")
-	}
-}
-
-func TestBlacklistConfigCreateManager(t *testing.T) {
-	tests := []struct {
-		name string
-		cfg  BlacklistConfig
-	}{
-		{"custom store", BlacklistConfig{Store: newTestMockStore()}},
-		{"default store", DefaultBlacklistConfig()},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			manager := tt.cfg.createManager()
-			if manager == nil {
-				t.Error("createManager should return non-nil manager")
-			}
-			_ = manager.Close() // test cleanup
-		})
 	}
 }
 
@@ -264,11 +198,9 @@ func TestBlacklistDuplicateRevoke(t *testing.T) {
 	}
 }
 
-// TestRevokeLongLivedTokenSignalsCappedTTL covers the boundary the capped
-// entry TTL creates: a token whose remaining validity exceeds
-// MaxBlacklistTTL (30d) is covered by the blacklist entry only for 30d, and
-// Revoke reports that partial coverage via ErrBlacklistTTLCapped while the
-// entry is still written (the token is revoked now).
+// TestRevokeLongLivedTokenSignalsCappedTTL covers the boundary the capped entry TTL creates:
+// a token whose remaining validity exceeds MaxBlacklistTTL (30d) is covered by the blacklist entry only for 30d,
+// and Revoke reports that partial coverage via ErrBlacklistTTLCapped while the entry is still written (the token is revoked now).
 func TestRevokeLongLivedTokenSignalsCappedTTL(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.SecretKey = testSecretKey
@@ -304,8 +236,8 @@ func TestRevokeLongLivedTokenSignalsCappedTTL(t *testing.T) {
 }
 
 // TestRevokeAndIsRevokedEdgeCases covers Revoke/IsRevoked argument handling:
-// empty and malformed tokens are rejected, and IsRevoked additionally reports
-// revoked=false for them.
+// empty and malformed tokens are rejected,
+// and IsRevoked additionally reports revoked=false for them.
 func TestRevokeAndIsRevokedEdgeCases(t *testing.T) {
 	processor, err := newTestProcessor(testSecretKey)
 	if err != nil {
@@ -319,8 +251,8 @@ func TestRevokeAndIsRevokedEdgeCases(t *testing.T) {
 		}
 	})
 
-	// A non-token string fails signature verification before the blacklist is
-	// consulted — only tokens with a valid signature can be revoked.
+	// A non-token string fails signature verification before the blacklist is consulted —
+	// only tokens with a valid signature can be revoked.
 	t.Run("RevokeMalformedToken", func(t *testing.T) {
 		if err := processor.Revoke("valid.token.string"); !errors.Is(err, ErrInvalidToken) {
 			t.Errorf("Expected ErrInvalidToken, got %v", err)
@@ -348,11 +280,10 @@ func TestRevokeAndIsRevokedEdgeCases(t *testing.T) {
 	})
 }
 
-// TestRevokeWithoutJTICoversVerifyAndExtractID covers the missing-jti branch
-// of verifyAndExtractID shared by Revoke and IsRevoked: a token without a jti
-// cannot be revoked, because the blacklist is keyed by that ID. The token is
-// signed directly (signClaims does not auto-fill jti, unlike Create) with a
-// matching issuer so the earlier issuer/audience checks pass.
+// TestRevokeWithoutJTICoversVerifyAndExtractID covers the missing-jti branch of verifyAndExtractID shared by Revoke and IsRevoked:
+// a token without a jti cannot be revoked, because the blacklist is keyed by that ID.
+// The token is signed directly (signClaims does not auto-fill jti,
+// unlike Create) with a matching issuer so the earlier issuer/audience checks pass.
 func TestRevokeWithoutJTICoversVerifyAndExtractID(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.SecretKey = testSecretKey
@@ -379,8 +310,8 @@ func TestRevokeWithoutJTICoversVerifyAndExtractID(t *testing.T) {
 }
 
 // TestMemoryStoreEvictionNeverRejects pins bounded growth at the public API:
-// when the blacklist store saturates, eviction must always make room, so
-// revocations never fail with a capacity error.
+// when the blacklist store saturates, eviction must always make room,
+// so revocations never fail with a capacity error.
 func TestMemoryStoreEvictionNeverRejects(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.SecretKey = testSecretKey
@@ -406,18 +337,17 @@ func TestMemoryStoreEvictionNeverRejects(t *testing.T) {
 
 // --- Boundary additions: store error passthrough, issuer gate, guards ---
 
-// failingStore returns err from every operation, driving the error
-// passthrough branches (checkBlacklist, BlacklistVerified, Close) that a
-// well-behaved store never reaches.
+// failingStore returns err from every operation,
+// driving the error passthrough branches (checkBlacklist, BlacklistVerified,
+// Close) that a well-behaved store never reaches.
 type failingStore struct{ err error }
 
 func (s *failingStore) Add(string, time.Time) error   { return s.err }
 func (s *failingStore) Contains(string) (bool, error) { return false, s.err }
 func (s *failingStore) Close() error                  { return s.err }
 
-// TestBlacklistStoreErrorPassthrough proves store failures surface from the
-// public API with the sentinel chain intact: the root ErrStoreClosed alias
-// stays errors.Is-reachable through Validate/IsRevoked/Revoke.
+// TestBlacklistStoreErrorPassthrough proves store failures surface from the public API with the sentinel chain intact:
+// the root ErrStoreClosed alias stays errors.Is-reachable through Validate/IsRevoked/Revoke.
 func TestBlacklistStoreErrorPassthrough(t *testing.T) {
 	p := newTestProcessorWithConfig(t, func(c *Config) {
 		c.Blacklist = BlacklistConfig{Store: &failingStore{err: ErrStoreClosed}}
@@ -453,8 +383,8 @@ func TestBlacklistCloseErrorSurfaced(t *testing.T) {
 	}
 }
 
-// TestRevokeIssuerMismatch covers verifyAndExtractID's issuer gate on the
-// revocation path: a token from another issuer cannot be revoked here.
+// TestRevokeIssuerMismatch covers verifyAndExtractID's issuer gate on the revocation path:
+// a token from another issuer cannot be revoked here.
 func TestRevokeIssuerMismatch(t *testing.T) {
 	issuerA := newTestProcessorWithConfig(t, func(c *Config) {
 		c.Issuer = "issuer-A"
@@ -479,9 +409,9 @@ func TestRevokeIssuerMismatch(t *testing.T) {
 }
 
 // TestUnconfiguredBlacklistGuards covers the nil-manager branches (white-box:
-// New always creates a manager, so the guards are reachable only by field
-// mutation): Revoke reports ErrBlacklistNotConfigured, IsRevoked reports
-// false/nil, and rotation fails closed.
+// New always creates a manager, so the guards are reachable only by field mutation):
+// Revoke reports ErrBlacklistNotConfigured, IsRevoked reports false/nil,
+// and rotation fails closed.
 func TestUnconfiguredBlacklistGuards(t *testing.T) {
 	p := newTestProcessorWithConfig(t, func(c *Config) { c.RotateRefreshTokens = true })
 	defer func() { _ = p.Close() }() // best-effort cleanup
@@ -501,5 +431,116 @@ func TestUnconfiguredBlacklistGuards(t *testing.T) {
 	}
 	if _, err := p.Refresh(refresh); !errors.Is(err, ErrBlacklistNotConfigured) {
 		t.Errorf("Refresh without manager = %v, want ErrBlacklistNotConfigured", err)
+	}
+}
+
+// --- Eviction callback + stats polling (the hardening audit's A2 pins) ---
+
+// --- A2: OnActiveEviction callback ---
+
+func TestOnActiveEvictionCallback(t *testing.T) {
+	// Sample token for the re-entrancy probe (well-formed, signature invalid).
+	sampleToken := signTestToken(t, `{"alg":"HS256","typ":"JWT"}`, hardeningPayload, foreignSecretKey)
+	var p *Processor // declared first: the closure re-enters this processor
+
+	cfg := DefaultConfig()
+	cfg.SecretKey = testSecretKey
+	cfg.Blacklist.MaxSize = 4
+	cfg.Blacklist.CleanupInterval = time.Hour // keep entries alive during the test
+
+	var mu sync.Mutex
+	dropped := make(map[string]bool)
+	cfg.Blacklist.OnActiveEviction = func(tokenID string, expiresAt time.Time) {
+		// Re-enter THIS processor's store: the callback must run outside the store lock —
+		// a non-reentrant RWMutex would deadlock on Contains otherwise (the test hanging is the failure signal).
+		_, _ = p.IsRevoked(sampleToken)
+		mu.Lock()
+		dropped[tokenID] = true
+		mu.Unlock()
+	}
+	var err error
+	p, err = New(cfg)
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	defer func() { _ = p.Close() }() // best-effort cleanup
+
+	// 8 revocations against a 4-entry store:
+	// Adds 5..8 each evict one still-active entry → exactly 4 callbacks.
+	for i := 0; i < 8; i++ {
+		token, err := p.Create(&Claims{UserID: "u" + strconv.Itoa(i), Username: "u"})
+		if err != nil {
+			t.Fatalf("Create() error = %v", err)
+		}
+		if err := p.Revoke(token); err != nil {
+			t.Fatalf("Revoke() error = %v", err)
+		}
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(dropped) != 4 {
+		t.Errorf("expected exactly 4 active evictions (maxSize 4, 8 revocations), got %d", len(dropped))
+	}
+}
+
+// --- A2 companion: BlacklistStats polling API ---
+
+func TestBlacklistStats(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.SecretKey = testSecretKey
+	cfg.Blacklist.MaxSize = 4
+	cfg.Blacklist.CleanupInterval = time.Hour // keep entries alive during the test
+	p, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	defer func() { _ = p.Close() }() // best-effort cleanup
+
+	s := p.BlacklistStats()
+	if s.MaxSize != 4 || s.Size != 0 || s.ActiveEvictions != 0 {
+		t.Fatalf("initial stats = %+v, want {0 4 0}", s)
+	}
+
+	// 5 revocations against a 4-entry store: the 5th Add evicts one still-active entry;
+	// size returns to 4, counter records 1.
+	for i := 0; i < 5; i++ {
+		token, err := p.Create(&Claims{UserID: "u" + strconv.Itoa(i), Username: "u"})
+		if err != nil {
+			t.Fatalf("Create() error = %v", err)
+		}
+		if err := p.Revoke(token); err != nil {
+			t.Fatalf("Revoke() error = %v", err)
+		}
+	}
+	s = p.BlacklistStats()
+	if s.Size != 4 || s.ActiveEvictions != 1 {
+		t.Errorf("stats after 5 revocations = %+v, want Size=4 ActiveEvictions=1", s)
+	}
+
+	// The counter counts even without a callback configured (this cfg has none).
+	// Closed processor reports the zero value.
+	p2, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	if err := p2.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+	if got := p2.BlacklistStats(); got != (BlacklistStats{}) {
+		t.Errorf("closed-processor stats = %+v, want zero", got)
+	}
+
+	// Custom store without stats reporting reports the zero value.
+	cfg3 := DefaultConfig()
+	cfg3.SecretKey = testSecretKey
+	cfg3.Blacklist.Store = newTestMockStore()
+	p3, err := New(cfg3)
+	if err != nil {
+		t.Fatalf("New(custom store) error = %v", err)
+	}
+	defer func() { _ = p3.Close() }() // best-effort cleanup
+	if got := p3.BlacklistStats(); got != (BlacklistStats{}) {
+		t.Errorf("custom-store stats = %+v, want zero (stats unsupported)", got)
 	}
 }
