@@ -222,22 +222,60 @@ optimizations:
    allocation for payloads with more than 8 extra entries. Measured: large
    claims 21 → 20 allocs/op, −8.8% B/op. The hint is capped at 64 so
    comma-stuffed string values cannot inflate the pre-allocation.
+10. **SWAR string-window prologue** (validate path): `ScanJSONStringAt`
+   advances over eight-byte windows of verbatim-copyable bytes with word
+   operations (one OR test per window), falling back to the unchanged byte
+   loop at the first dirty byte — the prologue can only over-report
+   dirtiness, never miss, so every verdict is bit-identical
+   (differential-fuzzed against the byte loop, `FuzzScanJSONStringAt`).
+   Measured in the interleaved paired A/B suite: validation −4.6% (4/5
+   rounds faster), blacklist validation −6.6% (7/10 rounds faster).
+11. **Copy-free HMAC verify** (validate path): the HMAC parse path hashes
+   the signing string as three `Write` calls (header, `.`, payload) instead
+   of materializing "header.payload" in a pooled buffer — parsing never
+   needs it contiguous (only the token OUTPUT does), so the copy and the
+   pool round-trip are gone; the digest is bit-identical (sha256 buffers
+   partial blocks across writes).
+12. **Empty-blacklist fast path** (validate path): `Contains` on a store
+   with zero entries skips the shard hash, lock, and map probe (the size
+   counter is exact; the closed-store verdict is reproduced with an
+   unlocked atomic load of the monotonic flag).
+13. **Batched base64url encoder** (sign path): `internal.Base64URLEncode`
+   encodes twelve bytes per iteration (three big-endian word loads, two
+   character-pair table lookups per quantum, one uint32 store each) —
+   −15% vs `encoding/base64`'s generic Go path at JWT-payload size in
+   isolation (the standard library has an amd64 assembly path only for the
+   padded standard alphabet). Output is byte-for-byte identical
+   (differential tests + fuzz); wired into every payload/signature encode
+   site. End-to-end Create deltas sit inside machine noise (~±1%), so the
+   win is tracked by the in-repo encoder micro-benchmarks.
 
 ### Known Measured Costs (kept by design)
 
 - **Operation-scoped read lock** (`beginOp`/`endOp`): every Processor
-  operation routed through `beginOp` holds the processor's `RWMutex` read
-  lock so `Close` can guarantee
-  "wait for in-flight operations, then zero the secret key". Isolated
-  micro-benchmark: ~11ns serial, ~53ns per operation at 22-way parallelism
-  (~23% of the concurrent validate path) — the price of writer exclusion.
+  operation routed through `beginOp` holds the read lock of one of 16
+  cache-line-padded shard mutexes so `Close` can guarantee
+  "wait for in-flight operations, then zero the secret key" (`Close`
+  write-locks all 16 in index order; the coordination contract matches a
+  single mutex). Sharding keeps each operation's readerCount update off one
+  shared cache line, which a single `RWMutex` turns into cross-core line
+  ping-pong: the lock pair alone measured ~33ns per operation at 22-way
+  parallelism on one shared mutex versus ~7ns sharded, and isolated serial
+  cost is ~19ns including the per-goroutine shard pick (~14ns without
+  sharding). SP-001 interleaved paired A/B runs (single-RWMutex tree vs
+  sharded tree, same machine session, drift-control benchmark verified) put
+  the sharded tree +4-6% on the saturated concurrent benchmarks
+  (ConcurrentTokenValidation / ConcurrentTokenCreation /
+  HighConcurrencyMixed) at unchanged single-thread cost.
   Snapshot/deferred-zero designs would remove the lock but weaken the
   documented timely-scrubbing contract, so the lock stays.
 - **Irreducible crypto floor**: HMAC-SHA256 (~17-20% of a Create/Validate)
-  and stdlib base64 (~11-16%) dominate both hot paths after optimization; a
-  custom 16-bit-pair-table base64url encoder was prototyped and rejected —
-  it reached only parity-to-−4% against `encoding/base64` on this hardware,
-  not worth the 4 KiB table and a hand-rolled encoder.
+  and base64url decoding (encoding/base64, ~11-16%) dominate both hot paths
+  after optimization. Decoder replacements were prototyped and rejected —
+  4-char and 8-char batched/pair-table variants measured 5-20% slower than
+  the standard library's `assemble64`-batched Go path at JWT sizes, so the
+  stdlib decode stays (the ENCODER direction did win — see item 13 — but
+  its end-to-end share is now too small to move Create outside noise).
 
 ### Create-Path Syscall Amortization
 
@@ -290,9 +328,10 @@ cfg.SecretKey = "Kx9#mP2$vL8@nQ5!wR7&tY3^uI6*oE4%aS1+dF0-gH9~"
 cfg.EnableRateLimit = false
 
 // Minimize blacklist if not using revocation
-// Note: the built-in store always runs auto-cleanup (enforced by
-// normalizeConfig to prevent unbounded growth); a custom BlacklistStore
-// manages its own expiry instead.
+// Note: the built-in store always runs auto-cleanup (enforced by the built-in
+// store construction — BlacklistConfig.createManager always passes
+// enableAutoCleanup=true — to prevent unbounded growth); a custom
+// BlacklistStore manages its own expiry instead.
 cfg.Blacklist.MaxSize = 1000 // Keep minimum; MaxSize must be > 0
 
 processor, _ := jwt.New(cfg)
@@ -368,8 +407,8 @@ func validateTokens(processor *jwt.Processor, tokens []string) []jwt.Claims {
 ### CPU Profiling
 
 ```bash
-# Generate CPU profile
-go test -bench=. -cpuprofile=cpu.out ./...
+# Generate CPU profile (profile flags require a single package — use "." not "./...")
+go test -bench=. -cpuprofile=cpu.out .
 
 # Analyze
 go tool pprof cpu.out
@@ -383,8 +422,8 @@ go tool pprof cpu.out
 ### Memory Profiling
 
 ```bash
-# Generate memory profile
-go test -bench=. -memprofile=mem.out ./...
+# Generate memory profile (single package, as above)
+go test -bench=. -memprofile=mem.out .
 
 # Analyze
 go tool pprof mem.out
@@ -415,8 +454,8 @@ func init() {
 ### Trace Analysis
 
 ```bash
-# Generate trace
-go test -trace=trace.out ./...
+# Generate trace (single package, as above)
+go test -trace=trace.out .
 
 # View trace
 go tool trace trace.out

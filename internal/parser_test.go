@@ -127,7 +127,7 @@ func TestParseWithClaimsErrors(t *testing.T) {
 		},
 		{
 			name:        "token too large",
-			tokenString: strings.Repeat("a", 140000),
+			tokenString: strings.Repeat("a", maxTokenLength+1),
 			wantErr:     "token too large",
 		},
 		{
@@ -142,7 +142,7 @@ func TestParseWithClaimsErrors(t *testing.T) {
 		},
 		{
 			name:        "part too large",
-			tokenString: strings.Repeat("a", 90000) + "." + "b" + "." + "c",
+			tokenString: strings.Repeat("a", maxSegmentLength+1) + "." + "b" + "." + "c",
 			wantErr:     "segment too large",
 		},
 		{
@@ -272,7 +272,7 @@ func TestParseUnverifiedErrors(t *testing.T) {
 		},
 		{
 			name:        "token too large",
-			tokenString: strings.Repeat("a", 140000),
+			tokenString: strings.Repeat("a", maxTokenLength+1),
 			wantErr:     "token too large",
 		},
 		{
@@ -390,7 +390,7 @@ func TestFastCanonicalHeader(t *testing.T) {
 	}
 	for _, alg := range algs {
 		canonical := precomputedHeaders[alg]
-		gotAlg, typ, typPresent, critPresent, fastSafe, ok := fastCanonicalHeader(canonical, alg)
+		gotAlg, typ, typPresent, critPresent, _, fastSafe, ok := fastCanonicalHeader(canonical, alg)
 		if !ok {
 			t.Fatalf("%s: canonical header must take the fast path", alg)
 		}
@@ -399,7 +399,7 @@ func TestFastCanonicalHeader(t *testing.T) {
 				alg, gotAlg, typ, typPresent, critPresent, fastSafe)
 		}
 		// The walk must agree with the shortcut on the same bytes.
-		walg, wtyp, wtypPresent, wcritPresent, wfastSafe := DecodeHeaderAlg(canonical)
+		walg, wtyp, wtypPresent, wcritPresent, _, wfastSafe := DecodeHeaderAlg(canonical)
 		if walg != gotAlg || wtyp != typ || wtypPresent != typPresent || wcritPresent != critPresent || wfastSafe != fastSafe {
 			t.Fatalf("%s: walk disagrees with canonical shortcut: walk alg=%q typ=%q typPresent=%v crit=%v fastSafe=%v",
 				alg, walg, wtyp, wtypPresent, wcritPresent, wfastSafe)
@@ -414,7 +414,7 @@ func TestFastCanonicalHeader(t *testing.T) {
 		{"e30", "CUSTOM"},                      // "{}" with unregistered alg: no canonical form exists
 		{"e30", "HS256"},                       // "{}" — legal JSON, not canonical
 	} {
-		if _, _, _, _, _, ok := fastCanonicalHeader(tc.part1, tc.expectedAlg); ok {
+		if _, _, _, _, _, _, ok := fastCanonicalHeader(tc.part1, tc.expectedAlg); ok {
 			t.Fatalf("fastCanonicalHeader(%q, %q) must defer to the walk", tc.part1, tc.expectedAlg)
 		}
 	}
@@ -440,9 +440,11 @@ func escapedAlgHeaderBytes(alg string) []byte {
 	return prefix
 }
 
-// deepNestedHeaderJSON builds a header whose "nest" value is nested one level beyond maxHeaderWalkDepth:
-// the fast walker bails (ok=false), while encoding/json (depth limit 10000) decodes it fine —
-// the genuine slow-path vehicle now that escaped keys are read by the fast path.
+// deepNestedHeaderJSON builds a header whose "nest" value carries a chain of depth object levels
+// (the walk measures that chain's scalars at maxDepth == depth). Formerly the slow-path vehicle
+// (depths beyond the walk's old 100-level bound fell to the slow path's map decode); under the
+// depth policy it drives TestParseDeepNestedHeader's fast-path success cases (depth within the
+// walk/json agreement bound) and its pre-materialization rejection case (beyond it).
 func deepNestedHeaderJSON(depth int) string {
 	deep := strings.Repeat(`{"n":`, depth) + "1" + strings.Repeat("}", depth)
 	return `{"nest":` + deep + `,"alg":"HS256","typ":"JWT"}`
@@ -452,27 +454,38 @@ func deepNestedHeaderJSON(depth int) string {
 // a unicode-escaped "alg" key parses like encoding/json would,
 // with and without extra header fields,
 // and the header map stays undecoded (Core.Alg carries the cached algorithm by design).
+// A kid-bearing header is the documented exception: kidPresent routes it to the slow path
+// (whose map decode extracts Core.KID for key selection), so the kid rows assert the
+// slow-path reading instead of fast-path map absence.
 func TestParseFastPathEscapedKeys(t *testing.T) {
 	method := mustInternalMethod(t, "HS256")
 
 	// Append extra fields before the closing brace of the escaped-key header.
-	extraHeader := func() []byte {
+	// Two variants: kid-less extras keep the fast path (no header map decode);
+	// a kid parameter routes the token to the slow path by design.
+	extraHeader := func(kid string) []byte {
 		base := escapedAlgHeaderBytes("HS256")
-		header := make([]byte, 0, len(base)+30)
+		header := make([]byte, 0, len(base)+40)
 		header = append(header, base[:len(base)-1]...)
-		return append(header, []byte(`,"kid":"test-key","x5t":"abc"}`)...)
+		if kid != "" {
+			header = append(header, []byte(`,"kid":"`+kid+`"`)...)
+		}
+		return append(header, []byte(`,"x5t":"abc"}`)...)
 	}
 
 	tests := []struct {
-		name   string
-		entry  string // "generic" | "hmac"
-		header []byte
-		userID string
+		name    string
+		entry   string // "generic" | "hmac"
+		header  []byte
+		userID  string
+		wantKID string // "" = kid-less header (fast path); non-empty = slow path + cached KID
 	}{
-		{"generic plain", "generic", escapedAlgHeaderBytes("HS256"), "plain_generic"},
-		{"HMAC plain", "hmac", escapedAlgHeaderBytes("HS256"), "plain_hmac"},
-		{"generic with extra fields", "generic", extraHeader(), "extra_generic"},
-		{"HMAC with extra fields", "hmac", extraHeader(), "extra_hmac"},
+		{"generic plain", "generic", escapedAlgHeaderBytes("HS256"), "plain_generic", ""},
+		{"HMAC plain", "hmac", escapedAlgHeaderBytes("HS256"), "plain_hmac", ""},
+		{"generic with extra fields", "generic", extraHeader(""), "extra_generic", ""},
+		{"HMAC with extra fields", "hmac", extraHeader(""), "extra_hmac", ""},
+		{"generic with kid", "generic", extraHeader("test-key"), "kid_generic", "test-key"},
+		{"HMAC with kid", "hmac", extraHeader("test-key"), "kid_hmac", "test-key"},
 	}
 
 	for _, tt := range tests {
@@ -507,34 +520,56 @@ func TestParseFastPathEscapedKeys(t *testing.T) {
 			if uid, _ := claims["user_id"].(string); uid != tt.userID {
 				t.Errorf("user_id = %v, want %q", claims["user_id"], tt.userID)
 			}
-			// The fast path never decodes the header map —
-			// extra fields must not appear even when present in the header JSON.
-			if kid, _ := core.Header["kid"].(string); kid != "" {
-				t.Errorf("fast path must not decode the header map; got Header[kid]=%v", core.Header["kid"])
+			if tt.wantKID == "" {
+				// The fast path never decodes the header map —
+				// extra fields must not appear even when present in the header JSON.
+				if kid, _ := core.Header["kid"].(string); kid != "" {
+					t.Errorf("fast path must not decode the header map; got Header[kid]=%v", core.Header["kid"])
+				}
+			} else {
+				// A kid-bearing header takes the slow path, which decodes the header map
+				// and caches KID for key selection (Core.KID).
+				if core.KID != tt.wantKID {
+					t.Errorf("Core.KID = %q, want %q", core.KID, tt.wantKID)
+				}
+				if kid, _ := core.Header["kid"].(string); kid != tt.wantKID {
+					t.Errorf("Header[kid] = %q, want %q", kid, tt.wantKID)
+				}
 			}
 		})
 	}
 }
 
-// TestParseSlowPathDeepNestedHeader drives parseSlowPath's success and keyFunc-error tails,
-// unreachable via escaped-key headers since the fast path became key-unescaping:
-// a header nested beyond the walker's depth bound falls to the slow path,
-// whose full map decode succeeds.
-func TestParseSlowPathDeepNestedHeader(t *testing.T) {
-	headerB64 := base64.RawURLEncoding.EncodeToString([]byte(deepNestedHeaderJSON(maxHeaderWalkDepth + 1)))
-	payloadB64 := base64.RawURLEncoding.EncodeToString([]byte(`{"sub":"deep-nest"}`))
-	signingString := headerB64 + "." + payloadB64
-	sig, err := mustInternalMethod(t, "HS256").Sign(signingString, testHMACKey)
-	if err != nil {
-		t.Fatalf("Sign failed: %v", err)
+// TestParseDeepNestedHeader pins the header depth policy end to end:
+// a header nested beyond the walker's FORMER 100-level bound (but within the walk/json limit)
+// is fully verified by the walk and takes the fast path — parsed successfully with no header
+// map decode — preserving the observable behavior of the pre-policy parser while closing the
+// pre-verification map-materialization amplification; a header beyond the walk/json limit
+// (10000) is rejected outright by the pre-materialization policy scan (ErrHeaderTooDeep)
+// instead of reaching encoding/json's own depth error, which fired only after allocating the
+// nested maps. (Formerly this vehicle drove parseSlowPath's success tails — those tails are
+// unreachable by construction under the new policy: every header the slow path could
+// successfully decode is now fast-path verifiable.)
+func TestParseDeepNestedHeader(t *testing.T) {
+	buildToken := func(depth int) string {
+		headerB64 := base64.RawURLEncoding.EncodeToString([]byte(deepNestedHeaderJSON(depth)))
+		payloadB64 := base64.RawURLEncoding.EncodeToString([]byte(`{"sub":"deep-nest"}`))
+		signingString := headerB64 + "." + payloadB64
+		sig, err := mustInternalMethod(t, "HS256").Sign(signingString, testHMACKey)
+		if err != nil {
+			t.Fatalf("Sign failed: %v", err)
+		}
+		return signingString + "." + sig
 	}
-	token := signingString + "." + sig
 
-	t.Run("generic success tail", func(t *testing.T) {
+	// Beyond the former walk bound (100), within the walk/json limit: parsed via the fast path.
+	token := buildToken(150)
+
+	t.Run("generic success", func(t *testing.T) {
 		claims := map[string]any{}
 		core, err := ParseWithClaims(token, &claims, func(*Core) (any, error) { return testHMACKey, nil }, "")
 		if err != nil {
-			t.Fatalf("slow-path parse must succeed, err = %v", err)
+			t.Fatalf("deep-header parse must succeed, err = %v", err)
 		}
 		defer ReleaseCore(core)
 		if !core.Valid || core.Alg != "HS256" {
@@ -542,6 +577,11 @@ func TestParseSlowPathDeepNestedHeader(t *testing.T) {
 		}
 		if claims["sub"] != "deep-nest" {
 			t.Errorf("sub = %v, want deep-nest", claims["sub"])
+		}
+		// The fast path never decodes the header map — the depth policy must not have
+		// routed the token through a map-materializing decode.
+		if len(core.Header) != 0 {
+			t.Errorf("deep header must take the fast path (no header map), got %d entries", len(core.Header))
 		}
 	})
 
@@ -554,14 +594,21 @@ func TestParseSlowPathDeepNestedHeader(t *testing.T) {
 		}
 	})
 
-	t.Run("HMAC success tail", func(t *testing.T) {
+	t.Run("HMAC success", func(t *testing.T) {
 		core, err := ParseWithClaimsHMAC(token, &map[string]any{}, testHMACKey, "HS256")
 		if err != nil {
-			t.Fatalf("slow-path HMAC parse must succeed, err = %v", err)
+			t.Fatalf("deep-header HMAC parse must succeed, err = %v", err)
 		}
 		defer ReleaseCore(core)
 		if !core.Valid {
 			t.Fatal("core must be valid")
+		}
+	})
+
+	t.Run("beyond walk/json limit rejected pre-materialization", func(t *testing.T) {
+		_, err := ParseWithClaimsHMAC(buildToken(maxHeaderWalkDepth+1), &map[string]any{}, testHMACKey, "HS256")
+		if !errors.Is(err, ErrHeaderTooDeep) {
+			t.Fatalf("header beyond the walk/json limit must reject with ErrHeaderTooDeep, got %v", err)
 		}
 	})
 }
@@ -768,7 +815,7 @@ func TestParseUnverifiedEmptyHeader(t *testing.T) {
 // but the pooled Core must still be released rather than dropped.
 func TestVerifyAndReturnHMACDefensiveBranch(t *testing.T) {
 	rsaMethod := mustInternalMethod(t, "RS256")
-	token := newPooledCore("a.b", "c", "HS256", &map[string]any{})
+	token := newPooledCore("HS256", &map[string]any{})
 	core, err := verifyAndReturnHMAC(token, "a", "b", "c", rsaMethod, []byte("k"))
 	if err == nil {
 		t.Error("verifyAndReturnHMAC with a non-HMAC method should fail")
@@ -806,11 +853,16 @@ func TestBuildSigningStringRegrowsPoolBuffer(t *testing.T) {
 func TestTokenSizeCapBoundary(t *testing.T) {
 	target := maxTokenLength
 
-	// Both raw segments stay under maxDecodedSize (65536);
+	// Both raw segments stay under maxDecodedSize (131072);
 	// tune the header's kid padding in +3-byte steps (+4 base64 chars) until the total reaches the target exactly.
+	// startKid is computed (not walked up from a small header) so the loop needs a handful
+	// of iterations instead of tens of thousands of ~250 KB builds at the 192 KiB target;
+	// the exact-landing assertion below keeps the arithmetic honest.
 	payload := `{"sub":"cap","pad":"` + strings.Repeat("p", 40000) + `"}`
+	payloadB64Len := base64.RawURLEncoding.EncodedLen(len(payload))
+	startKid := 3*((target-payloadB64Len-45)/4) - 336 // header raw ≈ 3/4 of its base64 (kid sits inside a 36+kid header)
 	var token string
-	for kid := 30000; ; kid += 3 {
+	for kid := startKid; ; kid += 3 {
 		header := `{"kid":"` + strings.Repeat("k", kid) + `","alg":"HS256","typ":"JWT"}`
 		headerB64 := base64.RawURLEncoding.EncodeToString([]byte(header))
 		payloadB64 := base64.RawURLEncoding.EncodeToString([]byte(payload))

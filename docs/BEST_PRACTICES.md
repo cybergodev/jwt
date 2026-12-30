@@ -141,16 +141,19 @@ cfg.SigningMethod = jwt.SigningMethodES256
 
 Four hardening flags are **on by default** (tokens this library
 mints carry exp/jti/token_type/typ:"JWT", so issuing and validating with the
-library is unaffected — the flags govern foreign tokens). One protection
-remains opt-in:
+library is unaffected — the flags govern foreign tokens). The rotation lever
+and the additional gates below are opt-in:
 
 | Config field | Default | Effect when enabled |
 |--------------|---------|---------------------|
-| `RejectRefreshAsAccess` | `true` | Refresh tokens cannot serve as access credentials for their full (long) TTL |
-| `RequireExpiration` | `true` | Tokens without an `exp` claim (which would otherwise never expire) are rejected |
-| `RequireJTI` | `true` | Tokens without a `jti` claim — which bypass every revocation check and cannot be revoked — are rejected |
-| `RejectTypMismatch` | `true` | Tokens whose `typ` header is present but not exactly `"JWT"` are rejected (RFC 8725 §3.11 type-confusion guard) |
-| `RotateRefreshTokens` | `false` | Refresh tokens become one-time-use: the old token is revoked before the new one is minted |
+| `RejectRefreshAsAccess` | `true` | Refresh tokens cannot serve as access credentials for their full (long) TTL (`ErrTokenTypeMismatch`) |
+| `RequireExpiration` | `true` | Tokens without an `exp` claim (which would otherwise never expire) are rejected (`ErrExpirationRequired`) |
+| `RequireJTI` | `true` | Tokens without a `jti` claim — which bypass every revocation check and cannot be revoked — are rejected (`ErrTokenMissingID`) |
+| `RejectTypMismatch` | `true` | Tokens whose `typ` header is present but not exactly `"JWT"` are rejected (RFC 8725 §3.11 type-confusion guard; `ErrTypHeaderMismatch`) |
+| `ExpectedSubject` | `""` (off) | When set, tokens whose `sub` claim is not exactly this value are rejected (`ErrTokenInvalidSubject`), mirroring the issuer rule |
+| `RejectFutureIat` | `false` (off) | Tokens whose `iat` claim is in the future beyond `ClockSkew` are rejected (RFC 8725 §3.6 absurd-timestamp guard; `ErrTokenInvalidIssuedAt`) |
+| `StrictTokenTypes` | `false` (off) | Parse/ParseInto accept only `token_type` exactly `"access"` and Refresh/RefreshInto only exactly `"refresh"` (RFC 8725 §3.5 confusion resistance; `ErrTokenTypeMismatch`) |
+| `RotateRefreshTokens` | `false` | Refresh tokens become one-time-use: the old token is revoked before the new one is minted (the rate-limit gate runs before the revocation, so a rate-limited refresh does not burn the old token) |
 
 ```go
 // DefaultConfig already carries the four hardening flags; the remaining
@@ -161,6 +164,8 @@ cfg.RotateRefreshTokens = true
 // Each hardening flag has a one-line opt-out for foreign-token shapes:
 // cfg.RequireExpiration = false, cfg.RequireJTI = false,
 // cfg.RejectRefreshAsAccess = false, cfg.RejectTypMismatch = false
+// The opt-in gates follow the same shape: cfg.ExpectedSubject = "svc-a",
+// cfg.RejectFutureIat = true
 ```
 
 ## Configuration Best Practices
@@ -297,11 +302,14 @@ func (s *AuthService) RefreshAccessToken(refreshToken string) (string, error) {
 }
 ```
 
-> **Note**: rotation revokes *before* minting (fail-closed). If minting then
-> fails — e.g. the rate limit trips — the subject must re-authenticate.
-> Size `RateLimitRate` accordingly, or keep rotation off and call
-> `Revoke(refreshToken)` manually after a successful `Refresh` when
-> best-effort semantics are acceptable.
+> **Note**: the rate-limit gate runs *before* the revocation, so a
+> rate-limited refresh leaves the old token intact (the subject can retry
+> when the bucket refills). Revocation itself precedes minting (fail-closed):
+> a minting failure after the gate burns the old token, though the remaining
+> failure modes (CSPRNG failure generating the new jti, claims exceeding the
+> signing size cap) are practically unreachable after the creation-constraint
+> recheck. Keep rotation off and call `Revoke(refreshToken)` manually after a
+> successful `Refresh` when best-effort semantics are acceptable.
 
 ### Token Revocation Pattern
 
@@ -385,8 +393,8 @@ func (h *Handler) handleTokenValidation(token string) (*jwt.Claims, error) {
 ```
 
 > `Parse` never returns `ErrRateLimitExceeded`: rate limiting only gates
-> `Create`/`CreateRefresh`/`Refresh`. Add a rate-limit branch to those call
-> sites, not here.
+> `Create`/`CreateRefresh`/`Refresh`/`RefreshInto`. Add a rate-limit branch to
+> those call sites, not here.
 
 ### Logging Best Practices
 
@@ -625,6 +633,7 @@ func (m *LoggingMiddleware) Validate(token string) (jwt.Claims, error) {
 - [ ] Algorithm explicitly configured
 - [ ] Rate limiting enabled in production
 - [ ] Hardening flags verified (default on): RejectRefreshAsAccess, RejectTypMismatch, RequireExpiration, RequireJTI — opt out per flag only when consuming foreign tokens of that shape
+- [ ] Optional gates considered for foreign-token ingestion: ExpectedSubject, RejectFutureIat, VerificationKeys (kid-based key rotation)
 - [ ] RotateRefreshTokens enabled, or explicit Revoke after Refresh (one-time-use refresh)
 - [ ] Token revocation implemented
 - [ ] Graceful shutdown implemented

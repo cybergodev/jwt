@@ -19,6 +19,9 @@ type hmacSigningMethod struct {
 	pool     sync.Pool
 }
 
+// dotBytes is the signing string separator, written as its own one-byte hash.Write.
+var dotBytes = []byte{'.'}
+
 // hashOutputSize is the largest hash digest produced by any supported algorithm (SHA-512 = 64 bytes,
 // used by HS512/RS512/PS512/ES512).
 // It sizes the reusable Sum output buffer stored on each pooled hasher.
@@ -41,6 +44,7 @@ type hasherBuf struct {
 func beginHash(pool *sync.Pool, signingString string) (*hasherBuf, []byte) {
 	hb := pool.Get().(*hasherBuf)
 	hb.Reset()
+	// hash.Hash.Write never returns an error (stdlib contract); the bare call is deliberate.
 	hb.Write(stringToBytes(signingString))
 	return hb, hb.Sum(hb.sum[:0])
 }
@@ -92,24 +96,15 @@ func (h *hmacSigningMethod) putHasher(entry *hasherEntry) {
 	h.pool.Put(entry)
 }
 
-// Verify checks an HMAC base64url signature against the []byte key.
+// Verify checks an HMAC base64url signature against the key.
+// The parse pipeline verifies via verifyParts (multi-part writes, no pooled signing-string copy);
+// this single-string form serves the Method interface's generic callers.
 func (h *hmacSigningMethod) Verify(signingString string, signature string, key any) error {
 	keyBytes, ok := key.([]byte)
 	if !ok {
 		return errors.New("invalid key type: HMAC requires []byte key")
 	}
-	return h.verify(signingString, signature, keyBytes)
-}
 
-// VerifyHMAC is a type-specialized variant of Verify that accepts []byte directly,
-// avoiding the interface boxing overhead.
-func (h *hmacSigningMethod) VerifyHMAC(signingString string, signature string, key []byte) error {
-	return h.verify(signingString, signature, key)
-}
-
-// verify holds the shared verification body.
-// Callers pass key as []byte so the HMAC-specialized path (VerifyHMAC) avoids the any-boxing that Verify incurs.
-func (h *hmacSigningMethod) verify(signingString string, signature string, key []byte) error {
 	if !h.HashFunc.Available() {
 		return fmt.Errorf("hash function %v not available", h.HashFunc)
 	}
@@ -131,12 +126,56 @@ func (h *hmacSigningMethod) verify(signingString string, signature string, key [
 		return errors.New("signature verification failed")
 	}
 
-	e := h.getHasher(key)
+	e := h.getHasher(keyBytes)
 	defer h.putHasher(e)
 	e.hasher.Reset()
 	e.hasher.Write(stringToBytes(signingString))
 
 	// e.sum is heap-resident (pooled entry), so Sum does not escape a stack buffer.
+	if !hmac.Equal(sigBytes, e.hasher.Sum(e.sum[:0])) {
+		return errors.New("signature verification failed")
+	}
+
+	return nil
+}
+
+// verifyParts is the multi-part variant of verify for the parse pipeline:
+// the signing string "part1.part2" is fed to the hasher as three Writes instead of being
+// copied into a pooled contiguous buffer first (HMAC over concatenation equals HMAC over
+// sequential writes, and sha256 buffers partial blocks internally, so the digest is
+// bit-identical). The parse path never needs the signing string as a contiguous string —
+// only the token's OUTPUT does — so the copy and the pool round-trip are pure overhead here.
+func (h *hmacSigningMethod) verifyParts(part1, part2, signature string, key []byte) error {
+	if !h.HashFunc.Available() {
+		return fmt.Errorf("hash function %v not available", h.HashFunc)
+	}
+
+	// Stack-allocated decode buffer for signature (max HMAC sig: 64 bytes for SHA512);
+	// duplicated from verify deliberately — passing the buffer to a shared helper would
+	// defeat escape analysis and heap-allocate it on every verification.
+	var sigBuf [64]byte
+	decodedLen := base64.RawURLEncoding.DecodedLen(len(signature))
+	if decodedLen > len(sigBuf) {
+		return errors.New("signature verification failed")
+	}
+	sigBytes := sigBuf[:decodedLen]
+	n, err := base64.RawURLEncoding.Decode(sigBytes, stringToBytes(signature))
+	if err != nil {
+		return fmt.Errorf("failed to decode signature: %w", err)
+	}
+	sigBytes = sigBytes[:n]
+
+	if len(sigBytes) != h.HashFunc.Size() {
+		return errors.New("signature verification failed")
+	}
+
+	e := h.getHasher(key)
+	defer h.putHasher(e)
+	e.hasher.Reset()
+	e.hasher.Write(stringToBytes(part1))
+	e.hasher.Write(dotBytes)
+	e.hasher.Write(stringToBytes(part2))
+
 	if !hmac.Equal(sigBytes, e.hasher.Sum(e.sum[:0])) {
 		return errors.New("signature verification failed")
 	}
@@ -187,12 +226,7 @@ func (h *hmacSigningMethod) signTo(dst []byte, signingString string, key []byte)
 
 	hashed := e.hasher.Sum(e.sum[:0])
 
-	encodedLen := base64.RawURLEncoding.EncodedLen(len(hashed))
-	if len(dst) < encodedLen {
-		return 0, fmt.Errorf("signature buffer too small: need %d, have %d", encodedLen, len(dst))
-	}
-	base64.RawURLEncoding.Encode(dst[:encodedLen], hashed)
-	return encodedLen, nil
+	return encodeSignature(dst, hashed)
 }
 
 var (

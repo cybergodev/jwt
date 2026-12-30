@@ -78,12 +78,7 @@ func (e *ecdsaSigningMethod) SignTo(dst []byte, signingString string, key any) (
 	sigR.FillBytes(sig[:keyBytes])
 	sigS.FillBytes(sig[keyBytes:])
 
-	encodedLen := base64.RawURLEncoding.EncodedLen(len(sig))
-	if len(dst) < encodedLen {
-		return 0, fmt.Errorf("signature buffer too small: need %d, have %d", encodedLen, len(dst))
-	}
-	base64.RawURLEncoding.Encode(dst[:encodedLen], sig)
-	return encodedLen, nil
+	return encodeSignature(dst, sig)
 }
 
 var (

@@ -1,7 +1,6 @@
 # Go JWT Library
 
-[![Go Version](https://img.shields.io/badge/Go-1.26+-blue.svg)](https://golang.org)
-[![CI](https://github.com/cybergodev/jwt/actions/workflows/ci.yml/badge.svg)](https://github.com/cybergodev/jwt/actions/workflows/ci.yml)
+[![Go Version](https://img.shields.io/github/go-mod/go-version/cybergodev/jwt)](https://github.com/cybergodev/jwt/blob/main/go.mod)
 [![pkg.go.dev](https://pkg.go.dev/badge/github.com/cybergodev/jwt.svg)](https://pkg.go.dev/github.com/cybergodev/jwt)
 [![License](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
@@ -20,7 +19,7 @@ validation defaults; struct-based configuration.
 - **Performance** — object pooling and single-pass claim encoding on the hot paths (see [PERFORMANCE.md](docs/PERFORMANCE.md))
 - **Zero dependencies** — built entirely on the Go standard library
 - **Thread-safe** — all `Processor` operations are goroutine-safe (see [CONCURRENCY.md](docs/CONCURRENCY.md))
-- **Multiple algorithms** — HMAC, RSA, RSA-PSS, and ECDSA signing methods
+- **Multiple algorithms** — HMAC, RSA, RSA-PSS, ECDSA, and EdDSA (Ed25519) signing methods
 
 ## Installation
 
@@ -250,7 +249,22 @@ cfg.SigningMethod = jwt.SigningMethodES256
 
 Add `"crypto/ecdsa"` and `"crypto/elliptic"` to the imports.
 
-> **VerificationKey**: For verification-only services, set `cfg.VerificationKey` to the public key. When set, verification uses `VerificationKey` instead of deriving the public key from `SigningKey`. See [Asymmetric Example](examples/asymmetric/main.go) for a complete demonstration.
+For Ed25519 (EdDSA — deterministic signing, fixed 64-byte signatures):
+
+```go
+pub, priv, err := ed25519.GenerateKey(rand.Reader)
+if err != nil {
+    log.Fatal(err)
+}
+cfg.SigningKey = &priv // *ed25519.PrivateKey
+cfg.SigningMethod = jwt.SigningMethodEdDSA
+```
+
+Add `"crypto/ed25519"` to the imports.
+
+> **VerificationKey**: For verification-only services, set `cfg.VerificationKey` to the public key. When set, verification uses `VerificationKey` instead of deriving the public key from `SigningKey`. See [Asymmetric Example](examples/04_asymmetric/main.go) for a complete demonstration.
+>
+> **VerificationKeys (kid rotation)**: Set `cfg.VerificationKeys` to a map of key-ID → public key to accept tokens whose `kid` header names an entry — useful while rotating verification keys. Tokens without a `kid` keep verifying against `VerificationKey`. Asymmetric methods only; an unknown `kid` is rejected with `ErrUnknownKeyID`.
 
 ### Custom Claims
 
@@ -331,21 +345,25 @@ cfg := jwt.DefaultConfig()
 // === Signing configuration (choose one) ===
 cfg.SecretKey = "Kx9#mP2$vL8@nQ5!wR7&tY3^uI6*oE4%aS1+dF0-gH9~"  // For HMAC algorithms
 // cfg.SecretKeyBytes = keyBytes                              // []byte alternative — set exactly one; lets the caller zero the original after New
-cfg.SigningKey = privateKey                                  // For RSA/ECDSA (*rsa.PrivateKey or *ecdsa.PrivateKey)
-cfg.VerificationKey = publicKey                              // Optional: public key for verification only
+cfg.SigningKey = privateKey                                  // For RSA/ECDSA/Ed25519 (*rsa.PrivateKey, *ecdsa.PrivateKey, or *ed25519.PrivateKey)
+cfg.VerificationKey = publicKey                              // Optional: public key for verification only (tokens without a kid)
+// cfg.VerificationKeys = map[string]any{"new-key-id": pub}  // Optional: kid-keyed verification keys (key rotation; asymmetric methods only)
 cfg.SigningMethod = jwt.SigningMethodHS256                   // See table below
 
 // === Token settings ===
 cfg.AccessTokenTTL = 15 * time.Minute
 cfg.RefreshTokenTTL = 7 * 24 * time.Hour
 cfg.Issuer = "my-app"
-cfg.ExpectedAudience = "my-api"                              // Optional: reject tokens without matching aud
-cfg.RequireExpiration = true                                 // Default true: reject tokens missing exp
-cfg.RequireJTI = true                                        // Default true: reject tokens missing jti — without jti a token bypasses revocation
-cfg.RejectRefreshAsAccess = true                             // Default true: reject refresh tokens passed to Parse
-cfg.RejectTypMismatch = true                                 // Default true: reject tokens whose typ header is present but not "JWT"
+cfg.ExpectedAudience = "my-api"                              // Optional: validate that aud contains this value; empty skips the check
+cfg.ExpectedSubject = "svc-a"                                // Optional: validate that sub equals this value exactly; empty skips the check
+cfg.RequireExpiration = true                                 // Default true: validate that the token carries exp; false skips the check
+cfg.RequireJTI = true                                        // Default true: validate that the token carries jti; false skips the check
+cfg.RejectRefreshAsAccess = true                             // Default true: validate that the token is not a refresh token; false skips the check
+cfg.RejectTypMismatch = true                                 // Default true: validate that a present typ header is JWT; false skips the check
+cfg.RejectFutureIat = false                                  // Optional (default false): reject tokens whose iat is in the future beyond ClockSkew
+// cfg.StrictTokenTypes = true                               // Optional (default false): token_type must be exactly "access" (Parse) / "refresh" (Refresh)
 cfg.RotateRefreshTokens = true                               // Optional: one-time-use refresh; revoke old token before minting (default false)
-cfg.ClockSkew = 30 * time.Second                             // Optional: leeway for exp/nbf vs clock drift (default 0)
+cfg.ClockSkew = 30 * time.Second                             // Optional: leeway for exp/nbf/iat vs clock drift (default 0)
 
 // === Blacklist settings (embedded in Config) ===
 cfg.Blacklist = jwt.BlacklistConfig{
@@ -405,14 +423,15 @@ Still opt-in (default `false`):
 | `SigningMethodHS384` | HMAC | SHA-384 (secret key ≥ 48 bytes) |
 | `SigningMethodHS512` | HMAC | SHA-512 (secret key ≥ 64 bytes) |
 | `SigningMethodRS256` | RSA | SHA-256 (2048+ bit key) |
-| `SigningMethodRS384` | RSA | SHA-384 |
-| `SigningMethodRS512` | RSA | SHA-512 |
+| `SigningMethodRS384` | RSA | SHA-384 (2048+ bit key) |
+| `SigningMethodRS512` | RSA | SHA-512 (2048+ bit key) |
 | `SigningMethodPS256` | RSA-PSS | SHA-256 (2048+ bit key, recommended over RS*) |
-| `SigningMethodPS384` | RSA-PSS | SHA-384 |
-| `SigningMethodPS512` | RSA-PSS | SHA-512 |
+| `SigningMethodPS384` | RSA-PSS | SHA-384 (2048+ bit key) |
+| `SigningMethodPS512` | RSA-PSS | SHA-512 (2048+ bit key) |
 | `SigningMethodES256` | ECDSA | SHA-256 (P-256 curve) |
 | `SigningMethodES384` | ECDSA | SHA-384 (P-384 curve) |
 | `SigningMethodES512` | ECDSA | SHA-512 (P-521 curve) |
+| `SigningMethodEdDSA` | EdDSA | Ed25519 (deterministic signing, fixed 64-byte signature; `*ed25519.PrivateKey` to sign, `*ed25519.PublicKey` to verify) |
 
 ## Claims Structure
 
@@ -544,10 +563,10 @@ func protectedHandler(processor *jwt.Processor) http.HandlerFunc {
 
 ### Token Security
 - **Algorithm Verification**: Strict signing method validation (prevents algorithm confusion attacks)
-- **Header Hardening**: Duplicate `alg` headers, `crit` parameters (RFC 7515 §4.1.11), and insecure algorithms are rejected; header-supplied key material (`kid`/`jku`/`x5c`) is ignored — keys come only from configuration
+- **Header Hardening**: Duplicate `alg` headers, `crit` parameters (RFC 7515 §4.1.11), and insecure algorithms are rejected; header-supplied key material (`jku`/`x5c`) is ignored — keys come only from configuration. A `kid` header is honored only as an index into the operator-configured `VerificationKeys` map (verification-side key rotation); by default `kid` is ignored too
 - **Token Revocation**: Blacklist support with configurable cleanup
-- **Expiration Enforcement**: Automatic validation of `exp` and `nbf` claims
-- **Issuer/Audience Validation**: Optional issuer and audience claim verification
+- **Expiration Enforcement**: Automatic validation of `exp` and `nbf` claims; optional `RejectFutureIat` rejects absurd future-dated `iat` values (RFC 8725 §3.6)
+- **Issuer/Subject/Audience Validation**: Issuer validation is always on (an empty `Issuer` defaults to `jwt-service` and cannot be disabled); subject (`ExpectedSubject`) and audience (`ExpectedAudience`) validation are optional
 
 ### Operational Security
 - **Rate Limiting**: Token bucket algorithm with per-user limits
@@ -593,11 +612,12 @@ if err != nil {
 
 | Error | Description |
 |-------|-------------|
-| `ErrInvalidConfig` | Configuration validation failed |
-| `ErrInvalidSecretKey` | Key is missing, too short, or too weak — also wrong key type, ECDSA curve mismatch, or both HMAC key sources set |
+| `ErrInvalidConfig` | Configuration validation failed (including both `SecretKey` and `SecretKeyBytes` set) |
+| `ErrInvalidSecretKey` | Key is missing, too short, or too weak — also wrong key type or ECDSA curve mismatch |
 | `ErrInvalidSigningMethod` | Unsupported signing method |
 | `ErrInvalidToken` | Token is malformed or signature invalid (parse-path wrapper: `ErrAlgorithmMismatch`, `ErrCritHeaderUnsupported`, and `ErrClaimsArrayTooLarge` are reachable under it via `errors.Is`) |
 | `ErrClaimsArrayTooLarge` | A decoded claims array or the `Extra` map exceeds the 1000-element decode cap (pre-verification DoS guard) |
+| `ErrClaimsTooLarge` | Claims payload's JSON encoding exceeds the signing-side size cap (~128 KiB decoded) — the token is not minted (Create/CreateRefresh/Refresh/RefreshInto) |
 | `ErrEmptyToken` | Empty token string provided |
 | `ErrAlgorithmMismatch` | Token algorithm does not match configured method |
 | `ErrCritHeaderUnsupported` | Token header carries a `crit` parameter — never accepted; the library implements no critical extensions (RFC 7515 §4.1.11) |
@@ -605,15 +625,18 @@ if err != nil {
 | `ErrTokenExpired` | Token has expired |
 | `ErrTokenNotValidYet` | Token nbf claim is in the future |
 | `ErrTokenInvalidIssuer` | Token issuer does not match |
+| `ErrTokenInvalidSubject` | Token subject does not match the configured subject (`ExpectedSubject`) |
 | `ErrTokenInvalidAudience` | Token audience does not match |
+| `ErrTokenInvalidIssuedAt` | Token `iat` claim is in the future beyond `ClockSkew` while `RejectFutureIat` is set (off by default) |
+| `ErrUnknownKeyID` | Token `kid` names no key in `VerificationKeys` (wrapped under `ErrInvalidToken` on the verification paths) |
 | `ErrTokenMissingID` | Token missing jti claim — rotation requires it; validation rejects jti-less tokens while `RequireJTI` is set (default on) |
-| `ErrTokenTypeMismatch` | Refresh received a token of the wrong type |
+| `ErrTokenTypeMismatch` | Refresh received a non-refresh token; or a refresh token presented to Parse/ParseInto while `RejectRefreshAsAccess` is set (default on); or any non-exact token_type on the validation paths while `StrictTokenTypes` is set (opt-in) |
 | `ErrRefreshRotationFailed` | Rotation enabled and revoking the old refresh token failed |
 | `ErrBlacklistTTLCapped` | Token blacklisted, but its remaining validity exceeds the entry TTL cap (30d) or it has no exp; the entry was written and the token becomes acceptable again once the entry expires |
 | `ErrExpirationRequired` | Token missing exp while `RequireExpiration` set (default on) |
 | `ErrTypHeaderMismatch` | Token `typ` header is present but not `JWT` while `RejectTypMismatch` set (default on) — non-string and empty typ count as present (typ-less tokens stay accepted) |
 | `ErrInvalidClaims` | Claims validation failed |
-| `ErrRateLimitExceeded` | Rate limit exceeded (Create/CreateRefresh/Refresh only — Parse never returns it) |
+| `ErrRateLimitExceeded` | Rate limit exceeded (Create/CreateRefresh/Refresh/RefreshInto only — the validation paths never return it) |
 | `ErrBlacklistNotConfigured` | Blacklist operation without configuration |
 | `ErrProcessorClosed` | Processor has been closed |
 | `ErrProcessorNotInitialized` | Processor constructed as a zero value instead of via `New` |
@@ -737,6 +760,12 @@ cfg.Blacklist = jwt.BlacklistConfig{
 | `RateLimiter` | Built-in token bucket rate limiter (implements `RateLimitProvider`) |
 | `NewRateLimiter(maxRate int, window time.Duration) *RateLimiter` | Create a new rate limiter |
 | `DefaultBlacklistConfig() BlacklistConfig` | Returns blacklist config with sensible defaults |
+
+> **NumericDate interop note**: decoding accepts only integer Unix timestamps —
+> fractional (`1.5`), exponent (`1e3`), and negative values are rejected outright (fail-closed),
+> although RFC 7519 §2 technically permits them; tokens from an issuer that emits such
+> timestamps are refused. Encoding writes the Unix second (sub-second precision is truncated
+> silently) and errors only on out-of-range values (pre-1970, beyond year 9999).
 
 ```go
 // NumericDate for JWT time claims

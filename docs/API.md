@@ -55,21 +55,25 @@ type Config struct {
     // Signing configuration (choose one)
     SecretKey       string        // For HMAC algorithms (minimum 32/48/64 bytes for HS256/HS384/HS512)
     SecretKeyBytes  []byte        // For HMAC: bytes form of SecretKey — same length/entropy rules. Mutually exclusive with SecretKey (ErrInvalidConfig when both are set); when set it is the sole key source, copied at New and zeroed on Close, so the caller can zero the original slice afterwards
-    SigningKey      any           // For asymmetric algorithms (*rsa.PrivateKey or *ecdsa.PrivateKey)
-    VerificationKey any           // Optional: public key for verification only (*rsa.PublicKey or *ecdsa.PublicKey); ECDSA key's curve must match the method (ErrInvalidSecretKey)
-    SigningMethod   SigningMethod // HS256, HS384, HS512, RS256, RS384, RS512, PS256, PS384, PS512, ES256, ES384, ES512
+    SigningKey      any           // For asymmetric algorithms (*rsa.PrivateKey, *ecdsa.PrivateKey, or *ed25519.PrivateKey)
+    VerificationKey any           // Optional: public key for verification only (*rsa.PublicKey, *ecdsa.PublicKey, or *ed25519.PublicKey); ECDSA curve must match the method (ErrInvalidSecretKey). Applies to tokens WITHOUT a kid header
+    VerificationKeys map[string]any // Optional: kid → public key for verification-side key rotation (asymmetric methods only); a token whose kid header names an entry is verified with that key, kid-less tokens fall back to VerificationKey; an unknown kid is rejected with ErrUnknownKeyID; empty-string kid and HMAC methods are rejected at New (not serialized)
+    SigningMethod   SigningMethod // HS256, HS384, HS512, RS256, RS384, RS512, PS256, PS384, PS512, ES256, ES384, ES512, EdDSA
 
     // Token configuration
     AccessTokenTTL    time.Duration // Default: 15 minutes (supports YAML/JSON: access_token_ttl)
     RefreshTokenTTL   time.Duration // Default: 7 days (supports YAML/JSON: refresh_token_ttl)
     Issuer            string        // Default: "jwt-service" (supports YAML/JSON: issuer)
-    ExpectedAudience  string        // Optional: reject tokens without matching aud claim; Create never stamps aud — set RegisteredClaims.Audience explicitly (supports YAML/JSON: expected_audience)
+    ExpectedAudience  string        // Optional: validation requires the aud claim to contain this value (ErrTokenInvalidAudience); Create never stamps aud — set RegisteredClaims.Audience explicitly (supports YAML/JSON: expected_audience)
+    ExpectedSubject   string        // Optional: validation requires the sub claim to equal this value exactly (ErrTokenInvalidSubject); applied on every verification path including Revoke/IsRevoked; Create never stamps sub (supports YAML/JSON: expected_subject)
+    RejectFutureIat   bool          // Optional: reject tokens whose iat is in the future beyond ClockSkew with ErrTokenInvalidIssuedAt (RFC 8725 §3.6); iat-less tokens and Revoke/IsRevoked are unaffected (Default: false; supports YAML/JSON: reject_future_iat)
     RequireExpiration bool          // Reject tokens missing exp with ErrExpirationRequired (Default: true; set false to accept exp-less tokens; supports YAML/JSON: require_expiration)
     RequireJTI bool                 // Parse/ParseInto/Refresh/RefreshInto reject tokens missing jti with ErrTokenMissingID — without jti a token bypasses every revocation check and cannot be revoked; Revoke always requires jti regardless (Default: true; supports YAML/JSON: require_jti)
     RejectRefreshAsAccess bool      // Parse/ParseInto reject tokens whose token_type is exactly "refresh" with ErrTokenTypeMismatch (missing/unknown token_type accepted); Refresh/RefreshInto are unaffected (Default: true; supports YAML/JSON: reject_refresh_as_access)
     RejectTypMismatch bool           // Parse/ParseInto/Refresh/RefreshInto reject tokens whose typ header is present but not exactly "JWT" with ErrTypHeaderMismatch — a present-but-non-string or present-but-empty typ counts as present; typ-less tokens stay accepted; Revoke/IsRevoked/ParseUnverified are unaffected (Default: true; supports YAML/JSON: reject_typ_mismatch)
-    RotateRefreshTokens bool        // Optional: one-time-use refresh — Refresh/RefreshInto revoke the old jti before minting, fail-closed (Default: false; supports YAML/JSON: rotate_refresh_tokens)
-    ClockSkew        time.Duration  // Optional: leeway for exp/nbf to tolerate issuer/validator clock drift; rejected if negative or above 1 hour (Default: 0; supports YAML/JSON: clock_skew)
+    StrictTokenTypes bool            // Optional: Parse/ParseInto accept only token_type exactly "access" and Refresh/RefreshInto only exactly "refresh" (ErrTokenTypeMismatch; RFC 8725 §3.5 confusion resistance); default posture accepts missing/unknown token_type values for legacy tokens (Default: false; supports YAML/JSON: strict_token_types)
+    RotateRefreshTokens bool        // Optional: one-time-use refresh — Refresh/RefreshInto revoke the old jti before minting, fail-closed; the rate-limit gate runs BEFORE the revocation, so a rate-limited refresh does not burn the old token (Default: false; supports YAML/JSON: rotate_refresh_tokens)
+    ClockSkew        time.Duration  // Optional: leeway for exp/nbf/iat to tolerate issuer/validator clock drift; rejected if negative or above 1 hour (Default: 0; supports YAML/JSON: clock_skew)
 
     // Blacklist configuration (embedded)
     Blacklist BlacklistConfig // Supports YAML/JSON: blacklist
@@ -96,7 +100,9 @@ type Config struct {
 > `Blacklist.Store`) must not be set to typed-nil pointers — `Validate` / `New`
 > reject them with `ErrInvalidConfig` instead of letting the first method call
 > panic inside the nil implementation. Leave them unset (typed nil) or supply
-> a live value.
+> a live value. A `FixedClock` with a zero `T` is rejected the same way:
+> it would otherwise construct fine and then fail every Create while disabling
+> the expiration checks.
 
 ### DefaultConfig
 
@@ -227,6 +233,12 @@ Note: Parse re-checks the standard registered claims (signature, exp/nbf,
 issuer, audience, blacklist) plus the claims' `Validate` method, but does NOT
 re-run the deep creation constraints (length limits, injection patterns) —
 see [CustomClaims Interface](#customclaims-interface).
+
+Parse decodes into the built-in `Claims`, whose field set is fixed: top-level
+payload keys outside that schema (e.g. a custom claims type's `team_id`) are
+silently ignored, and that type's `Validate` method never runs. Tokens minted
+from a custom claims type must be read back with [ParseInto](#parseinto) or
+[RefreshInto](#refreshinto) — pairing `Create` with `Parse` loses those fields.
 
 **Example:**
 ```go
@@ -557,6 +569,10 @@ Wire-format contract (fail-closed):
 - A non-zero date outside `[0, 253402300799]` (pre-1970 or beyond year 9999)
   is a **marshal error**, never a silent `null` — `null` would decode to an
   absent claim, and for `exp` that means a credential that never expires.
+- Decoding accepts only integer Unix timestamps: fractional (`1.5`),
+  exponent (`1e3`), and negative values are rejected outright (fail-closed),
+  although RFC 7519 §2 technically permits them — tokens from an issuer that
+  emits such timestamps are refused.
   Token creation therefore refuses such dates.
 - Unmarshaling accepts integer timestamps only — as a JSON number or as a
   JSON string containing one (`"1700000000"`, quotes stripped); fractional
@@ -614,9 +630,12 @@ var (
     ErrRefreshRotationFailed = errors.New("refresh rotation failed")
     ErrExpirationRequired = errors.New("token missing expiration claim")
     ErrTypHeaderMismatch  = errors.New("token typ header does not match JWT")
+    ErrUnknownKeyID       = errors.New("token kid header does not match any configured verification key")
     ErrTokenExpired       = errors.New("token expired")
     ErrTokenNotValidYet   = errors.New("token not valid yet")
     ErrTokenInvalidIssuer   = errors.New("token invalid issuer")
+    ErrTokenInvalidSubject  = errors.New("token invalid subject")
+    ErrTokenInvalidIssuedAt = errors.New("token issued-at claim is in the future")
     ErrTokenInvalidAudience = errors.New("token invalid audience")
 
     // Blacklist errors
@@ -625,6 +644,7 @@ var (
     // Claims errors
     ErrInvalidClaims       = errors.New("invalid claims")
     ErrClaimsArrayTooLarge = errors.New("claims array exceeds decoded element limit")
+    ErrClaimsTooLarge      = errors.New("claims payload exceeds the signing size cap")
 
     // Rate limiting errors
     ErrRateLimitExceeded = errors.New("rate limit exceeded")
@@ -655,8 +675,6 @@ if err != nil {
         // Token issuer mismatch
     case errors.Is(err, jwt.ErrTokenInvalidAudience):
         // Token audience mismatch
-    case errors.Is(err, jwt.ErrRateLimitExceeded):
-        // Rate limit exceeded - retry later
     case errors.Is(err, jwt.ErrProcessorClosed):
         // Processor closed - fatal error
     default:
@@ -674,11 +692,11 @@ wrapped under `ErrInvalidToken`).
 
 | Method | Additional sentinels |
 |--------|----------------------|
-| `Create` / `CreateRefresh` | `ErrInvalidClaims`, `ErrRateLimitExceeded` |
-| `Parse` / `ParseInto` | `ErrEmptyToken`, `ErrInvalidToken`, `ErrClaimsArrayTooLarge` (under `ErrInvalidToken`), `ErrAlgorithmMismatch`, `ErrCritHeaderUnsupported` (under `ErrInvalidToken`), `ErrExpirationRequired` (default-on gate), `ErrTokenMissingID` (default-on `RequireJTI` gate), `ErrTypHeaderMismatch` (default-on gate), `ErrTokenExpired`, `ErrTokenNotValidYet`, `ErrTokenInvalidIssuer`, `ErrTokenInvalidAudience`, `ErrTokenRevoked`, `ErrInvalidClaims`, `ErrTokenTypeMismatch` (default-on `RejectRefreshAsAccess` gate) |
-| `Refresh` / `RefreshInto` | Same list as `Parse`/`ParseInto`, plus `ErrRefreshRotationFailed` and `ErrTokenMissingID` (only with `RotateRefreshTokens`) and `ErrRateLimitExceeded`; here `ErrTokenTypeMismatch` means an access token was supplied, and `ErrTokenMissingID` also fires on jti-less tokens with `RequireJTI`; `ErrBlacklistNotConfigured` is a defensive branch, unreachable via `New` |
-| `Revoke` | `ErrEmptyToken`, `ErrBlacklistNotConfigured`, `ErrInvalidToken` (incl. `ErrAlgorithmMismatch` / `ErrCritHeaderUnsupported` under it), `ErrTokenInvalidIssuer`, `ErrTokenInvalidAudience`, `ErrTokenMissingID`, `ErrBlacklistTTLCapped` |
-| `IsRevoked` | `ErrEmptyToken`, `ErrInvalidToken` (incl. `ErrAlgorithmMismatch` / `ErrCritHeaderUnsupported` under it), `ErrTokenInvalidIssuer`, `ErrTokenInvalidAudience`, `ErrTokenMissingID` (returns `(false, nil)` when no blacklist is configured) |
+| `Create` / `CreateRefresh` | `ErrInvalidClaims`, `ErrClaimsTooLarge` (claims JSON exceeds the signing size cap — the token is not minted), `ErrRateLimitExceeded` |
+| `Parse` / `ParseInto` | `ErrEmptyToken`, `ErrInvalidToken`, `ErrClaimsArrayTooLarge` (under `ErrInvalidToken`), `ErrAlgorithmMismatch`, `ErrCritHeaderUnsupported` (under `ErrInvalidToken`), `ErrUnknownKeyID` (under `ErrInvalidToken`, only with `VerificationKeys` configured), `ErrExpirationRequired` (default-on gate), `ErrTokenMissingID` (default-on `RequireJTI` gate), `ErrTypHeaderMismatch` (default-on gate), `ErrTokenExpired`, `ErrTokenNotValidYet`, `ErrTokenInvalidIssuedAt` (opt-in `RejectFutureIat` gate), `ErrTokenInvalidIssuer`, `ErrTokenInvalidSubject` (only with `ExpectedSubject` set), `ErrTokenInvalidAudience`, `ErrTokenRevoked`, `ErrInvalidClaims`, `ErrTokenTypeMismatch` (default-on `RejectRefreshAsAccess` gate) |
+| `Refresh` / `RefreshInto` | Same list as `Parse`/`ParseInto`, plus `ErrRefreshRotationFailed` and `ErrTokenMissingID` (only with `RotateRefreshTokens`) and `ErrClaimsTooLarge` (the minted replacement exceeds the signing size cap) and `ErrRateLimitExceeded`; here `ErrTokenTypeMismatch` means an access token was supplied, and `ErrTokenMissingID` also fires on jti-less tokens with `RequireJTI`; `ErrBlacklistNotConfigured` is a defensive branch, unreachable via `New` |
+| `Revoke` | `ErrEmptyToken`, `ErrBlacklistNotConfigured`, `ErrInvalidToken` (incl. `ErrAlgorithmMismatch` / `ErrCritHeaderUnsupported` under it), `ErrTokenInvalidIssuer`, `ErrTokenInvalidSubject` (only with `ExpectedSubject` set), `ErrTokenInvalidAudience`, `ErrTokenMissingID`, `ErrBlacklistTTLCapped` |
+| `IsRevoked` | `ErrEmptyToken`, `ErrInvalidToken` (incl. `ErrAlgorithmMismatch` / `ErrCritHeaderUnsupported` under it), `ErrTokenInvalidIssuer`, `ErrTokenInvalidSubject` (only with `ExpectedSubject` set), `ErrTokenInvalidAudience`, `ErrTokenMissingID` (returns `(false, nil)` when no blacklist is configured) |
 | `ParseUnverified` | `ErrEmptyToken`, `ErrClaimsArrayTooLarge`, wrapped parse error (incl. empty-signature-segment, `ErrCritHeaderUnsupported`, duplicate-alg, insecure-algorithm rejections) |
 | `Close` | `ErrProcessorClosed` on repeat calls |
 | `BlacklistStats` | None (zero value on nil / closed / not-configured / no-stats store) |
@@ -800,6 +818,9 @@ const (
     SigningMethodES256 SigningMethod = "ES256"
     SigningMethodES384 SigningMethod = "ES384"
     SigningMethodES512 SigningMethod = "ES512"
+
+    // EdDSA signing method (asymmetric, Ed25519)
+    SigningMethodEdDSA SigningMethod = "EdDSA"
 )
 ```
 
@@ -814,14 +835,16 @@ The following limits are enforced internally (not exported):
 | Array decode cap | 1000 | Maximum elements per claims array field at decode time (`aud`/`permissions`/`scopes`/`extra`, nested containers inside an extra value included; pre-verification DoS guard, hard rejection on both decode paths) |
 | Extra map decode cap | 1000 | Maximum entries in the merged Extra map at decode time, cumulative across duplicate `extra` occurrences; a declined segment (escaped keys/values, nested containers, non-ASCII keys and Unicode fold aliases like `ſcopes`) is additionally rejected beyond 1000 string tokens counted over the whole segment (same pre-verification DoS guard, hard rejection with `ErrClaimsArrayTooLarge`) |
 | Extra claims max fields | 50 | Maximum keys in Extra map |
-| Token max size | 131072 | Maximum token size in bytes |
-| Segment max length | 87384 | Maximum base64 segment size (internal: `maxSegmentLength`) |
-| Decoded payload max size | 65536 | Maximum decoded segment size (internal: `maxDecodedSize`) |
+| Token max size | 196608 | Maximum token size in bytes |
+| Segment max length | 174768 | Maximum base64 segment size (internal: `maxSegmentLength`) |
+| Decoded payload max size | 131072 | Maximum decoded segment size (internal: `maxDecodedSize`) |
+| Signing claims cap | 131070 | Maximum decoded claims payload the sign path accepts; larger claims fail at Create with `ErrClaimsTooLarge` (fail closed — a minted token is always parseable; escape-heavy strings can expand up to 3x in JSON) |
 
 Key-shape rules enforced by `Config.Validate` / `New`: RSA signing and
-verification keys must be at least 2048 bits (`ErrInvalidSecretKey`), and the
+verification keys must be at least 2048 bits (`ErrInvalidSecretKey`), the
 ECDSA curve must match the method (ES256 → P-256, ES384 → P-384,
-ES512 → P-521). Rate limiting bounds: `RateLimitRate` /
+ES512 → P-521), and EdDSA keys must be full-length Ed25519 keys
+(`*ed25519.PrivateKey` 64 bytes, `*ed25519.PublicKey` 32 bytes). Rate limiting bounds: `RateLimitRate` /
 `GlobalRateLimitRate` must not exceed 1,000,000 and rate-limit windows must
 not exceed 30 days (checked only when `EnableRateLimit` /
 `EnableGlobalRateLimit` is true); `NewRateLimiter` clamps a larger window to
@@ -831,6 +854,19 @@ Additional parse-time hardening: a header declaring the top-level `alg` key
 more than once is rejected (`duplicate alg header parameter` wrapped in
 `ErrInvalidToken`), and HMAC secret keys must be at least as long as the
 method's hash output (32/48/64 bytes for HS256/HS384/HS512, RFC 7518 §3.2).
+
+These header checks (crit, duplicate `alg`, and nesting depth) run in a
+structural scan BEFORE the header is decoded into a map, so a rejected header
+cannot amplify its bytes into map allocations before the signature is
+verified. A header whose member values nest more than 9999 levels — the exact
+depth `encoding/json`'s map decode still accepts — is rejected outright
+(`header nesting exceeds maximum supported depth` wrapped in
+`ErrInvalidToken`) instead of reaching `encoding/json`'s own depth error,
+which fired only after allocating the nested maps; the parse verdict is
+unchanged, the pre-verification allocation is gone. Headers within the bound
+parse exactly as before (via the fast path, which never decodes the header
+into a map); no legitimate JOSE header nests at all. Precedence for a header
+violating several rules: crit, then duplicate `alg`, then depth.
 
 ---
 

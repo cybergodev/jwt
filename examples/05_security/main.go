@@ -13,7 +13,7 @@
 //	jwt.ErrTokenRevoked         ErrTokenInvalidIssuer ErrTokenInvalidAudience
 //	jwt.ErrTokenTypeMismatch    ErrExpirationRequired
 //
-// Run with: go run ./examples/security
+// Run with: go run ./examples/05_security
 package main
 
 import (
@@ -29,7 +29,7 @@ import (
 )
 
 // secretKey is a demo fixture, NOT a production credential. In production,
-// load the key from the environment (see examples/web-server for the pattern) and never commit a real key to source control.
+// load the key from the environment (see examples/08_web-server for the pattern) and never commit a real key to source control.
 const secretKey = "Kx9#mP2$vL8@nQ5!wR7&tY3^uI6*oE4%aS1+dF0-gH9~jK2#bN5$cM8@xZ7&vB4!"
 
 func main() {

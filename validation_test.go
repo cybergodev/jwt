@@ -41,6 +41,8 @@ func TestValidationClaimsEdgeCases(t *testing.T) {
 		{"nested array in extra", Claims{UserID: "user1", Username: "testuser", Extra: map[string]any{"matrix": []any{[]any{1, 2}}}}, true},
 		{"map inside any-slice", Claims{UserID: "user1", Username: "testuser", Extra: map[string]any{"objs": []any{map[string]any{"k": "v"}}}}, true},
 		{"too many any-slice items", Claims{UserID: "user1", Username: "testuser", Extra: map[string]any{"big": make([]any, 101)}}, true},
+		{"too many string-slice items", Claims{UserID: "user1", Username: "testuser", Extra: map[string]any{"big": make([]string, 101)}}, true},
+		{"max allowed string-slice items", Claims{UserID: "user1", Username: "testuser", Extra: map[string]any{"tags": make([]string, 100)}}, false},
 		{"dangerous string in any-slice", Claims{UserID: "user1", Username: "testuser", Extra: map[string]any{"evil": []any{"<script>alert(1)</script>"}}}, true},
 		{"unsupported extra type channel", Claims{UserID: "user1", Username: "testuser", Extra: map[string]any{"ch": make(chan int)}}, true},
 		{"too long extra key", Claims{UserID: "user1", Username: "testuser", Extra: map[string]any{strings.Repeat("a", 257): "value"}}, true},

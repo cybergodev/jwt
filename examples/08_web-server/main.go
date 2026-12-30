@@ -3,7 +3,7 @@
 // Demonstrates: authentication flow, middleware, RBAC, graceful shutdown.
 //
 // Run with:
-// go run ./examples/web-server (set JWT_PORT and JWT_SECRET_KEY to override the defaults)
+// go run ./examples/08_web-server (set JWT_PORT and JWT_SECRET_KEY to override the defaults)
 package main
 
 import (
@@ -305,7 +305,7 @@ func refreshHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Exchange the refresh token for a new access token. For one-time-use refresh tokens,
-	// also revoke it after a successful Refresh (see examples/security for the rotation pattern).
+	// also revoke it after a successful Refresh (see examples/05_security for the rotation pattern).
 	newAccessToken, err := processor.Refresh(req.RefreshToken)
 	if err != nil {
 		sendError(w, http.StatusUnauthorized, "invalid_token", "Invalid or expired refresh token")

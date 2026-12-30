@@ -11,6 +11,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/cybergodev/jwt/internal"
 )
 
 // Regression tests for the SEC-001 audit hardening fixes:
@@ -20,6 +22,7 @@ import (
 //   - SEC-m3: claims array fields are capped at decode time
 //   - SEC-m4: HMAC key minimums follow RFC 7518 §3.2 per hash size
 //   - A4: attacker-influenced values echoed into errors are truncated
+//   - SEC-m5: header structural policy — crit/duplicate-alg/depth rejected before the header map decode
 
 // --- SEC-M1: reset-on-failure ---
 
@@ -195,6 +198,67 @@ func TestDuplicateAlgHeaderRejected(t *testing.T) {
 	control := signTestToken(t, `{"alg":"HS256","typ":"JWT"}`, hardeningPayload, testSecretKey)
 	if _, err := p.Parse(control); err != nil {
 		t.Errorf("Parse(unique alg control) error = %v", err)
+	}
+}
+
+// --- SEC-m5: header depth policy (pre-materialization) ---
+
+// deepHeaderJSON builds a JSON header whose "a" value carries a chain of depth object levels
+// (plus the alg/typ members, so a verified walk fast-paths it); the structural walk measures
+// the chain's scalars at maxDepth == depth. ~6 decoded bytes per level, so the walk/json
+// agreement bound (9999) is reachable within the 64 KiB segment cap at ~60 KiB.
+func deepHeaderJSON(depth int) string {
+	return `{"a":` + strings.Repeat(`{"a":`, depth) + `1` + strings.Repeat(`}`, depth) + `,"alg":"HS256","typ":"JWT"}`
+}
+
+// rawToken assembles an unsigned token from raw header/payload JSON — sufficient for the depth
+// policy, which fires in the pre-materialization scan before any signature work.
+func rawToken(headerJSON, payloadJSON string) string {
+	return base64.RawURLEncoding.EncodeToString([]byte(headerJSON)) + "." +
+		base64.RawURLEncoding.EncodeToString([]byte(payloadJSON)) + ".c2ln"
+}
+
+// TestHeaderDepthPolicy pins the header depth policy at the processor boundary:
+// nesting the pre-policy parser accepted still parses — depths within the walk/json agreement
+// bound take the fast path (which never materializes the header map), preserving the behavior of
+// headers the structural walk formerly could not verify — while nesting beyond the bound is
+// rejected outright (ErrHeaderTooDeep under ErrInvalidToken) instead of reaching encoding/json's
+// own depth error, which fired only after allocating the nested maps (a pre-verification
+// amplification vector: ~60 KiB of header decoding into ~10k nested maps). Crit precedence over
+// the depth rejection is preserved for crit members the walk observed before abandoning depth.
+func TestHeaderDepthPolicy(t *testing.T) {
+	p := newTestProcessorWithConfig(t, nil)
+	defer func() { _ = p.Close() }() // best-effort cleanup
+
+	// Accepted: 150 levels — beyond the walk's FORMER 100-level bound, within the agreement bound.
+	shallow := signTestToken(t, deepHeaderJSON(150), hardeningPayload, testSecretKey)
+	claims, err := p.Parse(shallow)
+	if err != nil {
+		t.Fatalf("Parse(150-level header) error = %v, want success", err)
+	}
+	if claims.UserID != "u1" {
+		t.Errorf("UserID = %q, want u1", claims.UserID)
+	}
+	if err := p.ParseUnverified(rawToken(deepHeaderJSON(150), `{}`), &Claims{}); err != nil {
+		t.Errorf("ParseUnverified(150-level header) error = %v, want accepted", err)
+	}
+
+	// Rejected: one level beyond the walk/json agreement bound (10000 chain levels; the walk
+	// caps member-value depth at 9999 — json's own depth error used to reject these after
+	// materializing the maps — same verdict, no allocation now).
+	overDeep := deepHeaderJSON(10000)
+	overTok := rawToken(overDeep, `{}`)
+	if _, err := p.Parse(overTok); !errors.Is(err, ErrInvalidToken) || !errors.Is(err, internal.ErrHeaderTooDeep) {
+		t.Errorf("Parse(10000-level header) error = %v, want ErrHeaderTooDeep under ErrInvalidToken", err)
+	}
+	if err := p.ParseUnverified(overTok, &Claims{}); !errors.Is(err, internal.ErrHeaderTooDeep) {
+		t.Errorf("ParseUnverified(over-deep header) error = %v, want ErrHeaderTooDeep", err)
+	}
+
+	// Precedence: crit observed before the over-deep value reports the crit rejection.
+	critTok := rawToken(`{"crit":["b64"],"x":`+overDeep+`}`, `{}`)
+	if _, err := p.Parse(critTok); !errors.Is(err, ErrCritHeaderUnsupported) {
+		t.Errorf("Parse(crit + over-deep) error = %v, want ErrCritHeaderUnsupported (crit precedence)", err)
 	}
 }
 

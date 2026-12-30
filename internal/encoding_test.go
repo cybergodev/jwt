@@ -24,7 +24,7 @@ func TestDecodeSegmentErrors(t *testing.T) {
 			wantErr: true,
 		},
 		{
-			// Above maxSegmentLength (87384): the size guard fires before the base64/JSON steps.
+			// Above maxSegmentLength (174768): the size guard fires before the base64/JSON steps.
 			// (A 5000-char segment never reached this guard — its error came from the JSON step.)
 			name:    "segment too large",
 			segment: strings.Repeat("a", maxSegmentLength+1),
@@ -116,7 +116,7 @@ func TestDecodeHeaderAlg(t *testing.T) {
 	t.Run("buffer paths", func(t *testing.T) {
 		// Typical header: decodes to 27 bytes — well within the stack buffer.
 		typical := encode(`{"alg":"HS256","typ":"JWT"}`)
-		if got, typ, present, crit, safe := DecodeHeaderAlg(typical); got != "HS256" || typ != "JWT" || !present || crit || !safe {
+		if got, typ, present, crit, _, safe := DecodeHeaderAlg(typical); got != "HS256" || typ != "JWT" || !present || crit || !safe {
 			t.Errorf("DecodeHeaderAlg(typical) = (%q, %q, %v, %v), safe=%v, want (%q, %q, true, false) + safe", got, typ, present, crit, safe, "HS256", "JWT")
 		}
 
@@ -142,20 +142,20 @@ func TestDecodeHeaderAlg(t *testing.T) {
 			case "alg last":
 				want = "PS512"
 			}
-			got, typ, present, crit, safe := DecodeHeaderAlg(encode(header))
+			got, typ, present, crit, _, safe := DecodeHeaderAlg(encode(header))
 			if got != want || typ != wantTyp || !present || crit || safe != wantSafe {
 				t.Errorf("DecodeHeaderAlg(%s) = (%q, %q, %v, %v), safe=%v, want (%q, %q, true, false) + safe=%v", name, got, typ, present, crit, safe, want, wantTyp, wantSafe)
 			}
 		}
 
 		// Guard rails.
-		if got, _, _, _, _ := DecodeHeaderAlg(strings.Repeat("A", maxSegmentLength+1)); got != "" {
+		if got, _, _, _, _, _ := DecodeHeaderAlg(strings.Repeat("A", maxSegmentLength+1)); got != "" {
 			t.Errorf("DecodeHeaderAlg(oversized) = %q, want empty", got)
 		}
-		if got, _, _, _, _ := DecodeHeaderAlg("!!!not-base64!!!"); got != "" {
+		if got, _, _, _, _, _ := DecodeHeaderAlg("!!!not-base64!!!"); got != "" {
 			t.Errorf("DecodeHeaderAlg(invalid base64) = %q, want empty", got)
 		}
-		if got, _, _, _, _ := DecodeHeaderAlg(""); got != "" {
+		if got, _, _, _, _, _ := DecodeHeaderAlg(""); got != "" {
 			t.Errorf("DecodeHeaderAlg(empty) = %q, want empty", got)
 		}
 	})
@@ -194,7 +194,7 @@ func TestDecodeHeaderAlg(t *testing.T) {
 		}
 		for _, tt := range tests {
 			t.Run(tt.name, func(t *testing.T) {
-				got, typ, present, crit, safe := DecodeHeaderAlg(encode(tt.header))
+				got, typ, present, crit, _, safe := DecodeHeaderAlg(encode(tt.header))
 				if got != tt.wantAlg || typ != tt.wantTyp || present != tt.wantPresent || crit || safe != tt.wantSafe {
 					t.Errorf("DecodeHeaderAlg(%s) = (%q, %q, %v, %v, %v), want (%q, %q, %v, false, %v)", tt.header, got, typ, present, crit, safe, tt.wantAlg, tt.wantTyp, tt.wantPresent, tt.wantSafe)
 				}
@@ -233,7 +233,7 @@ func TestDecodeHeaderAlg(t *testing.T) {
 		}
 		for _, tt := range tests {
 			t.Run(tt.name, func(t *testing.T) {
-				_, _, present, crit, safe := DecodeHeaderAlg(encode(tt.header))
+				_, _, present, crit, _, safe := DecodeHeaderAlg(encode(tt.header))
 				if crit != tt.wantCrit || safe != tt.wantSafe || present != tt.wantPresent {
 					t.Errorf("DecodeHeaderAlg(%s) = (typPresent=%v, critPresent=%v, safe=%v), want (%v, %v, %v)", tt.header, present, crit, safe, tt.wantPresent, tt.wantCrit, tt.wantSafe)
 				}
@@ -241,14 +241,15 @@ func TestDecodeHeaderAlg(t *testing.T) {
 		}
 	})
 
-	t.Run("duplicate-alg decode guards", func(t *testing.T) {
-		if _, _, err := headerDuplicateAlg(""); err == nil {
-			t.Error("headerDuplicateAlg(empty) must surface the decode error")
+	t.Run("structural scan decode guards", func(t *testing.T) {
+		if _, _, _, _, err := scanHeaderStructure(""); err == nil {
+			t.Error("scanHeaderStructure(empty) must surface the decode error")
 		}
-		// Unverifiable structure: no dup verdict and no error.
-		dup, ok, err := headerDuplicateAlg(base64.RawURLEncoding.EncodeToString([]byte(`[1,2]`)))
-		if err != nil || ok || dup {
-			t.Errorf("headerDuplicateAlg(array) = (%v, %v, %v), want (false, false, nil)", dup, ok, err)
+		// Unverifiable structure: no dup or crit verdict, no depth, no error.
+		critFound, dup, maxDepth, ok, err := scanHeaderStructure(base64.RawURLEncoding.EncodeToString([]byte(`[1,2]`)))
+		if err != nil || ok || dup || critFound || maxDepth != 0 {
+			t.Errorf("scanHeaderStructure(array) = (%v, %v, %d, %v, %v), want (false, false, 0, false, nil)",
+				critFound, dup, maxDepth, ok, err)
 		}
 	})
 }
@@ -284,7 +285,7 @@ func TestScanTopLevelAlg(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			alg, typ, _, crit, _, ok := scanTopLevelAlg([]byte(tt.header))
+			alg, typ, _, crit, _, _, maxDepth, ok := scanTopLevelAlg([]byte(tt.header))
 			if ok != tt.wantOK {
 				t.Fatalf("ok = %v, want %v", ok, tt.wantOK)
 			}
@@ -298,6 +299,10 @@ func TestScanTopLevelAlg(t *testing.T) {
 			// No header in this table carries crit either.
 			if ok && crit {
 				t.Error("critFound = true, want false")
+			}
+			// A verified walk must never report depth beyond its own verification bound.
+			if ok && maxDepth > maxHeaderWalkDepth {
+				t.Errorf("maxDepth = %d, want <= %d on a verified walk", maxDepth, maxHeaderWalkDepth)
 			}
 		})
 	}
@@ -443,9 +448,14 @@ func TestHeaderWalkPrimitives(t *testing.T) {
 		}
 		for _, tt := range tests {
 			t.Run(tt.name, func(t *testing.T) {
-				end, ok := skipHeaderValue([]byte(tt.in), 0, 0)
+				end, maxDepth, ok := skipHeaderValue([]byte(tt.in), 0, 0)
 				if !ok || end != tt.wantEnd {
 					t.Errorf("skipHeaderValue(%s) = (%d, %v), want (%d, true)", tt.in, end, ok, tt.wantEnd)
+				}
+				// A verified value must never report depth beyond the walk's own bound;
+				// exact depth semantics are pinned by the depth-guard subtest below.
+				if maxDepth > maxHeaderWalkDepth {
+					t.Errorf("skipHeaderValue(%s) maxDepth = %d, want <= %d on a verified value", tt.in, maxDepth, maxHeaderWalkDepth)
 				}
 			})
 		}
@@ -474,20 +484,23 @@ func TestHeaderWalkPrimitives(t *testing.T) {
 		}
 		for _, tt := range tests {
 			t.Run(tt.name, func(t *testing.T) {
-				if _, ok := skipHeaderValue([]byte(tt.in), 0, 0); ok {
+				if _, maxDepth, ok := skipHeaderValue([]byte(tt.in), 0, 0); ok {
 					t.Errorf("skipHeaderValue(%s) must reject", tt.in)
+				} else if maxDepth < 0 || maxDepth > maxHeaderWalkDepth {
+					// Failure-path maxDepth must stay a sane observation of where the walk got to.
+					t.Errorf("skipHeaderValue(%s) maxDepth = %d, want within [0,%d]", tt.in, maxDepth, maxHeaderWalkDepth)
 				}
 			})
 		}
 	})
 
 	t.Run("depth guard", func(t *testing.T) {
-		if _, ok := skipHeaderValue([]byte(`"x"`), 0, maxHeaderWalkDepth+1); ok {
-			t.Error("depth beyond maxHeaderWalkDepth must reject")
+		if _, maxDepth, ok := skipHeaderValue([]byte(`"x"`), 0, maxHeaderWalkDepth+1); ok || maxDepth != maxHeaderWalkDepth+1 {
+			t.Errorf("depth beyond maxHeaderWalkDepth must reject and report the refused depth, got (ok=%v, maxDepth=%d)", ok, maxDepth)
 		}
 		// At the boundary the value is still verified.
-		if _, ok := skipHeaderValue([]byte(`"x"`), 0, maxHeaderWalkDepth); !ok {
-			t.Error("depth at maxHeaderWalkDepth must verify")
+		if _, maxDepth, ok := skipHeaderValue([]byte(`"x"`), 0, maxHeaderWalkDepth); !ok || maxDepth != maxHeaderWalkDepth {
+			t.Errorf("depth at maxHeaderWalkDepth must verify and report it, got (ok=%v, maxDepth=%d)", ok, maxDepth)
 		}
 	})
 
@@ -501,7 +514,8 @@ func TestHeaderWalkPrimitives(t *testing.T) {
 			{"plain alg", `"alg"`, keyAlg, true},
 			{"plain typ", `"typ"`, keyTyp, true},
 			{"plain crit", `"crit"`, keyCrit, true},
-			{"other key", `"kid"`, keyOther, true},
+			{"plain kid", `"kid"`, keyKID, true},
+			{"other key", `"jku"`, keyOther, true},
 			{"escaped alg", `"` + string([]byte{0x5c, 0x75, 0x30, 0x30, 0x36, 0x31}) + `lg"`, keyAlg, true},
 			{"unterminated", `"alg`, keyOther, false},
 			{"invalid escape", `"\qalg"`, keyOther, false},
@@ -602,6 +616,44 @@ func TestSanitizeEcho(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			if got := SanitizeEcho(tt.in, tt.max); got != tt.want {
 				t.Errorf("SanitizeEcho(%q, %d) = %q, want %q", tt.in, tt.max, got, tt.want)
+			}
+		})
+	}
+}
+
+// TestDecodeHeaderAlgKidPresence pins the kid-presence contract added with kid-keyed
+// verification: any top-level kid member (any value shape, escaped key included) reports
+// kidPresent so the parser routes the token to the slow path, whose map decode extracts
+// the value; keys inside values or nested containers never count.
+func TestDecodeHeaderAlgKidPresence(t *testing.T) {
+	encode := func(json string) string {
+		return base64.RawURLEncoding.EncodeToString([]byte(json))
+	}
+	tests := []struct {
+		name     string
+		header   string
+		wantKid  bool
+		wantSafe bool
+	}{
+		{"kid string", `{"alg":"HS256","typ":"JWT","kid":"k1"}`, true, true},
+		{"kid first", `{"kid":"k1","typ":"JWT","alg":"HS256"}`, true, true},
+		{"kid number", `{"alg":"HS256","typ":"JWT","kid":42}`, true, true},
+		{"kid null", `{"kid":null,"alg":"HS256","typ":"JWT"}`, true, true},
+		{"kid object", `{"kid":{"a":1},"alg":"HS256","typ":"JWT"}`, true, true},
+		{"escaped kid key", `{"k\u0069d":"k1","alg":"HS256","typ":"JWT"}`, true, true},
+		{"no kid", `{"alg":"HS256","typ":"JWT"}`, false, true},
+		{"kid inside value string", `{"x":"\"kid\":\"k1\"","alg":"HS256","typ":"JWT"}`, false, true},
+		{"kid inside nested object", `{"a":{"kid":"k1"},"alg":"HS256","typ":"JWT"}`, false, true},
+		{"kid inside array", `{"a":["kid","k1"],"alg":"HS256","typ":"JWT"}`, false, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, _, _, _, kidPresent, fastSafe := DecodeHeaderAlg(encode(tt.header))
+			if kidPresent != tt.wantKid {
+				t.Errorf("DecodeHeaderAlg(%s) kidPresent = %v, want %v", tt.header, kidPresent, tt.wantKid)
+			}
+			if fastSafe != tt.wantSafe {
+				t.Errorf("DecodeHeaderAlg(%s) fastSafe = %v, want %v", tt.header, fastSafe, tt.wantSafe)
 			}
 		})
 	}

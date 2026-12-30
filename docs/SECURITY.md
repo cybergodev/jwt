@@ -138,9 +138,10 @@ The library enforces internal limits to prevent DoS attacks:
 
 | Limit | Value | Description |
 |-------|-------|-------------|
-| `maxTokenLength` | 131072 | Maximum token size in bytes (internal) |
-| `maxSegmentLength` | 87384 | Maximum base64 segment size (internal) |
-| `maxDecodedSize` | 65536 | Maximum decoded size per JWT segment, header or payload (internal) |
+| `maxTokenLength` | 196608 | Maximum token size in bytes (internal) |
+| `maxSegmentLength` | 174768 | Maximum base64 segment size (internal) |
+| `maxDecodedSize` | 131072 | Maximum decoded size per JWT segment, header or payload (internal) |
+| signing claims cap | 131070 | Maximum decoded claims payload the sign path accepts; larger claims fail at Create with `ErrClaimsTooLarge` instead of minting a token Parse would reject |
 | `MaxSize` | 100000 | Default maximum blacklist entries |
 
 ### Rate Limiting
@@ -258,10 +259,11 @@ if err != nil {
 ### Field Limits
 
 - Maximum field length: 256 bytes (strings are length-checked by byte count; a multi-byte UTF-8 character counts per byte)
-- Maximum array size: 100 elements (creation)
+- Maximum array size: 100 elements (creation — this includes `[]string` values inside `extra`, which are capped like every other array)
 - Maximum decoded array elements: 1000 per claims array field (parse; pre-verification DoS guard — a decode-time hard rejection, distinct from the creation-side 100-element cap)
 - Maximum decoded extra map entries: 1000, cumulative across duplicate `extra` occurrences; a declined extra segment (escaped keys/values, nested containers) is additionally rejected beyond 1000 string tokens over the whole segment (same pre-verification DoS guard — bounds what decodes before the signature is checked; the creation-side cap is 50)
 - Maximum extra claims: 50 entries
+- Maximum claims payload at signing: ~128 KiB decoded — claims whose JSON encoding exceeds the parse-side segment bound fail at Create with `ErrClaimsTooLarge` (fail closed: the library never mints a token its own Parse would reject as oversized; escape-heavy strings such as runs of `\t` or invalid UTF-8 can expand up to 3x in JSON and reach this cap at the documented per-field limits)
 - Null bytes and control characters below 0x20 are rejected in string values — `tab`, `\n`, and `\r` are the legitimate exceptions (escape claim values before writing them to logs; 0x7F/DEL is escaped on encode, not rejected); Extra keys additionally reject `\r`/`\n`
 - Duplicate `alg` header keys are rejected (RFC 8259 §4 Objects: names SHOULD be unique — duplicates are ambiguous, last-wins in some parsers, an error in others)
 - Out-of-range timestamps (`exp`/`nbf`/`iat` before 1970 or beyond year 9999) fail closed:
@@ -282,6 +284,7 @@ The library enforces strict algorithm validation:
 - Supports RSA: RS256, RS384, RS512
 - Supports RSA-PSS: PS256, PS384, PS512
 - Supports ECDSA: ES256, ES384, ES512
+- Supports EdDSA: Ed25519 (EdDSA, RFC 8037)
 - Validates algorithm in token header matches configured algorithm
 - Prevents algorithm confusion attacks
 
@@ -304,10 +307,13 @@ processor, err := jwt.New(cfg)
   not trigger the rejection.
 - **Duplicate `alg` rejection**: a header declaring `alg` more than once is
   rejected (RFC 8259 §4 Objects duplicate-name ambiguity).
-- **Header-supplied key material is ignored**: `kid`, `jku`, `jwk`, `x5u`,
-  `x5c` are never read — verification keys come only from `Config`
-  (RFC 8725 §3.6), so key-injection via header parameters is structurally
-  impossible.
+- **Header-supplied key material is ignored**: `jku`, `jwk`, `x5u`, `x5c` are
+  never read — verification keys come only from `Config` (RFC 8725 §3.6), so
+  key-injection via header parameters is structurally impossible. A `kid`
+  header is honored only when `Config.VerificationKeys` is configured, and
+  then solely as an index into that operator-managed map — the key material
+  itself still comes only from configuration. Without `VerificationKeys`,
+  `kid` is ignored like the other key headers.
 
 ## Thread Safety
 
@@ -368,7 +374,12 @@ The audited bounds of the library's panic protection:
   or zero-value Processor report `ErrProcessorClosed` /
   `ErrProcessorNotInitialized`; typed-nil claims report `ErrInvalidClaims`;
   typed-nil `Clock` / `RateLimiter` / `Blacklist.Store` are rejected at
-  construction (`ErrInvalidConfig`) instead of panicking on first use.
+  construction (`ErrInvalidConfig`) instead of panicking on first use. The
+  built-in claims types' pointer-receiver methods are nil-receiver safe too:
+  `(*Claims)(nil).Validate` reports an error and `GetRegisteredClaims`
+  returns nil, and the JSON marshal/unmarshal methods of `Claims`,
+  `NumericDate`, and `StringOrSlice` emit `null` or report an error rather
+  than panicking.
 - **User-supplied implementations run on the caller's own goroutine** —
   `CustomClaims.Validate` / `GetRegisteredClaims`, `Clock.Now`,
   `BlacklistStore` methods, a custom `RateLimiter`, and

@@ -1,11 +1,10 @@
 # Go JWT 库
 
-[![Go 版本](https://img.shields.io/badge/Go-1.26+-blue.svg)](https://golang.org)
-[![CI](https://github.com/cybergodev/jwt/actions/workflows/ci.yml/badge.svg)](https://github.com/cybergodev/jwt/actions/workflows/ci.yml)
+[![Go 版本](https://img.shields.io/github/go-mod/go-version/cybergodev/jwt)](https://github.com/cybergodev/jwt/blob/main/go.mod)
 [![pkg.go.dev](https://pkg.go.dev/badge/github.com/cybergodev/jwt.svg)](https://pkg.go.dev/github.com/cybergodev/jwt)
 [![许可证](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-仅依赖 Go 标准库的 JWT 库：支持 HMAC、RSA、RSA-PSS 与 ECDSA 签名，内置令牌撤销、速率限制与加固的验证默认值，提供结构化配置 API。
+仅依赖 Go 标准库的 JWT 库：支持 HMAC、RSA、RSA-PSS、ECDSA 与 EdDSA（Ed25519）签名，内置令牌撤销、速率限制与加固的验证默认值，提供结构化配置 API。
 
 **[English Documentation](README.md)** | **[www.cybergo.dev/jwt](https://www.cybergo.dev/jwt)**
 
@@ -18,7 +17,7 @@
 - **性能** —— 热路径上的对象池与单遍声明编码（见[性能指南](docs/PERFORMANCE.md)）
 - **零依赖** —— 完全基于 Go 标准库构建
 - **线程安全** —— 所有 `Processor` 操作均 goroutine 安全（见[并发指南](docs/CONCURRENCY.md)）
-- **多种算法** —— HMAC、RSA、RSA-PSS 和 ECDSA 签名方法
+- **多种算法** —— HMAC、RSA、RSA-PSS、ECDSA 和 EdDSA（Ed25519）签名方法
 
 ## 安装
 
@@ -246,7 +245,22 @@ cfg.SigningMethod = jwt.SigningMethodES256
 
 并在 import 中加入 `"crypto/ecdsa"` 和 `"crypto/elliptic"`。
 
-> **VerificationKey**：对于仅验证的服务，可将 `cfg.VerificationKey` 设置为公钥。设置后，验证使用 `VerificationKey` 而非从 `SigningKey` 派生公钥。完整示例参见 [非对称签名示例](examples/asymmetric/main.go)。
+Ed25519（EdDSA——确定性签名，固定 64 字节签名）：
+
+```go
+pub, priv, err := ed25519.GenerateKey(rand.Reader)
+if err != nil {
+    log.Fatal(err)
+}
+cfg.SigningKey = &priv // *ed25519.PrivateKey
+cfg.SigningMethod = jwt.SigningMethodEdDSA
+```
+
+并在 import 中加入 `"crypto/ed25519"`。
+
+> **VerificationKey**：对于仅验证的服务，可将 `cfg.VerificationKey` 设置为公钥。设置后，验证使用 `VerificationKey` 而非从 `SigningKey` 派生公钥。完整示例参见 [非对称签名示例](examples/04_asymmetric/main.go)。
+>
+> **VerificationKeys（kid 轮换）**：将 `cfg.VerificationKeys` 设置为 key-ID → 公钥 的映射，即可接受 `kid` 头命中条目的令牌——适用于验证密钥轮换期。无 `kid` 的令牌仍按 `VerificationKey` 验证。仅非对称算法；未知的 `kid` 以 `ErrUnknownKeyID` 拒绝。
 
 ### 自定义声明类型
 
@@ -328,21 +342,25 @@ cfg := jwt.DefaultConfig()
 // === 签名配置（选择其一）===
 cfg.SecretKey = "Kx9#mP2$vL8@nQ5!wR7&tY3^uI6*oE4%aS1+dF0-gH9~"  // 用于 HMAC 算法
 // cfg.SecretKeyBytes = keyBytes                              // []byte 形式——两者只能设其一；New 后可自行清零原切片
-cfg.SigningKey = privateKey                                  // 用于 RSA/ECDSA (*rsa.PrivateKey 或 *ecdsa.PrivateKey)
-cfg.VerificationKey = publicKey                              // 可选：仅用于验证的公钥
+cfg.SigningKey = privateKey                                  // 用于 RSA/ECDSA/Ed25519 (*rsa.PrivateKey、*ecdsa.PrivateKey 或 *ed25519.PrivateKey)
+cfg.VerificationKey = publicKey                              // 可选：仅用于验证的公钥（无 kid 的令牌）
+// cfg.VerificationKeys = map[string]any{"new-key-id": pub}  // 可选：按 kid 索引的验证密钥（密钥轮换；仅非对称算法）
 cfg.SigningMethod = jwt.SigningMethodHS256                   // 见下表
 
 // === 令牌设置 ===
 cfg.AccessTokenTTL = 15 * time.Minute
 cfg.RefreshTokenTTL = 7 * 24 * time.Hour
 cfg.Issuer = "my-app"
-cfg.ExpectedAudience = "my-api"                              // 可选：拒绝不匹配 aud 的令牌
-cfg.RequireExpiration = true                                 // 默认 true：拒绝缺少 exp 的令牌
-cfg.RequireJTI = true                                        // 默认 true：拒绝缺少 jti 的令牌——无 jti 的令牌绕过吊销检查
-cfg.RejectRefreshAsAccess = true                             // 默认 true：拒绝传给 Parse 的刷新令牌
-cfg.RejectTypMismatch = true                                 // 默认 true：拒绝 typ 头存在但不是 "JWT" 的令牌
+cfg.ExpectedAudience = "my-api"                              // 可选：验证 aud 必须包含此值，留空则不验证
+cfg.ExpectedSubject = "svc-a"                                // 可选：验证 sub 必须精确等于此值，留空则不验证
+cfg.RequireExpiration = true                                 // 默认 true：验证令牌必须携带 exp，false 则不验证
+cfg.RequireJTI = true                                        // 默认 true：验证令牌必须携带 jti，false 则不验证
+cfg.RejectRefreshAsAccess = true                             // 默认 true：验证令牌不是刷新令牌，false 则不验证
+cfg.RejectTypMismatch = true                                 // 默认 true：验证 typ 头（存在时）必须是 JWT，false 则不验证
+cfg.RejectFutureIat = false                                  // 可选（默认 false）：拒绝 iat 超前 ClockSkew 以上的未来时间戳
+// cfg.StrictTokenTypes = true                               // 可选（默认 false）：token_type 必须精确为 "access"（Parse）/ "refresh"（Refresh）
 cfg.RotateRefreshTokens = true                               // 可选：一次性刷新令牌；签发新令牌前撤销旧令牌（默认 false）
-cfg.ClockSkew = 30 * time.Second                             // 可选：exp/nbf 时钟漂移容忍（默认 0）
+cfg.ClockSkew = 30 * time.Second                             // 可选：exp/nbf/iat 时钟漂移容忍（默认 0）
 
 // === 黑名单设置（嵌入在 Config 中）===
 cfg.Blacklist = jwt.BlacklistConfig{
@@ -378,7 +396,7 @@ defer processor.Close()
 | 配置项 | 默认值 | 为何默认开启 | 何时关闭 |
 |--------|--------|--------------|----------|
 | `RequireExpiration` | `true` | 缺少 `exp` 的令牌永不过期（RFC 8725 §3.1） | 消费遗留签发方的无 exp 令牌 |
-| `RequireJTI` | `true` | 缺少 `jti` 的令牌绕过所有吊销检查且无法被吊销 | 不使用吊销且消费无 jti 的令牌 |
+| `RequireJTI` | `true` | 缺少 `jti` 的令牌绕过所有撤销检查且无法被撤销 | 不使用撤销且消费无 jti 的令牌 |
 | `RejectRefreshAsAccess` | `true` | 否则 7 天有效期的刷新令牌可通过 `Parse` 当作访问凭据使用 | 存在将刷新令牌投递到访问端点的遗留流程 |
 | `RejectTypMismatch` | `true` | 拒绝 typ 头存在但不是 `JWT` 的令牌（RFC 8725 §3.11）——存在但非字符串或空字符串的 typ 视为存在；无 typ 头的令牌仍被接受 | 消费 RFC 9068 风格令牌（`typ: "at+jwt"`）或其他非 JWT typ 约定；注意旧版本铸造的令牌携带截断的 `typ: "JW"`，在该默认值下需重新签发 |
 
@@ -397,14 +415,15 @@ defer processor.Close()
 | `SigningMethodHS384` | HMAC | SHA-384（密钥 ≥ 48 字节） |
 | `SigningMethodHS512` | HMAC | SHA-512（密钥 ≥ 64 字节） |
 | `SigningMethodRS256` | RSA | SHA-256（2048+ 位密钥） |
-| `SigningMethodRS384` | RSA | SHA-384 |
-| `SigningMethodRS512` | RSA | SHA-512 |
+| `SigningMethodRS384` | RSA | SHA-384（2048+ 位密钥） |
+| `SigningMethodRS512` | RSA | SHA-512（2048+ 位密钥） |
 | `SigningMethodPS256` | RSA-PSS | SHA-256（2048+ 位密钥，推荐优于 RS*） |
-| `SigningMethodPS384` | RSA-PSS | SHA-384 |
-| `SigningMethodPS512` | RSA-PSS | SHA-512 |
+| `SigningMethodPS384` | RSA-PSS | SHA-384（2048+ 位密钥） |
+| `SigningMethodPS512` | RSA-PSS | SHA-512（2048+ 位密钥） |
 | `SigningMethodES256` | ECDSA | SHA-256（P-256 曲线） |
 | `SigningMethodES384` | ECDSA | SHA-384（P-384 曲线） |
 | `SigningMethodES512` | ECDSA | SHA-512（P-521 曲线） |
+| `SigningMethodEdDSA` | EdDSA | Ed25519（确定性签名，固定 64 字节签名；用 `*ed25519.PrivateKey` 签名，`*ed25519.PublicKey` 验证） |
 
 ## 声明结构
 
@@ -536,10 +555,10 @@ func protectedHandler(processor *jwt.Processor) http.HandlerFunc {
 
 ### 令牌安全
 - **算法验证**：严格的签名方法验证（防止算法混淆攻击）
-- **头部加固**：拒绝重复的 `alg` 头、`crit` 参数（RFC 7515 §4.1.11）与不安全算法；忽略头部携带的密钥材料（`kid`/`jku`/`x5c`）——密钥只来自配置
+- **头部加固**：拒绝重复的 `alg` 头、`crit` 参数（RFC 7515 §4.1.11）与不安全算法；忽略头部携带的密钥材料（`jku`/`x5c`）——密钥只来自配置。`kid` 头仅作为运维配置的 `VerificationKeys` 映射的索引使用（验证侧密钥轮换）；默认配置下 `kid` 同样被忽略
 - **令牌撤销**：支持可配置清理的黑名单
-- **过期强制**：自动验证 `exp` 和 `nbf` 声明
-- **颁发者/受众验证**：可选的颁发者和受众声明验证
+- **过期强制**：自动验证 `exp` 和 `nbf` 声明；可选 `RejectFutureIat` 拒绝荒谬的未来 `iat` 时间戳（RFC 8725 §3.6）
+- **颁发者/主体/受众验证**：颁发者验证始终开启（`Issuer` 为空时取默认值 `jwt-service`，无法关闭）；主体（`ExpectedSubject`）与受众（`ExpectedAudience`）验证可选
 
 ### 运营安全
 - **速率限制**：令牌桶算法，每用户限制
@@ -584,11 +603,12 @@ if err != nil {
 
 | 错误 | 描述 |
 |------|------|
-| `ErrInvalidConfig` | 配置验证失败 |
-| `ErrInvalidSecretKey` | 密钥缺失、过短或过弱——还包括密钥类型错误、ECDSA 曲线不匹配、HMAC 两个密钥源同时设置 |
+| `ErrInvalidConfig` | 配置验证失败（包括 `SecretKey` 与 `SecretKeyBytes` 同时设置） |
+| `ErrInvalidSecretKey` | 密钥缺失、过短或过弱——还包括密钥类型错误、ECDSA 曲线不匹配 |
 | `ErrInvalidSigningMethod` | 不支持的签名方法 |
 | `ErrInvalidToken` | 令牌格式错误或签名无效（解析路径的包装哨兵：`ErrAlgorithmMismatch`、`ErrCritHeaderUnsupported`、`ErrClaimsArrayTooLarge` 可经 `errors.Is` 命中） |
 | `ErrClaimsArrayTooLarge` | 解码后的声明数组或 `Extra` map 超过 1000 元素解码上限（验签前 DoS 防护） |
+| `ErrClaimsTooLarge` | 声明负载的 JSON 编码超过签名侧大小上限（解码后约 128 KiB）——不铸造令牌（Create/CreateRefresh/Refresh/RefreshInto） |
 | `ErrEmptyToken` | 提供了空令牌字符串 |
 | `ErrAlgorithmMismatch` | 令牌算法与配置方法不匹配 |
 | `ErrCritHeaderUnsupported` | 令牌头部携带 `crit` 参数——一律拒绝；本库不实现任何 critical 扩展（RFC 7515 §4.1.11） |
@@ -596,15 +616,18 @@ if err != nil {
 | `ErrTokenExpired` | 令牌已过期 |
 | `ErrTokenNotValidYet` | 令牌 nbf 声明在未来 |
 | `ErrTokenInvalidIssuer` | 令牌颁发者不匹配 |
+| `ErrTokenInvalidSubject` | 令牌主体不匹配配置的主体（`ExpectedSubject`） |
 | `ErrTokenInvalidAudience` | 令牌受众不匹配 |
+| `ErrTokenInvalidIssuedAt` | 设置 `RejectFutureIat` 时令牌 `iat` 超前 `ClockSkew` 以上（默认关闭） |
+| `ErrUnknownKeyID` | 令牌 `kid` 未命中 `VerificationKeys` 中的任何密钥（验证路径下包装在 `ErrInvalidToken` 内） |
 | `ErrTokenMissingID` | 令牌缺少 jti 声明——轮换依赖它；设置 `RequireJTI` 后验证路径也会拒绝无 jti 的令牌（默认开启） |
-| `ErrTokenTypeMismatch` | 刷新操作收到错误类型的令牌 |
-| `ErrRefreshRotationFailed` | 启用旋转但撤销旧刷新令牌失败 |
+| `ErrTokenTypeMismatch` | 刷新操作收到非刷新令牌；或 `RejectRefreshAsAccess`（默认开启）下刷新令牌被投递给 Parse/ParseInto；或 `StrictTokenTypes`（可选）下验证路径收到任何非精确 token_type 值 |
+| `ErrRefreshRotationFailed` | 启用轮换但撤销旧刷新令牌失败 |
 | `ErrBlacklistTTLCapped` | 令牌已加入黑名单，但其剩余有效期超过条目 TTL 上限（30 天）或没有 exp；条目已写入，条目过期后该令牌将重新变为可接受 |
 | `ErrExpirationRequired` | 设置 `RequireExpiration` 但令牌缺少 exp（默认开启） |
 | `ErrTypHeaderMismatch` | 设置 `RejectTypMismatch` 时，令牌 typ 头存在但不是 `JWT`（非字符串与空字符串 typ 视为存在；缺少 typ 头的令牌仍被接受）（默认开启） |
 | `ErrInvalidClaims` | 声明验证失败 |
-| `ErrRateLimitExceeded` | 超过速率限制（仅 Create/CreateRefresh/Refresh——Parse 不会返回该错误） |
+| `ErrRateLimitExceeded` | 超过速率限制（仅 Create/CreateRefresh/Refresh/RefreshInto——验证路径不会返回该错误） |
 | `ErrBlacklistNotConfigured` | 黑名单未配置 |
 | `ErrProcessorClosed` | 处理器已关闭 |
 | `ErrProcessorNotInitialized` | Processor 为零值构造而未经 `New` 初始化 |
@@ -724,6 +747,8 @@ cfg.Blacklist = jwt.BlacklistConfig{
 |------|------|
 | `NumericDate` | JSON 数值日期（Unix 时间戳），用于 JWT 时间声明 |
 | `NewNumericDate(t time.Time) NumericDate` | 从 time.Time 创建 NumericDate |
+
+> **NumericDate 互操作说明**：解码只接受整数 Unix 时间戳——小数（`1.5`）、指数（`1e3`）与负数一律拒绝（fail-closed），尽管 RFC 7519 §2 技术上允许它们；使用此类时间戳的签发方所签令牌会被拒绝。编码写入 Unix 秒（亚秒精度被静默截断），仅在超出范围时（早于 1970、超过 9999 年）报错。
 | `StringOrSlice` | 受众声明类型 — 符合 RFC 7519，接受字符串或数组 |
 | `RateLimiter` | 内置令牌桶速率限制器（实现 `RateLimitProvider`） |
 | `NewRateLimiter(maxRate int, window time.Duration) *RateLimiter` | 创建新的速率限制器 |

@@ -6,7 +6,7 @@
 //   - Consumer-side narrow interfaces for dependency injection
 //   - Custom RateLimitProvider injection (Config.RateLimiter)
 //
-// Run with: go run ./examples/extensibility
+// Run with: go run ./examples/07_extensibility
 package main
 
 import (
@@ -335,7 +335,7 @@ func (l *tokenLimiter) Close() {}
 // customRateLimiterExample injects a custom RateLimitProvider via Config.RateLimiter.
 // An injected limiter takes effect without EnableRateLimit. The limit key is the token's Subject,
 // falling back to *jwt.Claims.UserID, then *jwt.Claims.Username,
-// or the RateLimitKeyer interface for custom claims types (see examples/custom-claims).
+// or the RateLimitKeyer interface for custom claims types (see examples/03_custom-claims).
 func customRateLimiterExample(secretKey string) {
 	fmt.Println("Example 5: Custom Rate Limiter")
 	fmt.Println("------------------------------")

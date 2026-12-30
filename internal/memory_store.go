@@ -59,9 +59,11 @@ type memoryStore struct {
 	// globalMu serializes mutations; readers never take it.
 	globalMu sync.Mutex
 	maxSize  int
-	// closed is checked under the relevant lock inside every operation,
-	// so an operation either completes on the open store or reports ErrStoreClosed —
-	// the same either/or the single-mutex layout provided.
+	// closed is monotonic: set once by Close before any teardown. Add/Cleanup check it
+	// under globalMu; Contains checks it with an unlocked load ahead of its empty-store
+	// fast path — the flag is set before entries are cleared, so the verdict matches the
+	// locked check everywhere a caller can observe it (a Contains that slips past the
+	// load simply completes on the store's last open state).
 	closed           atomic.Bool
 	cleanupTicker    *time.Ticker
 	stopCleanup      chan struct{}
@@ -215,13 +217,24 @@ func (m *memoryStore) addEntry(tokenID string, expiresAt time.Time) (dropped []t
 // Contains reports whether tokenID has an unexpired entry.
 // An absent or expired entry reports false; a closed store reports ErrStoreClosed.
 func (m *memoryStore) Contains(tokenID string) (bool, error) {
-	sh := &m.shards[shardIndex(tokenID)]
-	sh.mu.RLock()
-	defer sh.mu.RUnlock()
-
+	// closed is monotonic and every writer sets it before clearing entries, so an
+	// unlocked read reproduces the locked check's verdict (the common reject case, a
+	// closed store, never re-opens).
 	if m.closed.Load() {
 		return false, ErrStoreClosed
 	}
+	// Empty-store fast path: size is maintained exactly (single writer domain under
+	// globalMu, increments precede the corresponding map insert), so zero entries means
+	// no shard can hold tokenID — skip the shard hash, lock, and map probe. A
+	// concurrently inserting writer has already incremented size before its insert is
+	// visible, so the miss verdict stays correct.
+	if m.totalCount() == 0 {
+		return false, nil
+	}
+
+	sh := &m.shards[shardIndex(tokenID)]
+	sh.mu.RLock()
+	defer sh.mu.RUnlock()
 
 	expiresAt, exists := sh.tokens[tokenID]
 	if !exists {

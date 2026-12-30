@@ -453,3 +453,61 @@ func TestPrepareSigningReservesSignatureSpace(t *testing.T) {
 		t.Fatal("token slice must be non-empty")
 	}
 }
+
+// oversizeAppender is a JSONAppender whose encoding exceeds maxClaimsJSONLen by one byte —
+// drives the JSONAppender branch of beginSigning into claimsTooLargeError.
+type oversizeAppender struct{}
+
+func (oversizeAppender) AppendJSON(dst []byte) ([]byte, error) {
+	return append(dst, make([]byte, maxClaimsJSONLen+1-len(dst))...), nil
+}
+
+// oversizeMarshaler is a plain (non-JSONAppender) claims value whose JSON encoding exceeds
+// the cap — drives the json.Encoder branch into claimsTooLargeError. The payload must be
+// VALID JSON (the encoder rejects malformed marshal output before the size check):
+// a quoted string of maxClaimsJSONLen chars encodes to maxClaimsJSONLen+2 bytes.
+type oversizeMarshaler struct{}
+
+func (oversizeMarshaler) MarshalJSON() ([]byte, error) {
+	return []byte(`"` + strings.Repeat("a", maxClaimsJSONLen) + `"`), nil
+}
+
+// TestSignTokenClaimsTooLarge pins the signing-side size cap reached directly through the
+// internal entry points: the processor-level Create gate normally rejects oversized claims
+// first (validated earlier in the pipeline), so these branches are the defense-in-depth
+// second line and are otherwise unreachable through the public API. Both the JSONAppender
+// and json.Encoder claim paths must fail closed with ErrClaimsTooLarge, and a boundary-size
+// payload must still sign.
+func TestSignTokenClaimsTooLarge(t *testing.T) {
+	key := make([]byte, 32)
+	for i := range key {
+		key[i] = byte(i*7 + 1)
+	}
+
+	if _, err := SignToken("HS256", oversizeAppender{}, hmacHS256, key); !errors.Is(err, ErrClaimsTooLarge) {
+		t.Fatalf("oversize JSONAppender err = %v, want ErrClaimsTooLarge", err)
+	}
+	if _, err := SignToken("HS256", oversizeMarshaler{}, hmacHS256, key); !errors.Is(err, ErrClaimsTooLarge) {
+		t.Fatalf("oversize Marshaler err = %v, want ErrClaimsTooLarge", err)
+	}
+	if _, err := SignTokenHMAC("HS256", oversizeAppender{}, hmacHS256, key); !errors.Is(err, ErrClaimsTooLarge) {
+		t.Fatalf("oversize JSONAppender (HMAC entry) err = %v, want ErrClaimsTooLarge", err)
+	}
+
+	// Boundary payload (exactly the cap) still signs.
+	boundary := boundarySizeAppender{}
+	token, err := SignToken("HS256", boundary, hmacHS256, key)
+	if err != nil {
+		t.Fatalf("boundary-size claims must sign: %v", err)
+	}
+	if token == "" {
+		t.Fatal("empty token for boundary-size claims")
+	}
+}
+
+// boundarySizeAppender emits exactly maxClaimsJSONLen bytes.
+type boundarySizeAppender struct{}
+
+func (boundarySizeAppender) AppendJSON(dst []byte) ([]byte, error) {
+	return append(dst, make([]byte, maxClaimsJSONLen-len(dst))...), nil
+}

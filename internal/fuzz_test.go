@@ -47,6 +47,81 @@ func FuzzDecodeSegment(f *testing.F) {
 	})
 }
 
+// FuzzScanJSONStringAt pins the SWAR prologue in ScanJSONStringAt to a pure byte-loop
+// reference: both must agree on every return value for every input, so the prologue's
+// dirty-window over-reporting (a clean/cheap classification shortcut) can never change a
+// verdict on the claims or header decode paths.
+func FuzzScanJSONStringAt(f *testing.F) {
+	for _, s := range []string{
+		`"user123"`, `""`, `"a\"b"`, `"a\u0041b"`, `"tab\there"`,
+		`"control` + "\x01" + `"`, `"high` + "\xc3\xa9" + `"`, `"dangling\`, `unterminated`,
+		`"quote` + "\x22" + `inside"`, `"back` + "\x5c" + `slash"`, `"\u00"`, `"\uZZZZ"`,
+		`"` + "abcdefgh" + `"rest`, `"` + "ijklmnop" + "\x00" + `"`,
+	} {
+		f.Add([]byte(s), 0)
+	}
+	f.Fuzz(func(t *testing.T, data []byte, at int) {
+		if len(data) == 0 {
+			return
+		}
+		i := at % len(data)
+		if i < 0 {
+			i += len(data)
+		}
+		gotStart, gotEnd, gotHasEsc, gotPlain, gotOK := ScanJSONStringAt(data, i)
+
+		wantStart, wantEnd, wantHasEsc, wantPlain, wantOK := scanJSONStringAtRef(data, i)
+		if gotStart != wantStart || gotEnd != wantEnd || gotHasEsc != wantHasEsc ||
+			gotPlain != wantPlain || gotOK != wantOK {
+			t.Fatalf("ScanJSONStringAt(%q, %d) = (%d,%d,%v,%v,%v), reference = (%d,%d,%v,%v,%v)",
+				data, i, gotStart, gotEnd, gotHasEsc, gotPlain, gotOK,
+				wantStart, wantEnd, wantHasEsc, wantPlain, wantOK)
+		}
+	})
+}
+
+// scanJSONStringAtRef is the pre-SWAR byte-loop implementation of ScanJSONStringAt,
+// kept verbatim as the differential reference for the prologue.
+func scanJSONStringAtRef(data []byte, i int) (start, end int, hasEscape, plain, ok bool) {
+	i++ // opening quote
+	start = i
+	plain = true
+	for i < len(data) {
+		switch c := data[i]; {
+		case c == '"':
+			return start, i, hasEscape, plain && !hasEscape, true
+		case c == '\\':
+			hasEscape = true
+			i++
+			if i >= len(data) {
+				return 0, 0, false, false, false // dangling backslash
+			}
+			switch data[i] {
+			case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
+				i++
+			case 'u':
+				i++
+				for range 4 {
+					if i >= len(data) || !isJSONHex(data[i]) {
+						return 0, 0, false, false, false
+					}
+					i++
+				}
+			default:
+				return 0, 0, false, false, false // invalid escape
+			}
+		case c < 0x20:
+			return 0, 0, false, false, false // raw control byte
+		case c >= 0x80:
+			plain = false
+			i++
+		default:
+			i++
+		}
+	}
+	return 0, 0, false, false, false // unterminated string
+}
+
 // FuzzScanTopLevelAlg verifies the structure-aware header walker never panics and —
 // the differential invariant behind the fast path's fastSafe contract —
 // that whenever it verifies a duplicate-free header,
@@ -81,7 +156,13 @@ func FuzzScanTopLevelAlg(f *testing.F) {
 		f.Add(s)
 	}
 	f.Fuzz(func(t *testing.T, data string) {
-		alg, typ, typFound, critFound, dup, ok := scanTopLevelAlg([]byte(data)) // must not panic
+		alg, typ, typFound, critFound, kidFound, dup, maxDepth, ok := scanTopLevelAlg([]byte(data)) // must not panic
+		// A verified walk must never report depth beyond its own verification bound —
+		// the depth-rejection policy (ErrHeaderTooDeep) keys off maxDepth, so an ok=true
+		// header above maxHeaderWalkDepth would be unreachable from the parse paths.
+		if ok && maxDepth > maxHeaderWalkDepth {
+			t.Fatalf("scanTopLevelAlg(%q) verified with maxDepth %d > %d", data, maxDepth, maxHeaderWalkDepth)
+		}
 		if !ok || dup {
 			return
 		}
@@ -126,6 +207,14 @@ func FuzzScanTopLevelAlg(f *testing.F) {
 		_, critInMap := m["crit"]
 		if critFound != critInMap {
 			t.Fatalf("scanTopLevelAlg(%q) critFound = %v, encoding/json map has crit key = %v", data, critFound, critInMap)
+		}
+		// kid presence is subject to the same fast/slow agreement:
+		// kidPresent routes kid-bearing headers to the slow path (key selection),
+		// so a walk that misses a kid would send the token down the fast path unextracted.
+		// Key existence again, any value.
+		_, kidInMap := m["kid"]
+		if kidFound != kidInMap {
+			t.Fatalf("scanTopLevelAlg(%q) kidFound = %v, encoding/json map has kid key = %v", data, kidFound, kidInMap)
 		}
 	})
 }

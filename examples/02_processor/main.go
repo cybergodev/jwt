@@ -1,7 +1,7 @@
 // Package main demonstrates the Processor pattern:
 // full control over JWT configuration via the Config struct.
 //
-// Run with: go run ./examples/processor
+// Run with: go run ./examples/02_processor
 package main
 
 import (

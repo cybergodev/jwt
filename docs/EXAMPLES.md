@@ -965,12 +965,12 @@ func (c *WSClient) handle() {
 
 ## Complete Web Server Example
 
-See [examples/web-server](../examples/web-server) for a complete working example (a standalone `main` package). Run it with:
+See [examples/08_web-server](../examples/08_web-server) for a complete working example (a standalone `main` package). Run it with:
 
 ```bash
-go run ./examples/web-server
+go run ./examples/08_web-server
 ```
 
-The full example inventory — quickstart, processor, custom-claims, asymmetric, advanced, security, extensibility, web-server — lives in the [examples/](../examples) directory, one self-contained `main` package per folder (`go run ./examples/<name>`).
+The full example inventory — numbered from simplest to most involved: `01_quickstart`, `02_processor`, `03_custom-claims`, `04_asymmetric`, `05_security`, `06_advanced`, `07_extensibility`, `08_web-server` — lives in the [examples/](../examples) directory, one self-contained `main` package per folder (`go run ./examples/<name>`).
 
 ---

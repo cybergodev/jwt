@@ -13,15 +13,18 @@ import (
 
 const (
 	// maxDecodedSize caps the decoded size of a single JWT segment (header or payload).
-	// It is a DoS guard,
-	// and MUST be large enough to hold the largest payload the package's own validation allows;
-	// see jwt.maxArraySize / jwt.maxStringLength / jwt.maxExtraSize,
-	// otherwise tokens that pass Create would be unparseable by Validate.
-	// 64 KiB covers realistic claim sets (e.g. 100 permissions of 256 bytes) with headroom.
-	maxDecodedSize = 65536
-	// maxSegmentLength is the base64url-encoded counterpart of maxDecodedSize (EncodedLen(65536) == 87382),
-	// plus a small margin.
-	maxSegmentLength = 87384
+	// It is a DoS guard, and MUST be large enough to hold the largest claims payload the
+	// package's own creation limits can produce (jwt.maxArraySize / jwt.maxStringLength /
+	// jwt.maxExtraSize): 100 permissions + 100 scopes + 100 audience entries + 50 extra
+	// key/value pairs of 256-byte strings is ~105 KB decoded, so the former 64 KiB bound
+	// rejected tokens the library itself minted (Create succeeded, Parse failed
+	// "token too large"). 128 KiB covers that worst case with headroom; escape-expanded
+	// payloads (runs of \t or invalid UTF-8 grow up to 3x in JSON) are stopped at Create
+	// by the signing-side cap instead (maxClaimsJSONLen, core.go).
+	maxDecodedSize = 131072
+	// maxSegmentLength is the base64url-encoded counterpart of maxDecodedSize
+	// (EncodedLen(131072) == 174764), plus a small margin.
+	maxSegmentLength = 174768
 )
 
 // decodeBufPool pools byte slices for base64 decoding operations.
@@ -222,15 +225,15 @@ const headerStackBuf = 128
 // Duplicate typ (or crit) keys do not unset fastSafe (the map decode tolerates them last-wins);
 // the typ capture follows the same last-wins rule and crit presence is sticky,
 // so the two paths still agree.
-func DecodeHeaderAlg(headerSegment string) (alg, typ string, typPresent, critPresent, fastSafe bool) {
+func DecodeHeaderAlg(headerSegment string) (alg, typ string, typPresent, critPresent, kidPresent, fastSafe bool) {
 	segLen := len(headerSegment)
 	if segLen == 0 || segLen > maxSegmentLength {
-		return "", "", false, false, false
+		return "", "", false, false, false, false
 	}
 
 	bufLen := base64.RawURLEncoding.DecodedLen(segLen)
 	if bufLen > maxDecodedSize {
-		return "", "", false, false, false
+		return "", "", false, false, false, false
 	}
 
 	var stack [headerStackBuf]byte
@@ -249,39 +252,63 @@ func DecodeHeaderAlg(headerSegment string) (alg, typ string, typPresent, critPre
 
 	n, err := base64.RawURLEncoding.Decode(buf, stringToBytes(headerSegment))
 	if err != nil {
-		return "", "", false, false, false
+		return "", "", false, false, false, false
 	}
 
 	// algBytes/typBytes alias buf;
 	// internAlg/internTyp copy (or return canonical constants) before the buffer is released.
-	algBytes, typBytes, typFound, critFound, dup, ok := scanTopLevelAlg(buf[:n])
+	// maxDepth is unused here: the fast path never materializes the header map, and a
+	// depth-violating header yields fastSafe=false (the walk fails), deferring to the slow
+	// path whose pre-materialization scan enforces the depth policy (see ErrHeaderTooDeep).
+	algBytes, typBytes, typFound, critFound, kidFound, dup, _, ok := scanTopLevelAlg(buf[:n])
 	if !ok {
 		// Structure unverifiable: the slow path owns the authoritative interpretation.
-		return "", "", false, false, false
+		return "", "", false, false, false, false
 	}
-	return internAlg(algBytes), internTyp(typBytes), typFound, critFound, !dup
+	return internAlg(algBytes), internTyp(typBytes), typFound, critFound, kidFound, !dup
 }
 
-// headerDuplicateAlg base64url-decodes a header segment (with DecodeSegment's size guards),
-// and reports whether its top-level "alg" key appears more than once.
-// decodeErr is the segment decode failure, if any —
-// callers that separately decode the header surface that error themselves and can simply skip the check when it is non-nil.
-// ok=false means the JSON structure could not be fully verified;
-// callers must then skip the duplicate policy and let encoding/json's map decode own the interpretation.
-func headerDuplicateAlg(segment string) (dup bool, ok bool, decodeErr error) {
+// scanHeaderStructure base64url-decodes a header segment (with DecodeSegment's size guards)
+// and runs the strict structural walk, reporting its policy-relevant observations:
+//   - critFound: whether a top-level "crit" member existed (sticky presence across the walk's
+//     progress; the same key membership the map decode would produce wherever that decode succeeds)
+//   - dup: whether the top-level "alg" key appears more than once (true only on a verified walk)
+//   - maxDepth: the deepest nesting level observed — valid even when ok=false, which is what
+//     lets the caller reject over-deep headers before the map decode (see ErrHeaderTooDeep)
+//   - ok: false when the JSON structure could not be fully verified
+//   - decodeErr: the segment decode failure, if any — callers skip the policy then and let
+//     DecodeSegment surface the error itself
+//
+// Consumed as the PRE-MATERIALIZATION policy scan by decodeHeaderAndClaims and ParseUnverified:
+// crit-, dup-, and depth-violating headers are rejected BEFORE the header map decode, so no
+// rejected header can amplify its bytes into map allocations pre-verification (formerly the
+// dup scan ran only after that decode, and the walk's depth gap to encoding/json's 10000-level
+// limit was deferred to it entirely — see ErrHeaderTooDeep).
+func scanHeaderStructure(segment string) (critFound, dup bool, maxDepth int, ok bool, decodeErr error) {
 	bufPtr, data, err := decodeSegmentToBuf(segment)
 	if err != nil {
-		return false, false, err
+		return false, false, 0, false, err
 	}
 	defer putDecodeBuf(bufPtr)
-	_, _, _, _, dup, ok = scanTopLevelAlg(data)
-	return dup, ok, nil
+	// Positional note: scanTopLevelAlg returns (alg, typ, typFound, critFound, kidFound, dup, maxDepth, ok) —
+	// typFound and kidFound are discarded here, NOT mapped onto critFound (a misalignment would
+	// make every typ-bearing header report crit, i.e. every token this library issues).
+	_, _, _, critFound, _, dup, maxDepth, ok = scanTopLevelAlg(data)
+	return critFound, dup, maxDepth, ok, nil
 }
 
-// maxHeaderWalkDepth bounds scanTopLevelAlg's nesting recursion. JWT headers are flat;
-// anything deeper cannot be verified by this walk and yields ok=false (the caller then defers to the slow path),
-// so the bound only needs to be comfortably above legitimate depth.
-const maxHeaderWalkDepth = 100
+// maxHeaderWalkDepth bounds scanTopLevelAlg's nesting recursion. Its value makes the walk's
+// verified-depth verdict agree exactly with encoding/json's map-decode acceptance: json allows
+// 10000 container LEVELS for the whole document, and the document object is json's first level,
+// so a header whose member values nest D levels is json-decodable iff D <= 9999 — the walk
+// measures exactly that value depth (top-level values at depth 0), hence the 9999 cap. Headers
+// the walk verifies take the fast path, which never decodes the header into a map, closing the
+// former amplification window (headers the walk could not verify were deferred to the slow
+// path's map decode, which materialized them pre-verification). Deeper input fails the walk and
+// is rejected outright by the callers' pre-materialization policy (ErrHeaderTooDeep) instead of
+// reaching encoding/json, whose own depth error would only fire after allocating the nested
+// maps — the rejection outcome is unchanged, only earlier and allocation-free.
+const maxHeaderWalkDepth = 9999
 
 // headerKeyKind classifies a top-level header key the fast walk dispatches on.
 type headerKeyKind uint8
@@ -291,6 +318,7 @@ const (
 	keyAlg
 	keyTyp
 	keyCrit
+	keyKID
 )
 
 // scanTopLevelAlg walks a decoded JSON header object strictly and reports:
@@ -306,45 +334,54 @@ const (
 //     any value (the parser rejects every crit-bearing header — see ErrCritHeaderUnsupported),
 //     so only presence matters;
 //     sticky presence keeps the fast path agreeing with the slow path's map-key check.
+//     Sticky means observed-so-far when the walk fails: crit members after the failure
+//     point are not seen (the depth-rejection policy in decodeHeaderAndClaims documents
+//     the resulting precedence).
 //   - dup: true when the top-level "alg" key appears more than once.
+//   - kidFound: whether a top-level "kid" member existed at all, any value —
+//     sticky presence like critFound. The caller uses it to route kid-bearing headers
+//     to the slow path, whose map decode extracts the value for key selection.
+//   - maxDepth: the deepest nesting level the walk entered — valid even when ok=false
+//     (see skipHeaderValue), which is what lets the caller reject over-deep headers
+//     before the slow path's map decode (see ErrHeaderTooDeep).
 //   - ok: false when the structure could not be verified end-to-end;
-//     callers must then treat everything as unknown.
+//     callers must then treat everything except maxDepth as unknown.
 //
 // The walk is structure-aware: values (strings with escapes, numbers, literals,
 // nested containers) are skipped as units, so an "alg", "typ",
 // or "crit" key inside a value or nested object never counts,
 // and keys are unescaped before comparison (encoding/json unescapes keys,
 // so "\u0061lg" names the same member as "alg").
-func scanTopLevelAlg(data []byte) (alg, typ []byte, typFound, critFound bool, dup bool, ok bool) {
+func scanTopLevelAlg(data []byte) (alg, typ []byte, typFound, critFound, kidFound bool, dup bool, maxDepth int, ok bool) {
 	i := SkipJSONSpace(data, 0)
 	if i >= len(data) || data[i] != '{' {
-		return nil, nil, false, false, false, false
+		return nil, nil, false, false, false, false, 0, false
 	}
 	i = SkipJSONSpace(data, i+1)
 	if i < len(data) && data[i] == '}' {
 		// Trailing content after the object is rejected by encoding/json's segment decode —
 		// stay consistent by not verifying such input.
 		if SkipJSONSpace(data, i+1) != len(data) {
-			return nil, nil, false, false, false, false
+			return nil, nil, false, false, false, false, 0, false
 		}
-		return nil, nil, false, false, false, true
+		return nil, nil, false, false, false, false, 0, true
 	}
 	count := 0
 	for {
 		if i >= len(data) || data[i] != '"' {
-			return nil, nil, false, false, false, false
+			return nil, nil, false, critFound, kidFound, false, maxDepth, false
 		}
 		next, kind, keyOK := jsonKeyKind(data, i)
 		if !keyOK {
-			return nil, nil, false, false, false, false
+			return nil, nil, false, critFound, kidFound, false, maxDepth, false
 		}
 		i = SkipJSONSpace(data, next)
 		if i >= len(data) || data[i] != ':' {
-			return nil, nil, false, false, false, false
+			return nil, nil, false, critFound, kidFound, false, maxDepth, false
 		}
 		i = SkipJSONSpace(data, i+1)
 		if i >= len(data) {
-			return nil, nil, false, false, false, false
+			return nil, nil, false, critFound, kidFound, false, maxDepth, false
 		}
 		if kind == keyAlg {
 			count++
@@ -352,11 +389,11 @@ func scanTopLevelAlg(data []byte) (alg, typ []byte, typFound, critFound bool, du
 				// critFound travels with the dup verdict:
 				// presence is sticky across everything seen before the duplicate,
 				// so the parser rejects a crit-bearing header before it even consults fastSafe.
-				return nil, nil, false, critFound, true, true
+				return nil, nil, false, critFound, kidFound, true, maxDepth, true
 			}
 			v, _, vOK := stringValueAt(data, i)
 			if !vOK {
-				return nil, nil, false, false, false, false
+				return nil, nil, false, critFound, kidFound, false, maxDepth, false
 			}
 			alg = v
 			// Non-string values leave alg nil;
@@ -370,7 +407,7 @@ func scanTopLevelAlg(data []byte) (alg, typ []byte, typFound, critFound bool, du
 			typFound = true
 			v, _, vOK := stringValueAt(data, i)
 			if !vOK {
-				return nil, nil, false, false, false, false
+				return nil, nil, false, critFound, kidFound, false, maxDepth, false
 			}
 			typ = v
 		}
@@ -379,24 +416,32 @@ func scanTopLevelAlg(data []byte) (alg, typ []byte, typFound, critFound bool, du
 			// sticky across occurrences so the two paths agree.
 			critFound = true
 		}
-		end, valOK := skipHeaderValue(data, i, 0)
+		if kind == keyKID {
+			// Presence only (any value): the value is extracted from the slow path's map
+			// decode, where the authoritative string assertion happens.
+			kidFound = true
+		}
+		end, subMax, valOK := skipHeaderValue(data, i, 0)
 		if !valOK {
-			return nil, nil, false, false, false, false
+			return nil, nil, false, critFound, kidFound, false, max(maxDepth, subMax), false
+		}
+		if subMax > maxDepth {
+			maxDepth = subMax
 		}
 		i = SkipJSONSpace(data, end)
 		if i >= len(data) {
-			return nil, nil, false, false, false, false
+			return nil, nil, false, critFound, kidFound, false, maxDepth, false
 		}
 		switch data[i] {
 		case ',':
 			i = SkipJSONSpace(data, i+1)
 		case '}':
 			if SkipJSONSpace(data, i+1) != len(data) {
-				return nil, nil, false, false, false, false
+				return nil, nil, false, critFound, kidFound, false, maxDepth, false
 			}
-			return alg, typ, typFound, critFound, false, true
+			return alg, typ, typFound, critFound, kidFound, false, maxDepth, true
 		default:
-			return nil, nil, false, false, false, false
+			return nil, nil, false, critFound, kidFound, false, maxDepth, false
 		}
 	}
 }
@@ -451,6 +496,8 @@ func jsonKeyKind(data []byte, i int) (next int, kind headerKeyKind, ok bool) {
 			return end + 1, keyTyp, true
 		case "crit":
 			return end + 1, keyCrit, true
+		case "kid":
+			return end + 1, keyKID, true
 		}
 		return end + 1, keyOther, true
 	}
@@ -465,6 +512,8 @@ func jsonKeyKind(data []byte, i int) (next int, kind headerKeyKind, ok bool) {
 		return end + 1, keyTyp, true
 	case "crit":
 		return end + 1, keyCrit, true
+	case "kid":
+		return end + 1, keyKID, true
 	}
 	return end + 1, keyOther, true
 }
@@ -546,99 +595,115 @@ func hexVal(c byte) rune {
 // skipHeaderValue advances past the JSON value at i,
 // validating structure strictly (strings with escapes, numbers per the RFC 8259 grammar, literals,
 // nested containers). ok=false on any input it cannot fully verify.
+// maxDepth reports the deepest nesting level the walk entered, valid regardless of ok:
+// it lets the caller reject headers deeper than maxHeaderWalkDepth BEFORE the slow path's
+// encoding/json map decode, closing the gap between this walk's verification depth and
+// encoding/json's 10000-level limit — a header the walk abandons for depth would otherwise
+// be materialized there pre-verification (see ErrHeaderTooDeep).
 // skipHeaderValue only needs to advance past a value,
 // so strings are validated via jsonStringBounds (bounds only,
 // zero allocation) rather than UnescapedJSONString (which materializes the unescaped value) —
 // the header walk stays allocation-free for escape-free headers, the common case.
-func skipHeaderValue(data []byte, i, depth int) (int, bool) {
+func skipHeaderValue(data []byte, i, depth int) (end, maxDepth int, ok bool) {
 	if depth > maxHeaderWalkDepth {
-		return 0, false
+		return 0, depth, false
 	}
 	switch c := data[i]; {
 	case c == '"':
 		_, end, _, ok := jsonStringBounds(data, i)
-		return end + 1, ok
+		return end + 1, depth, ok
 	case c == '{':
+		maxDepth = depth
 		i = SkipJSONSpace(data, i+1)
 		if i >= len(data) {
-			return 0, false
+			return 0, depth, false
 		}
 		if data[i] == '}' {
-			return i + 1, true
+			return i + 1, depth, true
 		}
 		for {
 			if i >= len(data) || data[i] != '"' {
-				return 0, false
+				return 0, maxDepth, false
 			}
 			_, nextEnd, _, ok := jsonStringBounds(data, i)
 			if !ok {
-				return 0, false
+				return 0, maxDepth, false
 			}
 			i = SkipJSONSpace(data, nextEnd+1)
 			if i >= len(data) || data[i] != ':' {
-				return 0, false
+				return 0, maxDepth, false
 			}
 			i = SkipJSONSpace(data, i+1)
 			if i >= len(data) {
-				return 0, false
+				return 0, maxDepth, false
 			}
-			i, ok = skipHeaderValue(data, i, depth+1)
-			if !ok {
-				return 0, false
+			sub, subMax, subOK := skipHeaderValue(data, i, depth+1)
+			if !subOK {
+				return 0, max(maxDepth, subMax), false
 			}
-			i = SkipJSONSpace(data, i)
+			if subMax > maxDepth {
+				maxDepth = subMax
+			}
+			i = SkipJSONSpace(data, sub)
 			if i >= len(data) {
-				return 0, false
+				return 0, maxDepth, false
 			}
 			switch data[i] {
 			case ',':
 				i = SkipJSONSpace(data, i+1)
 			case '}':
-				return i + 1, true
+				return i + 1, maxDepth, true
 			default:
-				return 0, false
+				return 0, maxDepth, false
 			}
 		}
 	case c == '[':
+		maxDepth = depth
 		i = SkipJSONSpace(data, i+1)
 		if i >= len(data) {
-			return 0, false
+			return 0, depth, false
 		}
 		if data[i] == ']' {
-			return i + 1, true
+			return i + 1, depth, true
 		}
 		for {
-			var ok bool
-			i, ok = skipHeaderValue(data, i, depth+1)
-			if !ok {
-				return 0, false
+			sub, subMax, subOK := skipHeaderValue(data, i, depth+1)
+			if !subOK {
+				return 0, max(maxDepth, subMax), false
 			}
-			i = SkipJSONSpace(data, i)
+			if subMax > maxDepth {
+				maxDepth = subMax
+			}
+			i = SkipJSONSpace(data, sub)
 			if i >= len(data) {
-				return 0, false
+				return 0, maxDepth, false
 			}
 			switch data[i] {
 			case ',':
 				i = SkipJSONSpace(data, i+1)
 				if i >= len(data) {
-					return 0, false
+					return 0, maxDepth, false
 				}
 			case ']':
-				return i + 1, true
+				return i + 1, maxDepth, true
 			default:
-				return 0, false
+				return 0, maxDepth, false
 			}
 		}
 	case c == 't':
-		return ScanJSONLiteral(data, i, "true")
+		end, ok := ScanJSONLiteral(data, i, "true")
+		return end, depth, ok
 	case c == 'f':
-		return ScanJSONLiteral(data, i, "false")
+		end, ok := ScanJSONLiteral(data, i, "false")
+		return end, depth, ok
 	case c == 'n':
-		return ScanJSONLiteral(data, i, "null")
+		end, ok := ScanJSONLiteral(data, i, "null")
+		return end, depth, ok
 	case c == '-' || (c >= '0' && c <= '9'):
-		return skipHeaderNumber(data, i)
+		end, ok := skipHeaderNumber(data, i)
+		return end, depth, ok
 	}
-	return 0, false
+	return 0, depth, false
 }
 
 // skipHeaderNumber advances past the JSON number at i with the shared RFC 8259 grammar walk,
@@ -691,6 +756,8 @@ func internAlg(b []byte) string {
 			return "ES384"
 		case "ES512":
 			return "ES512"
+		case "EdDSA":
+			return "EdDSA"
 		}
 	}
 	return string(b)

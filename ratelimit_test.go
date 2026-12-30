@@ -3,6 +3,7 @@ package jwt
 import (
 	"errors"
 	"fmt"
+	"math"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -262,6 +263,35 @@ func TestAllowNRefillOverflow(t *testing.T) {
 	// and the int64 form of the computation wrapped negative and moved lastRefill backwards (observed as a past timestamp).
 	if got := rawBucket(rl, key).lastRefill; !got.Equal(now) {
 		t.Fatalf("lastRefill = %s, want %s (residual time corrupted)", got, now)
+	}
+}
+
+// TestAllowNRefillGrantAdditionOverflow guards the second half of the refill arithmetic:
+// the grant ADDITION itself. With maxRate=MaxInt64 and window=3ns, elapsed=2ns keeps the
+// Mul64 product below 2^64 (no full-refill escape) while tokensToAdd ≈ MaxInt64*2/3 makes
+// b.tokens+tokensToAdd wrap negative; a wrapped level cannot exceed maxRate, so the old
+// post-add clamp never fired and the bucket stayed denied until the next full refill.
+// Like TestAllowNRefillOverflow, constructed directly: this is the "direct NewRateLimiter
+// user" case the Config bounds (maxRateLimitRate) do not cover.
+func TestAllowNRefillGrantAdditionOverflow(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	rl := NewRateLimiter(math.MaxInt64, 3*time.Nanosecond)
+	rl.nowFunc = func() time.Time { return now }
+	defer rl.Close()
+
+	const key = "grant-overflow-user"
+	if !rl.AllowN(key, 1) {
+		t.Fatal("initial allow should create a full bucket")
+	}
+
+	// Advance 2ns: elapsed < window=3ns and maxRate*elapsed < 2^64,
+	// so the partial-refill branch runs with tokensToAdd ≈ MaxInt64*2/3.
+	now = now.Add(2 * time.Nanosecond)
+	if !rl.AllowN(key, 1) {
+		t.Fatal("refill must keep the bucket usable; wrapped-negative tokens denied it instead")
+	}
+	if got := rawBucket(rl, key).tokens; got < 0 {
+		t.Fatalf("bucket tokens = %d, must never go negative", got)
 	}
 }
 

@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strconv"
 	"sync"
 	"time"
 
@@ -38,23 +37,12 @@ func NewNumericDate(t time.Time) NumericDate {
 // breaking interoperability. The library itself always marshals claims through pointers,
 // so its own output is unchanged.
 func (date NumericDate) MarshalJSON() ([]byte, error) {
-	if date.IsZero() {
-		// Fresh allocation per call:
-		// a shared slice would let one caller's mutation corrupt every future "null" emitted package-wide.
-		// AppendJSON emits the literal directly, so this path is off the library's hot paths.
-		return []byte("null"), nil
-	}
-
-	unix := date.Unix()
-	if unix < 0 || unix > maxValidTimestamp {
-		return nil, fmt.Errorf("numeric date out of representable range: %d", unix)
-	}
-
-	// Format into a 20-byte buffer (max int64 is 19 digits). AppendInt returns a slice over buf;
-	// buf escapes to the heap as the return value,
-	// but this still avoids the extra string→[]byte copy that strconv.FormatInt would require.
-	var buf [20]byte
-	return strconv.AppendInt(buf[:0], unix, 10), nil
+	// Single source of truth with appendNumericDate (claims_json.go):
+	// same range check, same encoding, same error text.
+	// appendNumericDate(nil, ...) builds fresh output per call,
+	// so no shared "null" slice can be mutated by one caller and corrupt later ones.
+	// AppendJSON emits the literal directly, so this path is off the library's hot paths.
+	return appendNumericDate(nil, date)
 }
 
 // maxInt64Div10 and maxInt64Mod10 together form the standard int64 overflow guard for base-10 parsing.
@@ -105,7 +93,11 @@ func parseDecimalInt64(b []byte) (int64, bool) {
 // so RequireExpiration still fails closed on a missing exp.
 // On the claims decode paths a rejection routes the field back to encoding/json,
 // whose error and decoded value are authoritative.
+// A nil receiver reports an error (encoding/json itself never invokes Unmarshaler on a nil pointer).
 func (date *NumericDate) UnmarshalJSON(b []byte) error {
+	if date == nil {
+		return errors.New("numeric date: unmarshal into nil receiver")
+	}
 	if len(b) == 0 {
 		date.Time = time.Time{}
 		return nil
@@ -186,6 +178,11 @@ const (
 	SigningMethodES384 SigningMethod = "ES384"
 	// SigningMethodES512 is ECDSA with SHA-512 over the P-521 curve (asymmetric).
 	SigningMethodES512 SigningMethod = "ES512"
+
+	// SigningMethodEdDSA is EdDSA (Ed25519, RFC 8032 pure signing) — asymmetric.
+	// Signing requires *ed25519.PrivateKey; verification accepts *ed25519.PublicKey (or the private key).
+	// Ed25519 signs deterministically (no randomness) with a fixed 64-byte signature.
+	SigningMethodEdDSA SigningMethod = "EdDSA"
 )
 
 // Token type constants used in the RegisteredClaims TokenType field.
@@ -207,12 +204,13 @@ func (m SigningMethod) isHMAC() bool {
 	return false
 }
 
-// isAsymmetric returns true if the signing method uses asymmetric algorithms (RSA/ECDSA).
+// isAsymmetric returns true if the signing method uses asymmetric algorithms (RSA/ECDSA/Ed25519).
 func (m SigningMethod) isAsymmetric() bool {
 	switch m {
 	case SigningMethodRS256, SigningMethodRS384, SigningMethodRS512,
 		SigningMethodPS256, SigningMethodPS384, SigningMethodPS512,
-		SigningMethodES256, SigningMethodES384, SigningMethodES512:
+		SigningMethodES256, SigningMethodES384, SigningMethodES512,
+		SigningMethodEdDSA:
 		return true
 	}
 	return false
@@ -257,7 +255,11 @@ type StringOrSlice []string
 // skipping encoding/json's machinery. Any other input (escapes, non-ASCII,
 // other JSON types) falls back to encoding/json,
 // which owns the authoritative result including error values.
+// A nil receiver reports an error (encoding/json itself never invokes Unmarshaler on a nil pointer).
 func (s *StringOrSlice) UnmarshalJSON(b []byte) error {
+	if s == nil {
+		return errors.New("string or slice: unmarshal into nil receiver")
+	}
 	if len(b) == 0 {
 		*s = nil
 		return nil

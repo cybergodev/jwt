@@ -179,14 +179,20 @@ func (p *Processor) applySigningDefaults(rc *RegisteredClaims, ttl time.Duration
 
 // createTokenWithCustomClaims creates a signed token from custom claims.
 // Caller must validate claims before calling this function.
-func createTokenWithCustomClaims(p *Processor, claims CustomClaims, ttl time.Duration, tokenType string) (string, error) {
+// rateLimitChecked skips the rate-limit gate: the RefreshInto path checks the limit BEFORE
+// the rotation revocation and passes true so the limiter is consumed exactly once
+// (Allow is consuming — a second call would double-charge the subject's bucket);
+// the Create paths pass false and are gated here.
+func createTokenWithCustomClaims(p *Processor, claims CustomClaims, ttl time.Duration, tokenType string, rateLimitChecked bool) (string, error) {
 	rc, err := requireRegisteredClaims(claims)
 	if err != nil {
 		return "", err
 	}
 
-	if err := p.checkRateLimit(rateLimitKeyFor(claims, rc)); err != nil {
-		return "", err
+	if !rateLimitChecked {
+		if err := p.checkRateLimit(rateLimitKeyFor(claims, rc)); err != nil {
+			return "", err
+		}
 	}
 
 	// For *Claims, use pool copy to avoid mutating caller's struct. Shallow struct copy is safe:
@@ -245,7 +251,12 @@ var _ CustomClaims = (*Claims)(nil)
 
 // GetRegisteredClaims returns the embedded RegisteredClaims.
 // This implements the CustomClaims interface.
+// A nil receiver returns nil — which requireRegisteredClaims converts to ErrInvalidClaims
+// at every internal consumption site — instead of panicking.
 func (c *Claims) GetRegisteredClaims() *RegisteredClaims {
+	if c == nil {
+		return nil
+	}
 	return &c.RegisteredClaims
 }
 
@@ -256,7 +267,11 @@ func (c *Claims) GetRegisteredClaims() *RegisteredClaims {
 // otherwise the Create path produces a redundant "invalid claims: invalid claims" message.
 // Callers that need the sentinel should use errors.Is on the error returned by Create,
 // which wraps this with ErrInvalidClaims.
+// A nil receiver reports an error instead of panicking.
 func (c *Claims) Validate() error {
+	if c == nil {
+		return errors.New("claims must not be nil")
+	}
 	if c.UserID == "" && c.Username == "" {
 		return errors.New("user_id or username is required")
 	}

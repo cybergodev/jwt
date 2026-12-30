@@ -1,6 +1,7 @@
 // Package jwt provides a thread-safe JWT (JSON Web Token) library for Go.
-// It supports HMAC, RSA (PKCS#1 v1.5 and PSS), and ECDSA signing algorithms,
-// with built-in token blacklist, rate limiting, and clock injection for testing.
+// It supports HMAC, RSA (PKCS#1 v1.5 and PSS), ECDSA, and EdDSA (Ed25519)
+// signing algorithms, with built-in token blacklist, rate limiting,
+// and clock injection for testing.
 //
 // The central type is [Processor], created via [New] with a [Config].
 // Use [DefaultConfig] to obtain a configuration with sensible defaults,

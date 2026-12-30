@@ -1,6 +1,6 @@
 package internal
 
-// Core is the internal representation of a parsed JWT: its decoded header, claims, and signature,
+// Core is the internal representation of a parsed JWT: its decoded header and claims,
 // plus cached parse state consumed by the verification fast path. Cores are pooled —
 // obtain one from a Parse* function and return it with ReleaseCore.
 type Core struct {
@@ -8,14 +8,8 @@ type Core struct {
 	Header map[string]any
 	// Claims is the decoded JWT payload, as produced by the parse path that filled the Core.
 	Claims any
-	// Signature is the raw third segment. Diagnostic only (tests/debugging);
-	// no production path reads it.
-	Signature string
 	// Valid reports whether signature verification succeeded for this token.
 	Valid bool
-	// Raw is the original token string. Diagnostic only (tests/debugging);
-	// no production path reads it.
-	Raw string
 	// Alg caches the algorithm so keyFunc can read it without storing the string as an interface in Header,
 	// which causes one heap allocation per parse for the string→any boxing.
 	// Set by both parse paths: the fast path caches it before pooling,
@@ -32,4 +26,12 @@ type Core struct {
 	// RFC 8725 §3.11), so presence must survive the string flattening. Set by both parse paths;
 	// cleared by ReleaseCore like Typ.
 	TypPresent bool
+	// KID caches the header's kid (key ID) parameter for key selection ("" when absent or non-string).
+	// Only the slow path sets it: the parse layer routes every kid-bearing header (and any
+	// structurally unverifiable header) to the slow path's map decode, so fast-path tokens —
+	// canonical self-issued headers and kid-less walk-verified foreign headers — always
+	// arrive with an empty KID. A present-but-non-string kid flattens to "" (treated as
+	// absent for key selection), matching the Typ precedent. Cleared by ReleaseCore so
+	// pooled reuse cannot leak a stale KID.
+	KID string
 }

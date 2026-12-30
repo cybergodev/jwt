@@ -197,3 +197,51 @@ func TestHMACVerifyOversizedSignature(t *testing.T) {
 		t.Error("Expected error for oversized HMAC signature, got nil")
 	}
 }
+
+// TestHMACVerifyPartsMatchesVerify pins verifyParts (the parse pipeline's multi-write
+// path) to the single-string verify: identical verdicts on the accepting case and on every
+// rejection class (tampered header/payload, wrong key, malformed/oversized/short
+// signatures), so the two implementations cannot drift.
+func TestHMACVerifyPartsMatchesVerify(t *testing.T) {
+	hm := mustInternalMethod(t, "HS256").(*hmacSigningMethod)
+	p1, p2 := "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9", "eyJzdWIiOiJ0ZXN0In0"
+	signingString := p1 + "." + p2
+	valid, err := hm.Sign(signingString, testHMACKey)
+	if err != nil {
+		t.Fatalf("Sign failed: %v", err)
+	}
+	wrongKey := []byte("wrong-key-32-bytes-long-000000000000x")
+
+	cases := []struct {
+		name              string
+		p1, p2, signature string
+		key               []byte
+		wantErr           bool
+	}{
+		{"valid", p1, p2, valid, testHMACKey, false},
+		{"tampered header", p1[:10] + "X" + p1[11:], p2, valid, testHMACKey, true},
+		{"tampered payload", p1, p2[:5] + "X" + p2[6:], valid, testHMACKey, true},
+		{"wrong key", p1, p2, valid, wrongKey, true},
+		{"corrupted signature", p1, p2, "A" + valid[1:], testHMACKey, true},
+		{"truncated signature", p1, p2, valid[:len(valid)-1], testHMACKey, true},
+		{"empty signature", p1, p2, "", testHMACKey, true},
+		{"non-alphabet signature", p1, p2, strings.Repeat("+", len(valid)), testHMACKey, true},
+		{"padded signature", p1, p2, valid + "=", testHMACKey, true},
+		{"oversized signature", p1, p2, strings.Repeat("_", 200), testHMACKey, true},
+		{"length%4==1 signature", p1, p2, "AAAAA", testHMACKey, true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ss := tc.p1 + "." + tc.p2
+			errRef := hm.Verify(ss, tc.signature, tc.key)
+			errParts := hm.verifyParts(tc.p1, tc.p2, tc.signature, tc.key)
+			if (errRef != nil) != tc.wantErr || (errParts != nil) != tc.wantErr {
+				t.Fatalf("verify err=%v, verifyParts err=%v, wantErr=%v", errRef, errParts, tc.wantErr)
+			}
+			if (errRef != nil) != (errParts != nil) {
+				t.Fatalf("verdict mismatch: verify err=%v, verifyParts err=%v", errRef, errParts)
+			}
+		})
+	}
+}

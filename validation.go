@@ -89,6 +89,16 @@ func validateBuiltinClaims(claims *Claims) error {
 				return e
 			}
 		case []string:
+			// Same element cap as the []any branch below:
+			// without it a caller-constructed []string extra of any length passes validation
+			// and Create signs an arbitrarily large token that the decode-side 1000-element
+			// cap then refuses to parse back (fail-closed: such claims never round-tripped).
+			if len(v) > maxArraySize {
+				return &ValidationError{
+					Field:   "extra." + key,
+					Message: fmt.Sprintf("exceeds maximum of %d items", maxArraySize),
+				}
+			}
 			for _, item := range v {
 				if e := stringError(item, maxStringLength); e != nil {
 					e.Field = "extra." + key

@@ -51,6 +51,9 @@ type BlacklistConfig struct {
 	// The store must implement the BlacklistStore interface. Ownership note:
 	// Processor.Close closes this store;
 	// do not share one store instance across processors that may outlive each other.
+	// Keep the store free of references back to its owning Processor:
+	// such a reference keeps a dropped-without-Close Processor reachable, so the GC last-resort
+	// reclamation never fires and the store's resources outlive the process's intent (see OnActiveEviction).
 	Store BlacklistStore
 
 	// OnActiveEviction, when non-nil and the built-in in-memory store is used,
@@ -61,6 +64,10 @@ type BlacklistConfig struct {
 	// so the callback may re-enter the store; keep it fast and non-blocking (log/metric/alert).
 	// Do not call methods on the owning Processor from the callback:
 	// a re-entering call blocks behind any concurrently pending Close and deadlocks both.
+	// Do not capture the owning Processor in the callback either:
+	// the Processor's GC last-resort reclamation runs only once it is unreachable, and a callback
+	// that captures it (directly or through anything the store can reach) keeps it alive forever,
+	// leaking its cleanup goroutine when it is dropped without Close.
 	// Ignored when Store is set — custom stores own their eviction policy.
 	OnActiveEviction func(tokenID string, expiresAt time.Time)
 

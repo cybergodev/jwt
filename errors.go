@@ -39,7 +39,10 @@ var (
 	ErrTokenRevoked = errors.New("token revoked")
 	// ErrTokenMissingID indicates that the token does not contain a jti (JWT ID) claim required for blacklist operations.
 	ErrTokenMissingID = errors.New("token missing ID")
-	// ErrTokenTypeMismatch indicates that a refresh operation received a token of the wrong type.
+	// ErrTokenTypeMismatch indicates that a refresh operation received a token of the wrong type,
+	// or — with Config.StrictTokenTypes enabled — that a token_type value is absent or not
+	// the exact one the operation requires ("access" for Parse/ParseInto,
+	// "refresh" for Refresh/RefreshInto).
 	ErrTokenTypeMismatch = errors.New("token type mismatch")
 	// ErrRefreshRotationFailed indicates that Config.RotateRefreshTokens is enabled,
 	// and revoking the supplied refresh token failed before a new token could be minted;
@@ -58,6 +61,16 @@ var (
 	ErrTokenNotValidYet = errors.New("token not valid yet")
 	// ErrTokenInvalidIssuer indicates that the token's iss (issuer) claim does not match the configured issuer.
 	ErrTokenInvalidIssuer = errors.New("token invalid issuer")
+	// ErrTokenInvalidSubject indicates that the token's sub (subject) claim does not match the configured subject
+	// (Config.ExpectedSubject). Reported by every verification path (Parse, ParseInto, Refresh, RefreshInto,
+	// Revoke, IsRevoked), mirroring the issuer/audience rule.
+	ErrTokenInvalidSubject = errors.New("token invalid subject")
+	// ErrTokenInvalidIssuedAt indicates that the token's iat (issued-at) claim is in the future
+	// beyond Config.ClockSkew while Config.RejectFutureIat is enabled (RFC 8725 §3.6 —
+	// an absurd timestamp suggests a misconfigured or hostile issuer).
+	// Reported by the validation paths (Parse, ParseInto, Refresh, RefreshInto);
+	// Revoke/IsRevoked do not check timestamp claims.
+	ErrTokenInvalidIssuedAt = errors.New("token issued-at claim is in the future")
 	// ErrTokenInvalidAudience indicates that the token's aud (audience) claim does not match the configured audience.
 	ErrTokenInvalidAudience = errors.New("token invalid audience")
 	// ErrExpirationRequired indicates that the token lacks an exp claim while RequireExpiration is enabled.
@@ -67,6 +80,11 @@ var (
 	// A present-but-non-string or present-but-empty typ counts as present.
 	// Tokens without a typ header are accepted; see the field's documentation.
 	ErrTypHeaderMismatch = errors.New("token typ header does not match JWT")
+	// ErrUnknownKeyID indicates that the token's kid header parameter names no key in
+	// Config.VerificationKeys (Config.VerificationKey applies only to tokens WITHOUT a kid).
+	// Reachable via errors.Is from Parse, ParseInto, Refresh, RefreshInto, Revoke, and IsRevoked —
+	// wrapped under ErrInvalidToken by the verification paths like ErrAlgorithmMismatch.
+	ErrUnknownKeyID = errors.New("token kid header does not match any configured verification key")
 
 	// ErrInvalidClaims indicates that the claims failed validation (missing required fields,
 	// injection patterns, etc.).
@@ -79,6 +97,13 @@ var (
 	// no fallback decode runs. Reachable via errors.Is from Parse, ParseInto, Refresh,
 	// RefreshInto, and ParseUnverified.
 	ErrClaimsArrayTooLarge = internal.ErrClaimsArrayTooLarge
+	// ErrClaimsTooLarge indicates that the claims payload's JSON encoding exceeds the
+	// signing-side size cap (~128 KiB decoded — the parse-side segment bound), so the token
+	// is not minted: signing such claims would produce a token Parse rejects as oversized.
+	// Reachable via errors.Is from Create, CreateRefresh, Refresh, and RefreshInto.
+	// Escape-heavy strings — runs of \t, or invalid UTF-8 — can expand up to 3x in JSON,
+	// crossing the cap at the documented per-field limits.
+	ErrClaimsTooLarge = internal.ErrClaimsTooLarge
 
 	// ErrRateLimitExceeded indicates that the rate limit for token operations has been exceeded.
 	ErrRateLimitExceeded = errors.New("rate limit exceeded")

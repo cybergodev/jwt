@@ -303,6 +303,27 @@ func TestProcessorConcurrentIsRevokedRevokeValidate(t *testing.T) {
 
 // --- Goroutine lifecycle ---
 
+// quiesceGoroutines forces pending GC-time reclamation to complete before the caller captures its baseline:
+// earlier tests may have dropped Processors whose AddCleanup reclamation is still pending, and under -shuffle
+// this test can precede them — a reclaim firing inside the caller's measurement window exits one of those
+// goroutines and skews the deltas the assertions here are built on (observed: 29 counted vs the expected 32).
+// Each round runs two GC cycles (one frees the object, the next runs its cleanups);
+// the loop stops once the count is stable across two consecutive rounds, or after 10 rounds.
+func quiesceGoroutines() {
+	prev := runtime.NumGoroutine()
+	for range 10 {
+		runtime.GC()
+		runtime.GC()
+		runtime.Gosched()
+		time.Sleep(20 * time.Millisecond)
+		cur := runtime.NumGoroutine()
+		if cur == prev {
+			return
+		}
+		prev = cur
+	}
+}
+
 // TestCloseReleasesBlacklistGoroutines pins the goroutine lifecycle:
 // each Processor's blacklist cleanup goroutine is gone once Close returns (Close waits on the store's WaitGroup,
 // so the release is synchronous).
@@ -311,6 +332,7 @@ func TestCloseReleasesBlacklistGoroutines(t *testing.T) {
 	// a leak of n processors must exceed any plausible harness jitter.
 	const goroutineTolerance = 2
 
+	quiesceGoroutines()
 	before := runtime.NumGoroutine()
 	const n = 32
 	ps := make([]*Processor, 0, n)
@@ -321,8 +343,10 @@ func TestCloseReleasesBlacklistGoroutines(t *testing.T) {
 		}
 		ps = append(ps, p)
 	}
-	if got := runtime.NumGoroutine() - before; got < n {
-		t.Fatalf("expected >=%d cleanup goroutines, got %d", n, got)
+	// The tolerance absorbs residual reclaim jitter if quiesceGoroutines hits its round cap;
+	// a real regression (cleanup goroutines not started) loses all n and still fails by a wide margin.
+	if got := runtime.NumGoroutine() - before; got < n-goroutineTolerance {
+		t.Fatalf("expected >=%d cleanup goroutines, got %d", n-goroutineTolerance, got)
 	}
 
 	for _, p := range ps {
@@ -508,6 +532,42 @@ func TestGCFallbackStoreClosePanicContained(t *testing.T) {
 		time.Sleep(time.Millisecond)
 	}
 	t.Fatal("processor was never reclaimed; GC fallback never ran")
+}
+
+// TestDroppedProcessorWithEvictionCallbackReclaimed pins the complement of the OnActiveEviction
+// capture warning: a callback that captures nothing (the documented contract — count-only here)
+// must not keep a dropped Processor alive, so the GC last-resort reclamation still fires and the
+// store's cleanup goroutine is released.
+func TestDroppedProcessorWithEvictionCallbackReclaimed(t *testing.T) {
+	var callbacks atomic.Int32
+	cfg := DefaultConfig()
+	cfg.SecretKey = testSecretKey
+	cfg.Blacklist = DefaultBlacklistConfig()
+	cfg.Blacklist.CleanupInterval = 5 * time.Millisecond
+	// Built before the Processor exists, so it cannot capture one even accidentally.
+	cfg.Blacklist.OnActiveEviction = func(string, time.Time) { callbacks.Add(1) }
+
+	reclaimed := make(chan struct{})
+	func() {
+		p, err := New(cfg)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		_ = p // dropped without Close — the cleanup hook must still reclaim it
+		runtime.AddCleanup(p, func(ch chan struct{}) { close(ch) }, reclaimed)
+	}()
+
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		select {
+		case <-reclaimed:
+			return
+		default:
+		}
+		runtime.GC()
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatal("processor with a non-capturing eviction callback was never reclaimed; GC fallback defeated")
 }
 
 // cleanupPanicClock panics after a fixed number of calls:

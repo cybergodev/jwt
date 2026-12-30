@@ -272,6 +272,63 @@ are never affected.
 // they can be re-issued.
 ```
 
+### ErrTokenInvalidSubject
+
+**Symptoms:**
+```
+token invalid subject
+```
+
+**Cause:** `Config.ExpectedSubject` is set and the token's `sub` claim is
+missing or not exactly equal to it (case-sensitive), mirroring the issuer
+rule. Applied on every verification path, including `Revoke`/`IsRevoked`.
+
+**Solution:**
+```go
+// Set RegisteredClaims.Subject = cfg.ExpectedSubject on the claims you pass
+// to Create/CreateRefresh (creation never stamps sub), or have the co-issuer
+// stamp the expected value. Leave ExpectedSubject empty to skip the check.
+```
+
+### ErrTokenInvalidIssuedAt
+
+**Symptoms:**
+```
+token issued-at claim is in the future
+```
+
+**Cause:** `Config.RejectFutureIat` is enabled (opt-in, default off) and the
+token's `iat` claim lies more than `ClockSkew` in the future — an absurd
+timestamp per RFC 8725 §3.6 that indicates a misconfigured or hostile issuer.
+`Revoke`/`IsRevoked` are unaffected (they never check timestamp claims).
+
+**Solution:**
+```go
+// Fix the issuer's clock or token minting. Raise ClockSkew only if the
+// future stamp is a known clock-drift artifact. Disable the gate
+// (cfg.RejectFutureIat = false) to restore the lenient default.
+```
+
+### ErrUnknownKeyID
+
+**Symptoms:**
+```
+token kid header does not match any configured verification key
+```
+reachable via `errors.Is` under `ErrInvalidToken` on the verification paths.
+
+**Cause:** `Config.VerificationKeys` is configured and the token's `kid`
+header names no entry in the map. Tokens WITHOUT a `kid` verify against
+`VerificationKey` instead; `VerificationKeys` applies only to asymmetric
+methods and is rejected at `New` for HMAC.
+
+**Solution:**
+```go
+// Add the kid to cfg.VerificationKeys (or rotate it out deliberately).
+// A kid header is only ever an index into this operator-managed map —
+// the key material itself always comes from configuration.
+```
+
 ### ErrTokenTypeMismatch
 
 **Symptoms:**
@@ -291,6 +348,10 @@ token type mismatch: expected refresh token, got access token
   unaffected).
 - Refresh/RefreshInto received an access token (only an exact `"access"`
   token_type is rejected).
+- `StrictTokenTypes` is enabled (opt-in, default off): Parse/ParseInto then
+  accept only the exact `"access"` value and Refresh/RefreshInto only the
+  exact `"refresh"` value — missing or unknown `token_type` values are
+  rejected with this sentinel too.
 
 **Solution:**
 ```go
@@ -304,7 +365,9 @@ if err != nil {
 // The access-path guard is on by default so a long-lived refresh token
 // cannot serve as an access credential for its full (long) TTL; set
 // cfg.RejectRefreshAsAccess = false only for legacy flows that present
-// refresh tokens to access endpoints.
+// refresh tokens to access endpoints. StrictTokenTypes (opt-in) tightens
+// both routes to exact matches for deployments that consume only this
+// library's tokens.
 ```
 
 ### ErrRefreshRotationFailed
@@ -360,7 +423,7 @@ if errors.Is(err, jwt.ErrBlacklistTTLCapped) {
 
 **Symptoms:**
 ```
-invalid token: claims array exceeds decoded element limit
+invalid token: claims array exceeds decoded element limit: limit 1000
 ```
 
 **Cause:** A decoded claims array field (`aud`, `permissions`, `scopes`, or
@@ -573,13 +636,20 @@ fmt.Println(claims.TeamID) // Now accessible
 
 **Symptoms:**
 ```
-token too large: maximum 131072 characters allowed
+token too large: maximum 196608 characters allowed
 ```
 
 **Cause:** The total token string (header.payload.signature) exceeds the
-131072-character limit — too many claims or large claim values.
+196608-character limit — too many claims or large claim values.
 
-A related large-payload failure is
+A related large-payload failure on the creation side is
+`claims payload exceeds the signing size cap` (`ErrClaimsTooLarge`):
+Create refuses claims whose JSON encoding exceeds the parse-side segment
+bound (~128 KiB decoded) instead of minting a token Parse would reject —
+escape-heavy strings (runs of `\t` or invalid UTF-8) can expand up to 3x
+in JSON and cross the cap at the documented per-field limits.
+
+Another related large-payload failure is
 `invalid token: claims array exceeds decoded element limit`
 (`ErrClaimsArrayTooLarge`): the token fits within the size limit but a
 decoded array claim exceeds the 1000-element cap (or a key-declined

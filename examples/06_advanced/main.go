@@ -1,9 +1,9 @@
 // Package main demonstrates operational features: rate limiting, token blacklisting,
 // and production configuration.
 //
-// Error taxonomy, token-type confusion, and rotation patterns live in examples/security instead.
+// Error taxonomy, token-type confusion, and rotation patterns live in examples/05_security instead.
 //
-// Run with: go run ./examples/advanced
+// Run with: go run ./examples/06_advanced
 package main
 
 import (
@@ -177,6 +177,6 @@ func productionConfigExample(secretKey string) {
 	fmt.Println("\nProduction tips:")
 	fmt.Println("  - Load secret key from env: os.Getenv(\"JWT_SECRET_KEY\")")
 	fmt.Println("  - Use HTTPS for all token transmission")
-	fmt.Println("  - Rotate refresh tokens (see examples/security)")
+	fmt.Println("  - Rotate refresh tokens (see examples/05_security)")
 	fmt.Println("  - Monitor rate limit violations")
 }

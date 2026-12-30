@@ -137,12 +137,7 @@ func (r *rsaSigningMethod) SignTo(dst []byte, signingString string, key any) (in
 		return 0, fmt.Errorf("failed to sign with RSA: %w", err)
 	}
 
-	encodedLen := base64.RawURLEncoding.EncodedLen(len(signature))
-	if len(dst) < encodedLen {
-		return 0, fmt.Errorf("signature buffer too small: need %d, have %d", encodedLen, len(dst))
-	}
-	base64.RawURLEncoding.Encode(dst[:encodedLen], signature)
-	return encodedLen, nil
+	return encodeSignature(dst, signature)
 }
 
 // Sign is SignTo with a buffer sized from the key modulus (RSA-4096 fallback).
@@ -211,12 +206,7 @@ func (r *rsaPSSSigningMethod) SignTo(dst []byte, signingString string, key any) 
 		return 0, fmt.Errorf("failed to sign with RSA-PSS: %w", err)
 	}
 
-	encodedLen := base64.RawURLEncoding.EncodedLen(len(signature))
-	if len(dst) < encodedLen {
-		return 0, fmt.Errorf("signature buffer too small: need %d, have %d", encodedLen, len(dst))
-	}
-	base64.RawURLEncoding.Encode(dst[:encodedLen], signature)
-	return encodedLen, nil
+	return encodeSignature(dst, signature)
 }
 
 // Sign is SignTo with a buffer sized from the key modulus (RSA-4096 fallback).

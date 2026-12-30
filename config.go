@@ -2,6 +2,7 @@ package jwt
 
 import (
 	"crypto/ecdsa"
+	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rsa"
 	"fmt"
@@ -43,13 +44,26 @@ type Config struct {
 	// and the caller can zero the original slice right afterwards,
 	// which a string-based key never allows.
 	SecretKeyBytes []byte
-	// SigningKey is the private key for asymmetric methods: *rsa.PrivateKey or *ecdsa.PrivateKey.
+	// SigningKey is the private key for asymmetric methods: *rsa.PrivateKey, *ecdsa.PrivateKey, or *ed25519.PrivateKey.
 	SigningKey any
-	// VerificationKey optionally supplies the public key used for verification (*rsa.PublicKey or *ecdsa.PublicKey).
+	// VerificationKey optionally supplies the public key used for verification
+	// (*rsa.PublicKey, *ecdsa.PublicKey, or *ed25519.PublicKey).
 	// When nil, SigningKey is used for both signing and verification.
+	// It applies to tokens WITHOUT a kid header; for kid-keyed selection see VerificationKeys.
 	VerificationKey any
+	// VerificationKeys optionally supplies additional verification keys keyed by the token's kid
+	// (key ID) header parameter: a token carrying kid "k1" is verified with VerificationKeys["k1"],
+	// while a token without a kid continues to verify against VerificationKey (or SigningKey).
+	// Asymmetric methods only — an HMAC processor rejects the field (its parse path is key-pinned).
+	// Every value is validated like VerificationKey at New (type and shape for the configured method).
+	// Use case: verification-side key rotation — during a rotation window the processor accepts
+	// tokens signed under both the old and the new key. Tokens issued by this processor carry no
+	// kid (their headers are fixed), so it never selects from this map for its own tokens.
+	// A kid naming no entry is rejected with ErrUnknownKeyID. An empty-string kid key is rejected
+	// at New (the empty kid means "no kid" and always routes to VerificationKey).
+	VerificationKeys map[string]any `yaml:"-" json:"-"`
 	// SigningMethod selects the signing algorithm;
-	// it must be one of the SigningMethod constants (HS256 through ES512).
+	// it must be one of the SigningMethod constants (HS256 through EdDSA).
 	// Fields not applicable to the chosen method are silently ignored:
 	// SecretKey applies only to HMAC methods, SigningKey/VerificationKey only to asymmetric ones.
 	SigningMethod SigningMethod
@@ -69,6 +83,21 @@ type Config struct {
 	// set RegisteredClaims.Audience explicitly on the claims you pass to Create / CreateRefresh,
 	// or the processor's own tokens fail validation with ErrTokenInvalidAudience.
 	ExpectedAudience string `yaml:"expected_audience" json:"expected_audience"`
+	// ExpectedSubject, when non-empty, rejects tokens whose sub claim is not exactly this value
+	// (case-sensitive) during validation with ErrTokenInvalidSubject, mirroring the issuer rule.
+	// Every verification path applies it, including Revoke/IsRevoked (same as the issuer check).
+	// Token creation never stamps sub: set RegisteredClaims.Subject explicitly on the claims
+	// you pass to Create / CreateRefresh, or the processor's own tokens fail validation.
+	// Empty by default (no sub check).
+	ExpectedSubject string `yaml:"expected_subject" json:"expected_subject"`
+	// RejectFutureIat, when true, rejects tokens whose iat (issued-at) claim lies in the future
+	// beyond ClockSkew during validation with ErrTokenInvalidIssuedAt (RFC 8725 §3.6 —
+	// an absurd timestamp indicates a misconfigured or hostile issuer).
+	// Tokens with no iat are unaffected (RequireExpiration still governs exp);
+	// Revoke/IsRevoked never check timestamp claims, so a future-iat token can still be revoked.
+	// Default: false (opt-in) — enabling it changes acceptance for foreign tokens that carry a
+	// future-dated iat; tokens issued by this library always carry a current iat.
+	RejectFutureIat bool `yaml:"reject_future_iat" json:"reject_future_iat"`
 	// RequireExpiration, when true,
 	// rejects tokens that lack an exp claim during validation (Parse/ParseInto/Refresh/RefreshInto) with ErrExpirationRequired:
 	// without exp such a token never expires (RFC 7519 makes exp optional).
@@ -80,7 +109,10 @@ type Config struct {
 	// without jti a token bypasses every revocation check and can never be revoked.
 	// Tokens issued by this processor always carry a generated jti;
 	// deployments that rely on revocation (RotateRefreshTokens, Revoke) should keep this enabled.
-	// Revoke rejects jti-less tokens regardless of this flag. Default: true.
+	// Revoke rejects jti-less tokens regardless of this flag.
+	// Gate precedence note: this check runs before the exp/nbf evaluations, so a token that is
+	// both expired and jti-less reports ErrTokenMissingID rather than ErrTokenExpired.
+	// Default: true.
 	RequireJTI bool `yaml:"require_jti" json:"require_jti"`
 	// RejectRefreshAsAccess, when true,
 	// makes Parse and ParseInto reject tokens whose token_type is "refresh",
@@ -95,10 +127,23 @@ type Config struct {
 	// many external issuers omit it, and tokens created by this library always carry typ:"JWT".
 	// Revoke, IsRevoked, and ParseUnverified are never affected. Default: true.
 	RejectTypMismatch bool `yaml:"reject_typ_mismatch" json:"reject_typ_mismatch"`
+	// StrictTokenTypes, when true, requires exact token_type values on the validation paths:
+	// Parse and ParseInto accept only tokens whose token_type is exactly "access",
+	// Refresh and RefreshInto only exactly "refresh" (ErrTokenTypeMismatch otherwise).
+	// Without it (the default), routing is exact-match on the two known values only:
+	// Parse rejects exactly "refresh" (see RejectRefreshAsAccess), Refresh rejects exactly
+	// "access", and tokens with NO token_type or an unknown value are accepted everywhere —
+	// that leniency exists for legacy tokens issued before the field was introduced.
+	// Deployments that only consume tokens from this library (which always stamps
+	// token_type) can enable this for RFC 8725 §3.5-grade confusion resistance.
+	// Revoke, IsRevoked, and ParseUnverified are never affected. Default: false.
+	StrictTokenTypes bool `yaml:"strict_token_types" json:"strict_token_types"`
 	// RotateRefreshTokens, when true, gives refresh tokens one-time-use semantics:
 	// Refresh and RefreshInto revoke the supplied refresh token (by its jti) before minting the new access token,
 	// so an accepted refresh token cannot be replayed after the fact.
 	//
+	// The rate-limit gate runs BEFORE the revocation: a refresh rejected for rate-limit
+	// reasons leaves the old token intact (it is not consumed for a self-inflicted rejection).
 	// Revocation runs before minting (fail-closed): if minting subsequently fails,
 	// the old token is already revoked and the subject must re-authenticate.
 	// A refresh token without a jti is rejected with ErrTokenMissingID.
@@ -263,7 +308,8 @@ func normalizeConfig(c Config) Config {
 //
 // Returns errors:
 //   - [ErrInvalidConfig]: nil config, a typed-nil Clock / RateLimiter / Blacklist.Store pointer,
-//     invalid TTL values, or invalid blacklist config
+//     a zero-time FixedClock, invalid TTL values, invalid blacklist config,
+//     VerificationKeys misuse (empty kid, HMAC method, or an invalid key value)
 //   - [ErrInvalidSecretKey]: missing key, key too short, weak key, wrong key type,
 //     or ECDSA curve mismatch
 //   - [ErrInvalidSigningMethod]: unrecognized signing method
@@ -280,6 +326,15 @@ func (c *Config) Validate() error {
 	// this makes the mistake loud at construction time).
 	if typedNilPointer(c.Clock) || typedNilPointer(c.RateLimiter) || typedNilPointer(c.Blacklist.Store) {
 		return fmt.Errorf("%w: Clock / RateLimiter / Blacklist.Store must not be set to typed-nil pointers", ErrInvalidConfig)
+	}
+
+	// Zero-time clock guard: a clock whose Now() returns the zero time — FixedClock{} (T unset,
+	// in value, pointer, or embedded-wrapper form) or a custom provider with the same defect —
+	// would otherwise construct silently, then fail every Create ("numeric date out of
+	// representable range") while the exp check compares against year 1 and lets expired
+	// tokens pass. One probe call at construction covers every shape a type assertion would miss.
+	if c.Clock != nil && c.Clock.Now().IsZero() {
+		return fmt.Errorf("%w: Clock.Now() must not return the zero time (e.g. a FixedClock with T unset)", ErrInvalidConfig)
 	}
 
 	// Reject an unrecognized signing method before anything else:
@@ -385,6 +440,11 @@ func (c *Config) validateSigningKey() error {
 		if internal.IsWeakKey(key) {
 			return fmt.Errorf("%w: key must have sufficient entropy and complexity", ErrInvalidSecretKey)
 		}
+		// kid-keyed verification cannot work for HMAC (its parse path is pinned to the single
+		// secret key), so reject the field outright instead of silently ignoring it.
+		if len(c.VerificationKeys) > 0 {
+			return fmt.Errorf("%w: VerificationKeys applies only to asymmetric signing methods", ErrInvalidConfig)
+		}
 	case c.SigningMethod.isAsymmetric():
 		// Asymmetric methods use shared validation
 		if err := validateAsymmetricSigningKey(c.SigningMethod, c.SigningKey); err != nil {
@@ -392,6 +452,18 @@ func (c *Config) validateSigningKey() error {
 		}
 		if err := validateVerificationKey(c.SigningMethod, c.VerificationKey); err != nil {
 			return err
+		}
+		// kid-keyed verification: asymmetric only (HMAC's parse path is pinned to the single
+		// secret key and cannot route by kid), each entry validated like VerificationKey.
+		if len(c.VerificationKeys) > 0 {
+			for kid, key := range c.VerificationKeys {
+				if kid == "" {
+					return fmt.Errorf("%w: VerificationKeys must not contain an empty-string kid (the empty kid routes to VerificationKey)", ErrInvalidConfig)
+				}
+				if err := validateVerificationKey(c.SigningMethod, key); err != nil {
+					return fmt.Errorf("VerificationKeys[%q]: %w", kid, err)
+				}
+			}
 		}
 	}
 	return nil
@@ -447,6 +519,19 @@ func validateAsymmetricSigningKey(method SigningMethod, key any) error {
 		}
 		if err := validateECDSACurve(method, ecdsaKey.Curve); err != nil {
 			return err
+		}
+	case SigningMethodEdDSA:
+		ed25519Key, ok := key.(*ed25519.PrivateKey)
+		if !ok {
+			return fmt.Errorf("%w: EdDSA method requires *ed25519.PrivateKey, got %T", ErrInvalidSecretKey, key)
+		}
+		if ed25519Key == nil {
+			return fmt.Errorf("%w: EdDSA key cannot be nil", ErrInvalidSecretKey)
+		}
+		// ed25519.PrivateKey is a []byte alias, so a wrong-length value passes the type check;
+		// stdlib Sign panics on it, so the length is verified here.
+		if len(*ed25519Key) != ed25519.PrivateKeySize {
+			return fmt.Errorf("%w: EdDSA private key must be %d bytes, got %d", ErrInvalidSecretKey, ed25519.PrivateKeySize, len(*ed25519Key))
 		}
 	}
 	return nil
@@ -507,6 +592,17 @@ func validateVerificationKey(method SigningMethod, key any) error {
 		// an ES256 processor with a P-384 verification key passes New and fails every signature verification at request time.
 		if err := validateECDSACurve(method, ecdsaKey.Curve); err != nil {
 			return fmt.Errorf("verification key: %w", err)
+		}
+	case SigningMethodEdDSA:
+		ed25519Key, ok := key.(*ed25519.PublicKey)
+		if !ok {
+			return fmt.Errorf("%w: VerificationKey must be *ed25519.PublicKey for EdDSA, got %T", ErrInvalidSecretKey, key)
+		}
+		if ed25519Key == nil {
+			return fmt.Errorf("%w: EdDSA VerificationKey cannot be nil", ErrInvalidSecretKey)
+		}
+		if len(*ed25519Key) != ed25519.PublicKeySize {
+			return fmt.Errorf("%w: EdDSA public key must be %d bytes, got %d", ErrInvalidSecretKey, ed25519.PublicKeySize, len(*ed25519Key))
 		}
 	}
 	return nil

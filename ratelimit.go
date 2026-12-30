@@ -142,6 +142,9 @@ func (rl *RateLimiter) Allow(key string) bool {
 // An empty key always returns false.
 // A zero n returns true without creating or consuming from a bucket.
 // A nil limiter denies the request (fail-closed) instead of panicking.
+// A zero-value limiter (declared as `var rl RateLimiter` without NewRateLimiter) denies all
+// requests: the zero maxRate fails the n > maxRate check before any clock read, so no
+// method on it can panic either.
 func (rl *RateLimiter) AllowN(key string, n int) bool {
 	if rl == nil {
 		return false
@@ -263,14 +266,20 @@ func (rl *RateLimiter) takeFromBucket(b *bucket, n int, now time.Time) bool {
 			// the min() keeps that bound explicit against future arithmetic changes.
 			tokensToAdd := int(min(lo/uint64(windowNano), uint64(rl.maxRate)))
 			if tokensToAdd > 0 {
-				b.tokens += tokensToAdd
-				if b.tokens > rl.maxRate {
-					b.tokens = rl.maxRate
-				}
+				// Saturate the grant at the bucket's headroom BEFORE adding:
+				// maxRate is unbounded above for direct NewRateLimiter users, so for
+				// maxRate > MaxInt64/2 the sum b.tokens+tokensToAdd wraps negative —
+				// a wrapped value cannot exceed maxRate, so the former post-add clamp never
+				// fired and the bucket stayed denied until the next full refill.
+				// grant ≤ headroom makes the addition overflow-free and reproduces exactly
+				// the level the clamp produced whenever the sum was representable.
+				grant := min(tokensToAdd, rl.maxRate-b.tokens)
+				b.tokens += grant
 				// Preserve residual time instead of resetting. All math in uint64:
 				// floor(tokensToAdd*window) ≤ maxRate*elapsed < 2^64 in this branch (the quotient is bounded by maxRate because elapsed < window here —
 				// not by elapsed itself),
 				// so the product below cannot overflow and consumedNano fits int64.
+				// tokensToAdd (not grant) keeps the residual-time accounting identical.
 				consumedNano := time.Duration((uint64(tokensToAdd) * uint64(windowNano)) / uint64(rl.maxRate))
 				b.lastRefill = b.lastRefill.Add(consumedNano)
 			}

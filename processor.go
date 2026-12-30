@@ -3,6 +3,8 @@ package jwt
 import (
 	"errors"
 	"fmt"
+	"maps"
+	"math/rand/v2"
 	"runtime"
 	"slices"
 	"sync"
@@ -21,17 +23,25 @@ import (
 // BlacklistStats, which returns no error, reports the zero value instead.
 // A Processor constructed as a zero value (bypassing New) reports ErrProcessorNotInitialized from every operation rather than panicking.
 type Processor struct {
-	secretKey             []byte // For HMAC algorithms
-	asymmetricKey         any    // For RSA/ECDSA algorithms (private key)
-	verificationKey       any    // For RSA/ECDSA verification (public key)
+	// opLocks leads the struct on purpose: its 16 padded mutex lines are RMW'd on
+	// every operation and must not share cache lines with the read-mostly fields
+	// below (notably closed, which every operation loads).
+	opLocks               [opLockShards]opLock
+	secretKey             []byte         // For HMAC algorithms
+	asymmetricKey         any            // For RSA/ECDSA/Ed25519 algorithms (private key)
+	verificationKey       any            // For asymmetric verification (public key; tokens without a kid)
+	verificationKeys      map[string]any // kid → verification key (copied at New; tokens carrying a kid)
 	accessTokenTTL        time.Duration
 	refreshTokenTTL       time.Duration
 	issuer                string
+	subject               string
 	audience              string
 	requireExpiration     bool
 	requireJTI            bool
 	rejectRefreshAsAccess bool
 	rejectTypMismatch     bool
+	rejectFutureIat       bool
+	strictTokenTypes      bool
 	rotateRefreshTokens   bool
 	clockSkew             time.Duration
 	signingMethod         SigningMethod
@@ -42,7 +52,26 @@ type Processor struct {
 	clock                 ClockProvider
 	isAsymmetric          bool
 	closed                atomic.Bool
-	mu                    sync.RWMutex
+}
+
+// opLockShards is the number of sharded operation locks. Every operation acquires the
+// read lock of exactly one shard for its whole duration; Close acquires all of their
+// write locks, so the single-RWMutex contract — Close waits for every in-flight
+// operation — is preserved exactly. The sharding exists because each RLock/RUnlock pair
+// is a read-modify-write on the mutex's readerCount: with one lock, all cores hammer one
+// cache line and the line ping-pongs between them (SP-001 profiling: the lock pair alone
+// was ~6.5% of concurrent-validation CPU, and a 22-thread micro-benchmark put the pair
+// at ~33ns versus ~7ns sharded).
+const opLockShards = 16
+
+// opLock is one shard's operation lock, padded to a full cache line. sync.RWMutex is
+// 24 bytes, so unpadded array entries would share lines three at a time and reintroduce
+// the contention the sharding exists to avoid. The 64-byte stride between entries also
+// guarantees the mutex words of adjacent shards never share a line, independent of the
+// array's base alignment.
+type opLock struct {
+	mu sync.RWMutex
+	_  [40]byte
 }
 
 // New creates a new JWT Processor with the given configuration.
@@ -53,7 +82,9 @@ type Processor struct {
 //
 // Returns errors:
 //   - [ErrInvalidConfig]: nil config, a typed-nil Clock / RateLimiter / Blacklist.Store pointer,
-//     invalid TTL values, invalid blacklist config, or both SecretKey and SecretKeyBytes set
+//     a zero-time FixedClock, invalid TTL values, invalid blacklist config,
+//     VerificationKeys misuse (HMAC method, empty-string kid, or an invalid key value), or
+//     both SecretKey and SecretKeyBytes set
 //   - [ErrInvalidSecretKey]: missing key, key too short (32/48/64 bytes for HS256/384/512),
 //     weak key, wrong key type, or ECDSA curve mismatch
 //   - [ErrInvalidSigningMethod]: unrecognized signing method
@@ -114,11 +145,14 @@ func New(cfg Config) (*Processor, error) {
 		accessTokenTTL:        config.AccessTokenTTL,
 		refreshTokenTTL:       config.RefreshTokenTTL,
 		issuer:                config.Issuer,
+		subject:               config.ExpectedSubject,
 		audience:              config.ExpectedAudience,
 		requireExpiration:     config.RequireExpiration,
 		requireJTI:            config.RequireJTI,
 		rejectRefreshAsAccess: config.RejectRefreshAsAccess,
 		rejectTypMismatch:     config.RejectTypMismatch,
+		rejectFutureIat:       config.RejectFutureIat,
+		strictTokenTypes:      config.StrictTokenTypes,
 		rotateRefreshTokens:   config.RotateRefreshTokens,
 		clockSkew:             config.ClockSkew,
 		signingMethod:         config.SigningMethod,
@@ -127,6 +161,13 @@ func New(cfg Config) (*Processor, error) {
 		globalRateLimiter:     globalRateLimiter,
 		clock:                 clock,
 		isAsymmetric:          config.SigningMethod.isAsymmetric(),
+	}
+
+	// Copy the kid-keyed verification map so later caller mutations of the original
+	// cannot change which keys the processor accepts.
+	if len(config.VerificationKeys) > 0 {
+		p.verificationKeys = make(map[string]any, len(config.VerificationKeys))
+		maps.Copy(p.verificationKeys, config.VerificationKeys)
 	}
 
 	if p.isAsymmetric {
@@ -183,6 +224,9 @@ func New(cfg Config) (*Processor, error) {
 //   - [ErrProcessorClosed]: processor has been closed
 //   - [ErrInvalidClaims]: claims failed validation (missing required fields, injection patterns,
 //     etc.)
+//   - [ErrClaimsTooLarge]: the claims payload's JSON encoding exceeds the signing size cap
+//     (~128 KiB decoded) — the token is not minted (escape-heavy strings such as runs of
+//     \t or invalid UTF-8 can expand up to 3x in JSON and cross the cap)
 //   - [ErrRateLimitExceeded]: rate limit exceeded for the claims' subject or the processor-wide global limit
 //
 // Example (built-in Claims):
@@ -195,16 +239,17 @@ func New(cfg Config) (*Processor, error) {
 //	claims := &MyClaims{UserID: "123"}
 //	token, err := processor.Create(claims)
 func (p *Processor) Create(claims CustomClaims) (string, error) {
-	if err := p.beginOp(); err != nil {
+	mu, err := p.beginOp()
+	if err != nil {
 		return "", err
 	}
-	defer p.endOp()
+	defer p.endOp(mu)
 
 	if err := validateCustomClaims(claims); err != nil {
 		return "", err
 	}
 
-	return createTokenWithCustomClaims(p, claims, p.accessTokenTTL, TokenTypeAccess)
+	return createTokenWithCustomClaims(p, claims, p.accessTokenTTL, TokenTypeAccess, false)
 }
 
 // Parse verifies a JWT access token and returns the parsed Claims.
@@ -213,6 +258,12 @@ func (p *Processor) Create(claims CustomClaims) (string, error) {
 // expiration, issuer, audience, and blacklist status before claims validation.
 // Claims validation runs the standard registered-claim checks plus the claims' Validate method;
 // deep creation constraints (length limits, injection patterns) are not re-checked on parse.
+//
+// The decode target is the built-in Claims, whose field set is fixed: top-level payload keys
+// outside that schema — e.g. a custom claims type's team_id — are silently ignored,
+// and that type's Validate method never runs. Tokens minted from a custom claims type
+// must be read back with [Processor.ParseInto] or [Processor.RefreshInto];
+// pairing Create with Parse loses those fields.
 //
 // Returns errors:
 //   - [ErrProcessorClosed]: processor has been closed
@@ -228,7 +279,10 @@ func (p *Processor) Create(claims CustomClaims) (string, error) {
 //   - [ErrTokenExpired]: token has expired
 //   - [ErrTokenNotValidYet]: token's nbf claim is in the future
 //   - [ErrTokenInvalidIssuer]: token issuer does not match configured issuer
+//   - [ErrTokenInvalidSubject]: token subject does not match configured subject (ExpectedSubject)
+//   - [ErrTokenInvalidIssuedAt]: token iat is in the future while RejectFutureIat is enabled
 //   - [ErrTokenInvalidAudience]: token audience does not match configured audience
+//   - [ErrUnknownKeyID]: token kid names no key in VerificationKeys (wrapped under ErrInvalidToken)
 //   - [ErrTokenRevoked]: token has been revoked
 //   - [ErrInvalidClaims]: claims failed validation
 //   - [ErrTokenTypeMismatch]: token is a refresh token and RejectRefreshAsAccess is enabled
@@ -241,10 +295,11 @@ func (p *Processor) Create(claims CustomClaims) (string, error) {
 //	}
 //	fmt.Println(claims.UserID)
 func (p *Processor) Parse(tokenString string) (Claims, error) {
-	if err := p.beginOp(); err != nil {
+	mu, err := p.beginOp()
+	if err != nil {
 		return Claims{}, err
 	}
-	defer p.endOp()
+	defer p.endOp(mu)
 	if err := requireToken(tokenString); err != nil {
 		return Claims{}, err
 	}
@@ -261,12 +316,18 @@ func (p *Processor) Parse(tokenString string) (Claims, error) {
 	return claims, nil
 }
 
-// checkRefreshAsAccess enforces the opt-in RejectRefreshAsAccess rule shared by the access-validation entry points (Parse/ParseInto):
-// a token_type "refresh" token must not serve as an access credential for its full (long) lifetime.
-// Matching is the exact string "refresh":
+// checkRefreshAsAccess enforces the access-type rules shared by the access-validation entry points (Parse/ParseInto).
+// StrictTokenTypes (opt-in) accepts only the exact "access" value — RFC 8725 §3.5-grade
+// confusion resistance for deployments that consume only this library's tokens.
+// RejectRefreshAsAccess (default on) rejects exactly "refresh":
 // tokens without a token_type (pre-dating the field) and any other unknown token_type values stay accepted.
+// The echoed value is sanitized: token_type originates from a foreign token's payload and
+// is not re-run through creation-side string validation on the parse paths.
 // The Refresh paths never call it.
 func (p *Processor) checkRefreshAsAccess(tokenType string) error {
+	if p.strictTokenTypes && tokenType != TokenTypeAccess {
+		return fmt.Errorf("%w: token_type must be %q, got %q", ErrTokenTypeMismatch, TokenTypeAccess, internal.SanitizeEcho(tokenType, 64))
+	}
 	if p.rejectRefreshAsAccess && tokenType == TokenTypeRefresh {
 		return fmt.Errorf("%w: refresh token presented as access token", ErrTokenTypeMismatch)
 	}
@@ -325,6 +386,8 @@ func (p *Processor) rotateRevoke(rc *RegisteredClaims) error {
 //   - [ErrProcessorClosed]: processor has been closed
 //   - [ErrInvalidClaims]: claims failed validation (missing required fields, injection patterns,
 //     etc.)
+//   - [ErrClaimsTooLarge]: the claims payload's JSON encoding exceeds the signing size cap —
+//     the token is not minted (see [Processor.Create])
 //   - [ErrRateLimitExceeded]: rate limit exceeded for the claims' subject or the processor-wide global limit
 //
 // Example:
@@ -332,16 +395,17 @@ func (p *Processor) rotateRevoke(rc *RegisteredClaims) error {
 //	claims := &jwt.Claims{UserID: "user123", Username: "alice"}
 //	refreshToken, err := processor.CreateRefresh(claims)
 func (p *Processor) CreateRefresh(claims CustomClaims) (string, error) {
-	if err := p.beginOp(); err != nil {
+	mu, err := p.beginOp()
+	if err != nil {
 		return "", err
 	}
-	defer p.endOp()
+	defer p.endOp(mu)
 
 	if err := validateCustomClaims(claims); err != nil {
 		return "", err
 	}
 
-	return createTokenWithCustomClaims(p, claims, p.refreshTokenTTL, TokenTypeRefresh)
+	return createTokenWithCustomClaims(p, claims, p.refreshTokenTTL, TokenTypeRefresh, false)
 }
 
 // Refresh refreshes an existing refresh token and returns a new access token.
@@ -353,7 +417,8 @@ func (p *Processor) CreateRefresh(claims CustomClaims) (string, error) {
 // Tokens with token_type "access" are rejected to prevent access tokens from being used to obtain new tokens.
 // Any other token_type value —
 // including no token_type at all (tokens created before the field was added) —
-// is accepted as a refresh token.
+// is accepted as a refresh token. With Config.StrictTokenTypes enabled,
+// only the exact "refresh" value is accepted instead.
 //
 // Claims from the refresh token are re-checked with the same constraints the Create paths apply,
 // so a refresh token from another service sharing the signing key, a legacy token,
@@ -371,16 +436,18 @@ func (p *Processor) CreateRefresh(claims CustomClaims) (string, error) {
 //   - [ErrTokenTypeMismatch]: token is an access token, not a refresh token
 //   - [ErrRefreshRotationFailed]: rotation enabled and revoking the old token failed;
 //     no new token was issued
+//   - [ErrClaimsTooLarge]: the new token's claims exceed the signing size cap (see [Processor.Create])
 //   - [ErrRateLimitExceeded]: rate limit exceeded for the new token's subject or the processor-wide global limit
 //
 // Example:
 //
 //	newAccessToken, err := processor.Refresh(refreshTokenString)
 func (p *Processor) Refresh(refreshTokenString string) (string, error) {
-	if err := p.beginOp(); err != nil {
+	mu, err := p.beginOp()
+	if err != nil {
 		return "", err
 	}
-	defer p.endOp()
+	defer p.endOp(mu)
 	if err := requireToken(refreshTokenString); err != nil {
 		return "", err
 	}
@@ -390,6 +457,12 @@ func (p *Processor) Refresh(refreshTokenString string) (string, error) {
 		return "", err
 	}
 
+	// StrictTokenTypes (opt-in) accepts only the exact "refresh" value (see the field's
+	// documentation); the default posture rejects exactly "access" and accepts
+	// missing/unknown token_type values for legacy tokens.
+	if p.strictTokenTypes && claims.TokenType != TokenTypeRefresh {
+		return "", fmt.Errorf("%w: token_type must be %q, got %q", ErrTokenTypeMismatch, TokenTypeRefresh, internal.SanitizeEcho(claims.TokenType, 64))
+	}
 	if claims.TokenType == TokenTypeAccess {
 		return "", fmt.Errorf("%w: expected refresh token, got access token", ErrTokenTypeMismatch)
 	}
@@ -401,6 +474,14 @@ func (p *Processor) Refresh(refreshTokenString string) (string, error) {
 	// Runs after the type-routing check above so an access token reports ErrTokenTypeMismatch regardless of its fields.
 	if err := validateBuiltinClaims(&claims); err != nil {
 		return "", fmt.Errorf("%w: %w", ErrInvalidClaims, err)
+	}
+
+	// Rate limit BEFORE the rotation revocation: a refresh rejected for rate-limit reasons
+	// must not consume (revoke) the old token — that would lock the subject out until
+	// re-authentication for a self-inflicted rejection. The check runs at the same point
+	// in the success path (before signing), so acceptance semantics are unchanged.
+	if err := p.checkRateLimit(rateLimitKeyFor(&claims, &claims.RegisteredClaims)); err != nil {
+		return "", err
 	}
 
 	if err := p.rotateRevoke(&claims.RegisteredClaims); err != nil {
@@ -416,9 +497,6 @@ func (p *Processor) Refresh(refreshTokenString string) (string, error) {
 	// claims is a private local value (validateTokenFully returns a copy),
 	// so it is finalized in place;
 	// createTokenWithCustomClaims would add a redundant pool round-trip to protect a struct already owned here.
-	if err := p.checkRateLimit(rateLimitKeyFor(&claims, &claims.RegisteredClaims)); err != nil {
-		return "", err
-	}
 	if err := p.applySigningDefaults(&claims.RegisteredClaims, p.accessTokenTTL, TokenTypeAccess); err != nil {
 		return "", err
 	}
@@ -438,11 +516,13 @@ func (p *Processor) Refresh(refreshTokenString string) (string, error) {
 // Tokens with token_type "access" are rejected to prevent access tokens from being used to obtain new tokens.
 // Any other token_type value —
 // including no token_type at all (tokens created before the field was added) —
-// is accepted as a refresh token.
+// is accepted as a refresh token. With Config.StrictTokenTypes enabled,
+// only the exact "refresh" value is accepted instead.
 //
 // Returns errors: the same set as Refresh — see [Processor.Refresh] for the full enumeration.
 // [ErrInvalidClaims] covers the creation-constraint re-check below for every claims type,
-// not only the built-in *Claims (see the security note).
+// not only the built-in *Claims (see the security note);
+// [ErrClaimsTooLarge] fires when the minted replacement exceeds the signing size cap.
 //
 // Security note: before anything is minted, the creation constraints are re-checked —
 // deep validation for the built-in *Claims, registered-claims string sanitization for every type —
@@ -472,10 +552,11 @@ func (p *Processor) RefreshInto(refreshTokenString string, claims CustomClaims) 
 			resetClaimsOnFailure(claims)
 		}
 	}()
-	if err = p.beginOp(); err != nil {
+	var mu *sync.RWMutex
+	if mu, err = p.beginOp(); err != nil {
 		return "", err
 	}
-	defer p.endOp()
+	defer p.endOp(mu)
 	if err = requireToken(refreshTokenString); err != nil {
 		return "", err
 	}
@@ -485,6 +566,11 @@ func (p *Processor) RefreshInto(refreshTokenString string, claims CustomClaims) 
 
 	rc, err := p.validateCustomTokenFully(refreshTokenString, claims)
 	if err != nil {
+		return "", err
+	}
+	// StrictTokenTypes (opt-in) accepts only the exact "refresh" value (see Refresh).
+	if p.strictTokenTypes && rc.TokenType != TokenTypeRefresh {
+		err = fmt.Errorf("%w: token_type must be %q, got %q", ErrTokenTypeMismatch, TokenTypeRefresh, internal.SanitizeEcho(rc.TokenType, 64))
 		return "", err
 	}
 	if rc.TokenType == TokenTypeAccess {
@@ -504,6 +590,14 @@ func (p *Processor) RefreshInto(refreshTokenString string, claims CustomClaims) 
 		}
 	} else if verr := validateRegisteredClaimsStrings(rc); verr != nil {
 		err = fmt.Errorf("%w: %w", ErrInvalidClaims, verr)
+		return "", err
+	}
+
+	// Rate limit BEFORE the rotation revocation (same rationale as Refresh): a refresh
+	// rejected for rate-limit reasons must not revoke the old token. rateLimitChecked=true
+	// below skips the duplicate check inside createTokenWithCustomClaims so the limiter
+	// is consumed exactly once.
+	if err := p.checkRateLimit(rateLimitKeyFor(claims, rc)); err != nil {
 		return "", err
 	}
 
@@ -529,7 +623,7 @@ func (p *Processor) RefreshInto(refreshTokenString string, claims CustomClaims) 
 	rc.ExpiresAt = NumericDate{}
 	rc.ID = ""
 
-	return createTokenWithCustomClaims(p, claims, p.accessTokenTTL, TokenTypeAccess)
+	return createTokenWithCustomClaims(p, claims, p.accessTokenTTL, TokenTypeAccess, true)
 }
 
 // Close releases resources and securely clears sensitive data.
@@ -548,8 +642,22 @@ func (p *Processor) Close() error {
 		return ErrProcessorClosed
 	}
 
-	// Acquire write lock to wait for all in-flight operations to complete.
-	p.mu.Lock()
+	// Acquire every shard's write lock to wait for all in-flight operations to complete:
+	// each operation holds exactly one shard's read lock (its beginOp pick), so once all
+	// write locks are held no in-flight operation can still be reading the fields zeroed
+	// below. Shards are locked in index order and every operation holds exactly one lock,
+	// so no lock-ordering cycle exists.
+	// Released via defer: user code runs below (a custom BlacklistStore.Close or
+	// RateLimitProvider.Close may panic and propagate per the documented policy),
+	// and abandoned write locks would deadlock every later beginOp behind them forever.
+	for i := range p.opLocks {
+		p.opLocks[i].mu.Lock()
+	}
+	defer func() {
+		for i := range p.opLocks {
+			p.opLocks[i].mu.Unlock()
+		}
+	}()
 
 	var closeErr error
 
@@ -573,6 +681,7 @@ func (p *Processor) Close() error {
 	}
 	p.asymmetricKey = nil
 	p.verificationKey = nil
+	p.verificationKeys = nil
 
 	// Wipe this processor's retained HMAC key copies.
 	// Pooled hashers hold a copy of the signing key (see internal getHasher),
@@ -587,8 +696,6 @@ func (p *Processor) Close() error {
 	if !p.isAsymmetric {
 		internal.ClearHMACCaches()
 	}
-
-	p.mu.Unlock()
 
 	return closeErr
 }
@@ -615,15 +722,16 @@ func (p *Processor) IsClosed() bool {
 //     inspection is rejected where verification would reject the structure) and [ErrCritHeaderUnsupported] (a crit-bearing header is rejected here too,
 //     so inspection cannot succeed where verification is forbidden)
 func (p *Processor) ParseUnverified(tokenString string, claims any) error {
-	if err := p.beginOp(); err != nil {
+	mu, err := p.beginOp()
+	if err != nil {
 		return err
 	}
-	defer p.endOp()
+	defer p.endOp(mu)
 	if err := requireToken(tokenString); err != nil {
 		return err
 	}
 
-	err := internal.ParseUnverified(tokenString, claims)
+	err = internal.ParseUnverified(tokenString, claims)
 	if err != nil {
 		return fmt.Errorf("failed to parse token: %w", err)
 	}
@@ -673,10 +781,11 @@ func (p *Processor) ParseInto(tokenString string, claims CustomClaims) (out Cust
 			resetClaimsOnFailure(claims)
 		}
 	}()
-	if err = p.beginOp(); err != nil {
+	var mu *sync.RWMutex
+	if mu, err = p.beginOp(); err != nil {
 		return nil, err
 	}
-	defer p.endOp()
+	defer p.endOp(mu)
 	if err = requireToken(tokenString); err != nil {
 		return nil, err
 	}
@@ -696,31 +805,41 @@ func (p *Processor) ParseInto(tokenString string, claims CustomClaims) (out Cust
 	return claims, nil
 }
 
-// beginOp acquires a read lock and checks that the processor is active.
-// The read lock is held for the duration of the operation,
+// beginOp acquires the read lock of one sharded operation lock (see opLockShards) and
+// checks that the processor is active.
+// The lock is held for the duration of the operation,
 // preventing Close() from clearing fields while the operation is in flight.
+// It returns the acquired lock, which the caller MUST hand to endOp exactly once;
+// on error no lock is held and endOp must not be called.
 // A nil receiver reports ErrProcessorClosed rather than panicking,
 // covering every public method that routes through beginOp. A zero-value Processor (clock unset —
 // New always populates it) reports ErrProcessorNotInitialized instead of panicking on its first clock read.
-func (p *Processor) beginOp() error {
+func (p *Processor) beginOp() (*sync.RWMutex, error) {
 	if p == nil {
-		return ErrProcessorClosed
+		return nil, ErrProcessorClosed
 	}
-	p.mu.RLock()
+	// The shard pick uses math/rand/v2's global source, which is per-goroutine
+	// (runtime fastrand underneath) — it adds no cross-core traffic of its own. A shared
+	// round-robin counter would put a single hot RMW line right back into the loop.
+	// Not a security context: shard choice has no secrecy or unpredictability requirement
+	// (the crypto/rand rule covers key material and tokens, not lock scheduling).
+	mu := &p.opLocks[rand.IntN(opLockShards)].mu
+	mu.RLock()
 	if p.closed.Load() {
-		p.mu.RUnlock()
-		return ErrProcessorClosed
+		mu.RUnlock()
+		return nil, ErrProcessorClosed
 	}
 	if p.clock == nil {
-		p.mu.RUnlock()
-		return ErrProcessorNotInitialized
+		mu.RUnlock()
+		return nil, ErrProcessorNotInitialized
 	}
-	return nil
+	return mu, nil
 }
 
-// endOp releases the read lock acquired by beginOp.
-func (p *Processor) endOp() {
-	p.mu.RUnlock()
+// endOp releases the read lock acquired by beginOp. mu is the lock beginOp returned;
+// calls must be paired one-to-one.
+func (p *Processor) endOp(mu *sync.RWMutex) {
+	mu.RUnlock()
 }
 
 // requireToken returns ErrEmptyToken if the token string is empty.
@@ -821,6 +940,18 @@ func (p *Processor) keyFunc(token *internal.Core) (any, error) {
 	if alg != string(p.signingMethod) {
 		return nil, ErrAlgorithmMismatch
 	}
+	// kid-keyed selection: a token naming a kid must match an entry in VerificationKeys;
+	// the kid-less fallback stays on VerificationKey (or SigningKey). kidPresent routing in
+	// the parse layer sends every kid-bearing header to the slow path, which caches the
+	// value in Core.KID — fast-path tokens (canonical self-issued headers, and foreign
+	// walk-verified headers without kid/crit/dup) always arrive with an empty KID.
+	if len(p.verificationKeys) > 0 && token.KID != "" {
+		key, ok := p.verificationKeys[token.KID]
+		if !ok {
+			return nil, ErrUnknownKeyID
+		}
+		return key, nil
+	}
 	// keyFunc runs only on the asymmetric parse path (HMAC parses via ParseWithClaimsHMAC with the raw key),
 	// and New always populates verificationKey for asymmetric methods.
 	return p.verificationKey, nil
@@ -852,14 +983,23 @@ func (p *Processor) validateRegistered(rc *RegisteredClaims) error {
 	if !rc.NotBefore.IsZero() && now.Before(rc.NotBefore.Add(-p.clockSkew)) {
 		return ErrTokenNotValidYet
 	}
+	// RejectFutureIat (RFC 8725 §3.6): a token claiming issuance in the future (beyond the
+	// leeway) indicates a misconfigured or hostile issuer. The comparison mirrors nbf:
+	// reject while now < iat - ClockSkew. iat-less tokens are unaffected.
+	if p.rejectFutureIat && !rc.IssuedAt.IsZero() && now.Before(rc.IssuedAt.Add(-p.clockSkew)) {
+		return ErrTokenInvalidIssuedAt
+	}
 	return p.validateIssuerAudience(rc)
 }
 
-// validateIssuerAudience checks the issuer and audience claims against the processor's configured values.
+// validateIssuerAudience checks the issuer, subject, and audience claims against the processor's configured values.
 // Shared by validateRegistered and the revoke/is-revoked paths so the rule lives in exactly one place.
 func (p *Processor) validateIssuerAudience(rc *RegisteredClaims) error {
 	if p.issuer != "" && rc.Issuer != p.issuer {
 		return ErrTokenInvalidIssuer
+	}
+	if p.subject != "" && rc.Subject != p.subject {
+		return ErrTokenInvalidSubject
 	}
 	if p.audience != "" && !slices.Contains(rc.Audience, p.audience) {
 		return ErrTokenInvalidAudience
@@ -1012,16 +1152,19 @@ func (p *Processor) verifyAndExtractID(tokenString string) (string, time.Time, e
 //   - [ErrBlacklistNotConfigured]: blacklist is not configured
 //   - [ErrInvalidToken]: invalid signature or malformed token
 //   - [ErrTokenInvalidIssuer]: token issuer does not match configured issuer
+//   - [ErrTokenInvalidSubject]: token subject does not match configured subject (ExpectedSubject)
 //   - [ErrTokenInvalidAudience]: token audience does not match configured audience
+//   - [ErrUnknownKeyID]: token kid names no key in VerificationKeys (wrapped under ErrInvalidToken)
 //   - [ErrTokenMissingID]: token does not contain a jti claim
 //   - [ErrBlacklistTTLCapped]: the token was blacklisted,
 //     but its remaining validity exceeds the entry TTL cap (or it has no exp):
 //     the entry was written and the token becomes acceptable again once the entry expires
 func (p *Processor) Revoke(tokenString string) error {
-	if err := p.beginOp(); err != nil {
+	mu, err := p.beginOp()
+	if err != nil {
 		return err
 	}
-	defer p.endOp()
+	defer p.endOp(mu)
 	if err := requireToken(tokenString); err != nil {
 		return err
 	}
@@ -1045,13 +1188,16 @@ func (p *Processor) Revoke(tokenString string) error {
 //   - [ErrEmptyToken]: empty token string
 //   - [ErrInvalidToken]: invalid signature or malformed token
 //   - [ErrTokenInvalidIssuer]: token issuer does not match configured issuer
+//   - [ErrTokenInvalidSubject]: token subject does not match configured subject (ExpectedSubject)
 //   - [ErrTokenInvalidAudience]: token audience does not match configured audience
+//   - [ErrUnknownKeyID]: token kid names no key in VerificationKeys (wrapped under ErrInvalidToken)
 //   - [ErrTokenMissingID]: token does not contain a jti claim
 func (p *Processor) IsRevoked(tokenString string) (bool, error) {
-	if err := p.beginOp(); err != nil {
+	mu, err := p.beginOp()
+	if err != nil {
 		return false, err
 	}
-	defer p.endOp()
+	defer p.endOp(mu)
 	if err := requireToken(tokenString); err != nil {
 		return false, err
 	}
@@ -1076,10 +1222,11 @@ func (p *Processor) IsRevoked(tokenString string) (bool, error) {
 // The zero value is returned when the processor is closed, the blacklist is not configured,
 // or a custom BlacklistStore is in use that does not implement stats reporting (the built-in store always does).
 func (p *Processor) BlacklistStats() BlacklistStats {
-	if err := p.beginOp(); err != nil {
+	mu, err := p.beginOp()
+	if err != nil {
 		return BlacklistStats{}
 	}
-	defer p.endOp()
+	defer p.endOp(mu)
 	if p.blacklistManager == nil {
 		return BlacklistStats{}
 	}

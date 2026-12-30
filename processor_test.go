@@ -1041,17 +1041,22 @@ func TestRefreshRotationRevokesOldToken(t *testing.T) {
 	})
 }
 
-// TestRefreshRotationRateLimitBurn covers the documented fail-closed ordering:
-// rotation revokes the old token BEFORE minting, so when minting fails —
-// here because the rate limit trips —
-// the old refresh token is already burned and a later Refresh reports ErrTokenRevoked instead of minting again.
+// TestRefreshRotationRateLimitBurn pins the rate-limit ordering of refresh rotation:
+// the rate-limit gate runs BEFORE the rotation revocation, so a Refresh rejected for
+// rate-limit reasons does NOT burn the old token (the subject can retry instead of being
+// locked out until re-authentication), while a successful rotation still revokes it.
+// (Formerly the revocation ran first, so a rate-limited refresh burned the token —
+// that fail-closed ordering was dropped as a self-inflicted lockout; revocation still
+// precedes MINTING, so a minting failure after the gate burns the token.)
 func TestRefreshRotationRateLimitBurn(t *testing.T) {
+	clock := &testClock{t: time.Now()}
 	cfg := DefaultConfig()
 	cfg.SecretKey = testSecretKey
 	cfg.RotateRefreshTokens = true
 	cfg.EnableRateLimit = true
 	cfg.RateLimitRate = 1
 	cfg.RateLimitWindow = time.Hour
+	cfg.Clock = clock
 	p, err := New(cfg)
 	if err != nil {
 		t.Fatalf("New() error = %v", err)
@@ -1064,7 +1069,7 @@ func TestRefreshRotationRateLimitBurn(t *testing.T) {
 		t.Fatalf("CreateRefresh() error = %v", err)
 	}
 
-	// Rotation revokes the old jti, then minting trips the rate limit.
+	// The rate limit trips BEFORE the rotation revocation.
 	access, err := p.Refresh(refresh)
 	if !errors.Is(err, ErrRateLimitExceeded) {
 		t.Fatalf("errors.Is(err, ErrRateLimitExceeded) = false, err = %v", err)
@@ -1072,11 +1077,25 @@ func TestRefreshRotationRateLimitBurn(t *testing.T) {
 	if access != "" {
 		t.Error("no token should be issued when the rate limit trips")
 	}
+	revoked, err := p.IsRevoked(refresh)
+	if err != nil {
+		t.Fatalf("IsRevoked() error = %v", err)
+	}
+	if revoked {
+		t.Fatal("rate-limited Refresh must not burn the supplied refresh token")
+	}
 
-	// The burn: the same token now fails at validation with ErrTokenRevoked.
-	_, err = p.Refresh(refresh)
-	if !errors.Is(err, ErrTokenRevoked) {
-		t.Errorf("burned token should report ErrTokenRevoked, err = %v", err)
+	// No burn: once the bucket refills, the same token refreshes successfully.
+	clock.Advance(time.Hour + time.Second)
+	if _, err = p.Refresh(refresh); err != nil {
+		t.Fatalf("Refresh() after refill error = %v", err)
+	}
+	revoked, err = p.IsRevoked(refresh)
+	if err != nil {
+		t.Fatalf("IsRevoked() error = %v", err)
+	}
+	if !revoked {
+		t.Error("successful rotation must revoke the supplied refresh token")
 	}
 }
 
@@ -1621,5 +1640,42 @@ func TestNilClaimsJSONMethodsNoPanic(t *testing.T) {
 	}
 	if string(std) != string(appended) {
 		t.Errorf("AppendJSON nil output %q diverges from json.Marshal %q", appended, std)
+	}
+}
+
+// TestNilClaimsInterfaceMethodsNoPanic closes the remaining (*Claims)(nil) direct-call seam
+// on the claims-type contract methods: Validate and GetRegisteredClaims are exported
+// pointer-receiver methods, and — like the JSON methods above — must not panic on a typed nil.
+// Validate reports an error; GetRegisteredClaims returns nil,
+// which requireRegisteredClaims converts to ErrInvalidClaims at every internal consumption site.
+// NumericDate / StringOrSlice UnmarshalJSON carry the same guard;
+// encoding/json itself never invokes Unmarshaler on a nil pointer, so the panic was reachable
+// only through a direct call.
+func TestNilClaimsInterfaceMethodsNoPanic(t *testing.T) {
+	var c *Claims
+	var verr error
+	mustNotPanic(t, "Validate", func() { verr = c.Validate() })
+	if verr == nil {
+		t.Error("Validate on nil receiver: want an error")
+	}
+
+	var rc *RegisteredClaims
+	mustNotPanic(t, "GetRegisteredClaims", func() { rc = c.GetRegisteredClaims() })
+	if rc != nil {
+		t.Error("GetRegisteredClaims on nil receiver: want nil")
+	}
+
+	var d *NumericDate
+	var dErr error
+	mustNotPanic(t, "NumericDate.UnmarshalJSON", func() { dErr = d.UnmarshalJSON([]byte("123")) })
+	if dErr == nil {
+		t.Error("NumericDate.UnmarshalJSON on nil receiver: want an error")
+	}
+
+	var s *StringOrSlice
+	var sErr error
+	mustNotPanic(t, "StringOrSlice.UnmarshalJSON", func() { sErr = s.UnmarshalJSON([]byte(`"aud"`)) })
+	if sErr == nil {
+		t.Error("StringOrSlice.UnmarshalJSON on nil receiver: want an error")
 	}
 }

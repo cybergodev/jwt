@@ -1,5 +1,7 @@
 package internal
 
+import "encoding/binary"
+
 // Shared JSON lexical primitives behind the module's two strict scanners:
 // jwt/claims_json.go's claims scanner and encoding.go's header scanner.
 // Both validate with the identical grammar —
@@ -35,16 +37,44 @@ func ScanJSONLiteral(data []byte, i int, lit string) (int, bool) {
 	return 0, false
 }
 
+// SWAR constants for ScanJSONStringAt's clean-window prologue, replicated per byte lane.
+const (
+	swarOnesWord  = 0x0101010101010101
+	swarHighWord  = 0x8080808080808080
+	swarSpaceWord = 0x2020202020202020 // hasless threshold: bytes below this are control bytes
+	swarQuoteWord = 0x2222222222222222 // '"'
+	swarSlashWord = 0x5C5C5C5C5C5C5C5C // '\'
+)
+
 // ScanJSONStringAt scans the JSON string opening at data[i] ('"') strictly and reports the body bounds (between the quotes),
 // whether the body carries escapes,
 // and whether it is byte-for-byte reusable as a Go string (no escapes and no non-ASCII bytes —
 // the claims scanner's plain classification). Invalid escapes, raw control bytes,
 // and unterminated strings report ok=false, matching encoding/json's strictness.
 // The bytes alias data.
+//
+// A SWAR prologue advances over eight-byte windows holding only bytes the byte loop below
+// would step through verbatim — printable ASCII outside '"' and '\' — replacing eight
+// switch iterations with a handful of word operations. The dirty test may only over-report
+// (each per-lane check can flag, never miss), so a dirty window falls into the byte loop at
+// its first byte and every verdict is unchanged (differential-tested by FuzzScanJSONStringAt).
 func ScanJSONStringAt(data []byte, i int) (start, end int, hasEscape, plain, ok bool) {
 	i++ // opening quote
 	start = i
 	plain = true
+	for len(data)-i >= 8 {
+		w := binary.LittleEndian.Uint64(data[i:])
+		quote := w ^ swarQuoteWord
+		slash := w ^ swarSlashWord
+		dirty := w&swarHighWord |
+			(w-swarSpaceWord)&^w&swarHighWord | // any byte < 0x20
+			(quote-swarOnesWord)&^quote&swarHighWord | // any '"'
+			(slash-swarOnesWord)&^slash&swarHighWord // any '\'
+		if dirty != 0 {
+			break
+		}
+		i += 8
+	}
 	for i < len(data) {
 		switch c := data[i]; {
 		case c == '"':
@@ -83,7 +113,9 @@ func ScanJSONStringAt(data []byte, i int) (start, end int, hasEscape, plain, ok 
 
 // ScanJSONNumberAt advances past the JSON number starting at i,
 // enforcing the RFC 8259 grammar (no leading zeros,
-// digits required after '.' and the exponent sign). Range validation is deliberately absent:
+// digits required after '.' and the exponent sign). Precondition:
+// the caller must have bounds-checked i < len(data) (every current caller dispatches on data[i] first) —
+// the leading '-' check reads data[i] unchecked. Range validation is deliberately absent:
 // the header walk layers strconv.ParseFloat on top to reproduce encoding/json's numeric-range errors,
 // while the claims path validates ranges in its value setters.
 func ScanJSONNumberAt(data []byte, i int) (int, bool) {

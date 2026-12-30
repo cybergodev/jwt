@@ -2,6 +2,7 @@ package jwt
 
 import (
 	"crypto/ecdsa"
+	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
@@ -33,6 +34,10 @@ var (
 
 	testECDSAKeysMu sync.Mutex
 	testECDSAKeys   = map[string]*ecdsa.PrivateKey{}
+
+	testEd25519Mu   sync.Mutex
+	testEd25519Priv *ed25519.PrivateKey
+	testEd25519Pub  ed25519.PublicKey
 )
 
 func testRSAKey(tb testing.TB, bits int) *rsa.PrivateKey {
@@ -82,6 +87,22 @@ func testECDSAKey(tb testing.TB, curve elliptic.Curve) *ecdsa.PrivateKey {
 	return k
 }
 
+// testEd25519Key returns the cached Ed25519 key pair, generated on first use.
+func testEd25519Key(tb testing.TB) (*ed25519.PrivateKey, ed25519.PublicKey) {
+	tb.Helper()
+	testEd25519Mu.Lock()
+	defer testEd25519Mu.Unlock()
+	if testEd25519Priv == nil {
+		pub, priv, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			tb.Fatalf("Failed to generate Ed25519 key: %v", err)
+		}
+		testEd25519Priv = &priv
+		testEd25519Pub = pub
+	}
+	return testEd25519Priv, testEd25519Pub
+}
+
 // asymKeyFor returns the signing key and its public counterpart for a method.
 // testing.TB so benchmarks share the cached fixtures with the tests.
 func asymKeyFor(tb testing.TB, method SigningMethod) (signKey, verKey any) {
@@ -103,6 +124,9 @@ func asymKeyFor(tb testing.TB, method SigningMethod) (signKey, verKey any) {
 		}
 		k := testECDSAKey(tb, curve)
 		return k, &k.PublicKey
+	case SigningMethodEdDSA:
+		priv, pub := testEd25519Key(tb)
+		return priv, &pub
 	}
 	tb.Fatalf("unhandled signing method %s", method)
 	return nil, nil
@@ -116,6 +140,7 @@ func TestAsymmetricRoundTrip(t *testing.T) {
 		SigningMethodRS256, SigningMethodRS384, SigningMethodRS512,
 		SigningMethodPS256, SigningMethodPS384, SigningMethodPS512,
 		SigningMethodES256, SigningMethodES384, SigningMethodES512,
+		SigningMethodEdDSA,
 	}
 	keyCfgs := []struct {
 		name         string
@@ -235,6 +260,21 @@ func TestAsymmetricAlgorithmConfusion(t *testing.T) {
 
 	if _, err := ecdsaProc.Parse(token); err == nil {
 		t.Error("Should reject RSA-signed token with ECDSA processor (algorithm confusion)")
+	}
+
+	// Same token against an EdDSA processor: the alg header cannot be ignored.
+	edCfg := DefaultConfig()
+	edPriv, _ := testEd25519Key(t)
+	edCfg.SigningKey = edPriv
+	edCfg.SigningMethod = SigningMethodEdDSA
+	edProc, err := New(edCfg)
+	if err != nil {
+		t.Fatalf("Failed to create EdDSA processor: %v", err)
+	}
+	defer func() { _ = edProc.Close() }() // best-effort cleanup
+
+	if _, err := edProc.Parse(token); err == nil {
+		t.Error("Should reject RSA-signed token with EdDSA processor (algorithm confusion)")
 	}
 }
 

@@ -1,7 +1,7 @@
 // Package main demonstrates custom claims types implementing jwt.CustomClaims,
 // plus the built-in Claims type with its Extra field.
 //
-// Run with: go run ./examples/custom-claims
+// Run with: go run ./examples/03_custom-claims
 package main
 
 import (
@@ -104,6 +104,9 @@ func customClaimsExample(processor *jwt.Processor) {
 	fmt.Println("Token created with custom claims")
 
 	// ParseInto verifies the token and populates the provided struct in place.
+	// This is the matching read-back for a custom claims type: Parse decodes the
+	// built-in Claims, so TeamID/Roles (fields outside that fixed schema) would be
+	// silently ignored, and AppClaims.Validate would never run.
 	parsed := &AppClaims{}
 	if _, err := processor.ParseInto(token, parsed); err != nil {
 		log.Fatalf("Failed to validate token: %v", err)

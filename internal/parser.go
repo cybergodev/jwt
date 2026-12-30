@@ -10,10 +10,11 @@ import (
 
 const (
 	// maxTokenLength caps the total token string (header.payload.signature).
-	// Only the payload segment can approach maxSegmentLength;
-	// the header is tiny (~40 bytes) and signatures peak at 684 bytes (RSA-4096),
-	// so a value well above one full payload segment suffices as a DoS guard.
-	maxTokenLength = 131072
+	// Only the payload segment can approach maxSegmentLength; the header is tiny (~40 bytes)
+	// and signatures peak at 1366 base64 chars (RSA-8192), so the bound is sized to admit
+	// one full payload segment plus the largest header and signature with headroom
+	// (~176 KB worst legitimate token, 192 KiB bound) and rejects anything beyond as a DoS guard.
+	maxTokenLength = 196608
 )
 
 var (
@@ -36,6 +37,15 @@ var (
 	// this package implements no extensions, so every crit-bearing header is rejected.
 	// Exposed publicly as jwt.ErrCritHeaderUnsupported.
 	ErrCritHeaderUnsupported = errors.New("unsupported crit header parameter")
+
+	// ErrHeaderTooDeep indicates the header's JSON nesting exceeds the structural walk's verification depth
+	// (maxHeaderWalkDepth — the exact depth encoding/json's map decode still accepts). Headers the walk
+	// can verify take the fast path, which never decodes the header into a map; headers beyond the walk's
+	// depth are rejected outright by the pre-materialization policy scan instead of reaching
+	// encoding/json, whose own depth error would only fire after allocating the nested maps —
+	// a pre-verification allocation-amplification vector (a 60 KiB header decoding into ~10k nested
+	// maps). No legitimate JOSE header nests at all. Reachable via errors.Is under jwt.ErrInvalidToken.
+	ErrHeaderTooDeep = errors.New("header nesting exceeds maximum supported depth")
 )
 
 // maxAlgEcho bounds algorithm-header values echoed into error strings.
@@ -81,22 +91,19 @@ var corePool = sync.Pool{
 func ReleaseCore(c *Core) {
 	clear(c.Header)
 	c.Claims = nil
-	c.Signature = ""
-	c.Raw = ""
 	c.Valid = false
 	c.Alg = ""
 	c.Typ = ""
 	c.TypPresent = false
+	c.KID = ""
 	corePool.Put(c)
 }
 
 // newPooledCore takes a Core from the pool and fills the fields shared by every parse path.
 // alg may be empty when the path derives it later from the decoded header (the slow paths,
 // via decodeHeaderAndClaims).
-func newPooledCore(tokenString, signature, alg string, claims any) *Core {
+func newPooledCore(alg string, claims any) *Core {
 	token := corePool.Get().(*Core)
-	token.Raw = tokenString
-	token.Signature = signature
 	token.Claims = claims
 	token.Valid = false
 	token.Alg = alg
@@ -148,7 +155,7 @@ func splitToken(tokenString string) (string, string, string, error) {
 // fastCanonicalHeader reports header facts for part1 when it is byte-identical to the precomputed header this package itself issues for expectedAlg.
 // Such a header is exactly {"alg":"<expectedAlg>","typ":"JWT"},
 // so the walk's verdicts are known a priori: alg equals expectedAlg by construction,
-// typ is present with its canonical value, crit is absent,
+// typ is present with its canonical value, crit and kid are absent,
 // and the top-level alg key is unique (fastSafe) —
 // the identical reading DecodeHeaderAlg's strict walk produces,
 // derived from one constant string comparison instead of a base64 decode plus a JSON walk.
@@ -156,19 +163,19 @@ func splitToken(tokenString string) (string, string, string, error) {
 // expectedAlg=="" where no canonical form applies; and unknown expectedAlg values —
 // the empty map miss must never match an empty part1,
 // which would fabricate facts for an empty header instead of letting the slow path report errEmptyHeader).
-func fastCanonicalHeader(part1, expectedAlg string) (alg, typ string, typPresent, critPresent, fastSafe, ok bool) {
+func fastCanonicalHeader(part1, expectedAlg string) (alg, typ string, typPresent, critPresent, kidPresent, fastSafe, ok bool) {
 	if hdr := precomputedHeaders[expectedAlg]; hdr != "" && part1 == hdr {
-		return expectedAlg, "JWT", true, false, true, true
+		return expectedAlg, "JWT", true, false, false, true, true
 	}
-	return "", "", false, false, false, false
+	return "", "", false, false, false, false, false
 }
 
 // headerFacts resolves part1's header facts via fastCanonicalHeader,
 // falling back to DecodeHeaderAlg's strict walk for any header this package does not itself issue.
 // Shared by both parse entry points so the fast/slow agreement guarantees live in one place.
-func headerFacts(part1, expectedAlg string) (alg, typ string, typPresent, critPresent, fastSafe bool) {
-	if alg, typ, typPresent, critPresent, fastSafe, ok := fastCanonicalHeader(part1, expectedAlg); ok {
-		return alg, typ, typPresent, critPresent, fastSafe
+func headerFacts(part1, expectedAlg string) (alg, typ string, typPresent, critPresent, kidPresent, fastSafe bool) {
+	if alg, typ, typPresent, critPresent, kidPresent, fastSafe, ok := fastCanonicalHeader(part1, expectedAlg); ok {
+		return alg, typ, typPresent, critPresent, kidPresent, fastSafe
 	}
 	return DecodeHeaderAlg(part1)
 }
@@ -184,7 +191,7 @@ func ParseWithClaims(tokenString string, claims any, keyFunc func(*Core) (any, e
 		return nil, err
 	}
 
-	alg, typ, typPresent, critPresent, fastSafe := headerFacts(part1, expectedAlg)
+	alg, typ, typPresent, critPresent, kidPresent, fastSafe := headerFacts(part1, expectedAlg)
 	// The fast walk's crit reading is exact (sticky top-level presence,
 	// same key membership as the slow path's map decode),
 	// so the rejection is deterministic on both paths.
@@ -193,13 +200,15 @@ func ParseWithClaims(tokenString string, claims any, keyFunc func(*Core) (any, e
 	if critPresent {
 		return nil, ErrCritHeaderUnsupported
 	}
-	if alg != "" && fastSafe {
-		if core, err := parseFastPath(part1, part2, part3, tokenString, alg, typ, typPresent, claims, keyFunc, expectedAlg); err != errFastPathFallback {
+	// kidPresent routes the token to the slow path: the fast path never materializes the
+	// header map, so only it can extract the kid value for key selection (Core.KID).
+	if alg != "" && fastSafe && !kidPresent {
+		if core, err := parseFastPath(part1, part2, part3, alg, typ, typPresent, claims, keyFunc, expectedAlg); err != errFastPathFallback {
 			return core, err
 		}
 	}
 
-	return parseSlowPath(part1, part2, part3, tokenString, claims, keyFunc, expectedAlg)
+	return parseSlowPath(part1, part2, part3, claims, keyFunc, expectedAlg)
 }
 
 // ParseWithClaimsHMAC is a type-specialized variant of ParseWithClaims for HMAC.
@@ -211,21 +220,22 @@ func ParseWithClaimsHMAC(tokenString string, claims any, hmacKey []byte, expecte
 		return nil, err
 	}
 
-	alg, typ, typPresent, critPresent, fastSafe := headerFacts(part1, expectedAlg)
+	alg, typ, typPresent, critPresent, kidPresent, fastSafe := headerFacts(part1, expectedAlg)
 	// Crit policy identical to ParseWithClaims (see the comment there).
 	if critPresent {
 		return nil, ErrCritHeaderUnsupported
 	}
-	if alg != "" && fastSafe {
-		if core, err := parseFastPathHMAC(part1, part2, part3, tokenString, alg, typ, typPresent, claims, hmacKey, expectedAlg); err != errFastPathFallback {
+	// kidPresent forces the slow path (see ParseWithClaims): the fast path cannot extract kid.
+	if alg != "" && fastSafe && !kidPresent {
+		if core, err := parseFastPathHMAC(part1, part2, part3, alg, typ, typPresent, claims, hmacKey, expectedAlg); err != errFastPathFallback {
 			return core, err
 		}
 	}
 
-	return parseSlowPathHMAC(part1, part2, part3, tokenString, claims, hmacKey, expectedAlg)
+	return parseSlowPathHMAC(part1, part2, part3, claims, hmacKey, expectedAlg)
 }
 
-func parseFastPath(part1, part2, part3, tokenString, alg, typ string, typPresent bool, claims any, keyFunc func(*Core) (any, error), expectedAlg string) (*Core, error) {
+func parseFastPath(part1, part2, part3, alg, typ string, typPresent bool, claims any, keyFunc func(*Core) (any, error), expectedAlg string) (*Core, error) {
 	method, err := resolveFastClaims(alg, expectedAlg, expectedAlg != "", part2, claims)
 	if err != nil {
 		// The fast alg scan may have misread a structurally-legal header;
@@ -233,7 +243,7 @@ func parseFastPath(part1, part2, part3, tokenString, alg, typ string, typPresent
 		return nil, errFastPathFallback
 	}
 
-	token := newPooledCore(tokenString, part3, alg, claims)
+	token := newPooledCore(alg, claims)
 	token.Typ = typ
 	token.TypPresent = typPresent
 
@@ -246,7 +256,7 @@ func parseFastPath(part1, part2, part3, tokenString, alg, typ string, typPresent
 	return verifyAndReturn(token, part1, part2, part3, method, key)
 }
 
-func parseFastPathHMAC(part1, part2, part3, tokenString, alg, typ string, typPresent bool, claims any, hmacKey []byte, expectedAlg string) (*Core, error) {
+func parseFastPathHMAC(part1, part2, part3, alg, typ string, typPresent bool, claims any, hmacKey []byte, expectedAlg string) (*Core, error) {
 	// HMAC always enforces alg-match (ParseWithClaimsHMAC is the sole caller and always passes the configured method),
 	// so enforceAlg is hard-coded true.
 	method, err := resolveFastClaims(alg, expectedAlg, true, part2, claims)
@@ -255,7 +265,7 @@ func parseFastPathHMAC(part1, part2, part3, tokenString, alg, typ string, typPre
 		return nil, errFastPathFallback
 	}
 
-	token := newPooledCore(tokenString, part3, alg, claims)
+	token := newPooledCore(alg, claims)
 	token.Typ = typ
 	token.TypPresent = typPresent
 
@@ -287,8 +297,8 @@ func resolveFastClaims(alg, expectedAlg string, enforceAlg bool, part2 string, c
 	return method, nil
 }
 
-func parseSlowPath(part1, part2, part3, tokenString string, claims any, keyFunc func(*Core) (any, error), expectedAlg string) (*Core, error) {
-	token := newPooledCore(tokenString, part3, "", claims)
+func parseSlowPath(part1, part2, part3 string, claims any, keyFunc func(*Core) (any, error), expectedAlg string) (*Core, error) {
+	token := newPooledCore("", claims)
 
 	method, err := decodeHeaderAndClaims(token, part1, part2, expectedAlg, expectedAlg != "")
 	if err != nil {
@@ -305,8 +315,8 @@ func parseSlowPath(part1, part2, part3, tokenString string, claims any, keyFunc 
 	return verifyAndReturn(token, part1, part2, part3, method, key)
 }
 
-func parseSlowPathHMAC(part1, part2, part3, tokenString string, claims any, hmacKey []byte, expectedAlg string) (*Core, error) {
-	token := newPooledCore(tokenString, part3, "", claims)
+func parseSlowPathHMAC(part1, part2, part3 string, claims any, hmacKey []byte, expectedAlg string) (*Core, error) {
+	token := newPooledCore("", claims)
 
 	// HMAC always enforces alg-match (see resolveFastClaims), so enforceAlg is hard-coded true.
 	method, err := decodeHeaderAndClaims(token, part1, part2, expectedAlg, true)
@@ -319,31 +329,44 @@ func parseSlowPathHMAC(part1, part2, part3, tokenString string, claims any, hmac
 }
 
 // decodeHeaderAndClaims runs the slow-path header/claims handling shared by the generic and HMAC parsers:
-// decode the header, validate it is non-empty,
-// extract and validate the alg (with the caller-controlled alg-match guard), reject insecure algs,
-// resolve the Method, cache it as token.Alg, then decode the claims.
+// apply the pre-materialization policy scan, decode the header,
+// validate it is non-empty, extract and validate the alg (with the caller-controlled alg-match guard),
+// reject insecure algs, resolve the Method, cache it as token.Alg, then decode the claims.
 // enforceAlg reproduces the two callers' guards: the generic path passes expectedAlg != "",
 // the HMAC path passes true unconditionally. The helper does NOT release token on error —
 // the caller owns the pooled Core and is responsible for ReleaseCore on any returned error.
 func decodeHeaderAndClaims(token *Core, part1, part2, expectedAlg string, enforceAlg bool) (Method, error) {
+	// Structural policy scan BEFORE the header map decode (pre-materialization):
+	// crit, duplicate-alg, and over-deep headers are rejected here so no rejected header can
+	// amplify its bytes into map allocations before the signature is verified (formerly the
+	// crit and dup checks ran only after that decode). Precedence preserved: crit, then dup,
+	// then depth. critFound/dup are exact readings of the map decode wherever that decode
+	// succeeds (differential-tested), so the verdicts are unchanged. A header the walk
+	// abandoned for depth is rejected outright (ErrHeaderTooDeep) — the pre-policy parser
+	// routed it here and let encoding/json's own depth error reject it, but only AFTER
+	// allocating the nested maps; the verdict is identical, the allocation is gone. When the
+	// walk failed on depth, the depth rejection wins over crit members it did not reach (crit
+	// observed before the failure point still reports ErrCritHeaderUnsupported). A
+	// depth-within-bounds unverifiable header keeps the old deferral: the walk and
+	// encoding/json agree such input is malformed, and json's error is authoritative.
+	if critFound, dup, maxDepth, _, decodeErr := scanHeaderStructure(part1); decodeErr == nil {
+		if critFound {
+			return nil, ErrCritHeaderUnsupported
+		}
+		if dup {
+			return nil, errDuplicateAlgHeader
+		}
+		if maxDepth > maxHeaderWalkDepth {
+			return nil, ErrHeaderTooDeep
+		}
+	}
+
 	if err := DecodeSegment(part1, &token.Header); err != nil {
 		return nil, fmt.Errorf("failed to decode header: %w", err)
 	}
 
 	if len(token.Header) == 0 {
 		return nil, errEmptyHeader
-	}
-
-	// Crit policy mirrors the fast path:
-	// any top-level crit header is rejected (see ErrCritHeaderUnsupported).
-	if _, ok := token.Header["crit"]; ok {
-		return nil, ErrCritHeaderUnsupported
-	}
-
-	// Duplicate "alg" is rejected before any semantic check:
-	// structural validity precedes algorithm adjudication (see duplicateHeaderKey).
-	if dup, ok, decodeErr := headerDuplicateAlg(part1); decodeErr == nil && ok && dup {
-		return nil, errDuplicateAlgHeader
 	}
 
 	algVal, ok := token.Header["alg"].(string)
@@ -369,6 +392,8 @@ func decodeHeaderAndClaims(token *Core, part1, part2, expectedAlg string, enforc
 	// which both flatten to "": the gate accepts absence and rejects presence.
 	token.Typ, _ = token.Header["typ"].(string)
 	_, token.TypPresent = token.Header["typ"]
+	// Cache kid for key selection ("" when absent or non-string; see Core.KID).
+	token.KID, _ = token.Header["kid"].(string)
 
 	if err := DecodeSegment(part2, token.Claims); err != nil {
 		return nil, fmt.Errorf("failed to decode claims: %w", err)
@@ -401,12 +426,10 @@ func verifyAndReturnHMAC(token *Core, part1, part2, part3 string, method Method,
 		return nil, fmt.Errorf("internal error: HMAC parse path used with non-HMAC method %T", method)
 	}
 
-	bufPtr := getParseBuf()
-	defer putParseBuf(bufPtr)
-
-	signingString := buildSigningString(part1, part2, bufPtr)
-
-	if err := hm.VerifyHMAC(signingString, part3, hmacKey); err != nil {
+	// Multi-part verify: the parse path never needs the signing string as a contiguous
+	// string (only the token OUTPUT does), so the header/payload are hashed as three
+	// Writes instead of being copied into a pooled buffer (see hmac verifyParts).
+	if err := hm.verifyParts(part1, part2, part3, hmacKey); err != nil {
 		token.Valid = false
 		return token, nil
 	}
@@ -459,23 +482,27 @@ func ParseUnverified(tokenString string, claims any) error {
 	}
 
 	var header map[string]any
+	// Same pre-materialization policy scan as decodeHeaderAndClaims (see it for the full
+	// rationale): inspection must not succeed where verification is forbidden, and no
+	// rejected header may amplify its bytes into a map before the rejection.
+	if critFound, dup, maxDepth, _, decodeErr := scanHeaderStructure(part1); decodeErr == nil {
+		if critFound {
+			return ErrCritHeaderUnsupported
+		}
+		if dup {
+			return errDuplicateAlgHeader
+		}
+		if maxDepth > maxHeaderWalkDepth {
+			return ErrHeaderTooDeep
+		}
+	}
+
 	if err := DecodeSegment(part1, &header); err != nil {
 		return fmt.Errorf("failed to decode header: %w", err)
 	}
 
 	if len(header) == 0 {
 		return errEmptyHeader
-	}
-
-	// Same crit policy as the verified paths,
-	// and checked first so a token with both crit and a duplicate alg reports the crit rejection deterministically:
-	// inspection must not succeed where verification is forbidden.
-	if _, ok := header["crit"]; ok {
-		return ErrCritHeaderUnsupported
-	}
-
-	if dup, ok, decodeErr := headerDuplicateAlg(part1); decodeErr == nil && ok && dup {
-		return errDuplicateAlgHeader
 	}
 
 	if alg, ok := header["alg"].(string); ok && isInsecureAlgorithm(alg) {

@@ -11,6 +11,7 @@ import (
 	"crypto/rsa"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sync"
 	"unsafe"
@@ -32,6 +33,25 @@ var precomputedHeaders = map[string]string{
 	"ES256": "eyJhbGciOiJFUzI1NiIsInR5cCI6IkpXVCJ9",
 	"ES384": "eyJhbGciOiJFUzM4NCIsInR5cCI6IkpXVCJ9",
 	"ES512": "eyJhbGciOiJFUzUxMiIsInR5cCI6IkpXVCJ9",
+	"EdDSA": "eyJhbGciOiJFZERTQSIsInR5cCI6IkpXVCJ9",
+}
+
+// ErrClaimsTooLarge indicates the claims payload's JSON encoding exceeds the signing-side
+// size cap (maxClaimsJSONLen): such a payload cannot pass the parse-side segment bounds
+// (maxDecodedSize / maxSegmentLength), so signing it would mint a token Parse would reject
+// as oversized. The token is not minted. Exposed publicly as jwt.ErrClaimsTooLarge.
+var ErrClaimsTooLarge = errors.New("claims payload exceeds the signing size cap")
+
+// maxClaimsJSONLen is the largest claims-JSON payload (decoded bytes) whose base64url
+// encoding still passes the parse-side guards: a segment of EncodedLen(n) chars decodes to
+// DecodedLen(EncodedLen(n)) bytes, which must stay <= maxDecodedSize — that equality holds
+// exactly when n is a multiple of 3, hence maxDecodedSize minus its remainder.
+// Derived from maxDecodedSize so the sign and parse sides cannot drift.
+const maxClaimsJSONLen = maxDecodedSize - maxDecodedSize%3
+
+// claimsTooLargeError builds the ErrClaimsTooLarge error carrying the offending size.
+func claimsTooLargeError(n int) error {
+	return fmt.Errorf("%w: %d bytes exceeds the maximum claims payload of %d bytes", ErrClaimsTooLarge, n, maxClaimsJSONLen)
 }
 
 // Method defines the interface for JWT signing algorithms:
@@ -77,6 +97,7 @@ func init() {
 		"ES256": ecdsaES256,
 		"ES384": ecdsaES384,
 		"ES512": ecdsaES512,
+		"EdDSA": eddsaMethod,
 	}
 }
 
@@ -181,6 +202,10 @@ func beginSigning(alg string, claims any, sigReserve int, job *signingJob) error
 			putClaimsBuf(bufPtr)
 			return fmt.Errorf("failed to marshal claims: %w", err)
 		}
+		if len(dst) > maxClaimsJSONLen {
+			putClaimsBuf(bufPtr)
+			return claimsTooLargeError(len(dst))
+		}
 		*bufPtr = dst // keep the (possibly grown) backing array for release
 		job.claimsPtr = bufPtr
 		claimsJSON = dst
@@ -191,12 +216,16 @@ func beginSigning(alg string, claims any, sigReserve int, job *signingJob) error
 			putEncoderBuf(eb)
 			return fmt.Errorf("failed to marshal claims: %w", err)
 		}
-		job.eb = eb
 		claimsJSON = eb.buf.Bytes()
 		// Trim trailing newline added by json.Encoder.Encode.
 		if n := len(claimsJSON); n > 0 && claimsJSON[n-1] == '\n' {
 			claimsJSON = claimsJSON[:n-1]
 		}
+		if len(claimsJSON) > maxClaimsJSONLen {
+			putEncoderBuf(eb)
+			return claimsTooLargeError(len(claimsJSON))
+		}
+		job.eb = eb
 	}
 
 	job.bufPtr = signingBufPool.Get().(*[]byte)
@@ -291,7 +320,7 @@ func prepareSigning(headerEncoded string, claimsJSON []byte, bufPtr *[]byte, sig
 	signingStringBuf := (*bufPtr)[:signingStringLen]
 	copy(signingStringBuf, stringToBytes(headerEncoded))
 	signingStringBuf[len(headerEncoded)] = '.'
-	base64.RawURLEncoding.Encode(signingStringBuf[len(headerEncoded)+1:], claimsJSON)
+	Base64URLEncode(signingStringBuf[len(headerEncoded)+1:], claimsJSON)
 
 	signingString = unsafe.String(&signingStringBuf[0], len(signingStringBuf))
 
@@ -319,6 +348,18 @@ func signatureReserve(key any) int {
 		return base64.RawURLEncoding.EncodedLen(k.Size()) + 16
 	}
 	return defaultSigReserve
+}
+
+// encodeSignature base64url-encodes sig into dst and returns the encoded length.
+// Shared tail of every Method family's SignTo (HMAC/RSA/PSS/ECDSA),
+// so the capacity guard and its error text live in exactly one place and cannot drift between algorithms.
+func encodeSignature(dst, sig []byte) (int, error) {
+	encodedLen := base64.RawURLEncoding.EncodedLen(len(sig))
+	if len(dst) < encodedLen {
+		return 0, fmt.Errorf("signature buffer too small: need %d, have %d", encodedLen, len(dst))
+	}
+	Base64URLEncode(dst[:encodedLen], sig)
+	return encodedLen, nil
 }
 
 // GetInternalSigningMethod retrieves a signing method by algorithm name.

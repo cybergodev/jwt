@@ -278,6 +278,7 @@ func TestSigningMethodClassification(t *testing.T) {
 		{"ES256", SigningMethodES256, false, true, true},
 		{"ES384", SigningMethodES384, false, true, true},
 		{"ES512", SigningMethodES512, false, true, true},
+		{"EdDSA", SigningMethodEdDSA, false, true, true},
 		{"Invalid", SigningMethod("INVALID"), false, false, false},
 		{"Empty", SigningMethod(""), false, false, false},
 		{"None", SigningMethod("none"), false, false, false},
@@ -1103,9 +1104,11 @@ func TestUnicodeFoldAliasDecodeCap(t *testing.T) {
 		}
 	})
 
-	t.Run("number elements under fold alias fail the fallback decode", func(t *testing.T) {
-		// Number elements evade the string-token count, but the reflection decode itself
-		// rejects them ([]string type error) — no oversized data survives either way.
+	t.Run("number elements under fold alias are hard-rejected by the element cap", func(t *testing.T) {
+		// Number elements evade the string-token count entirely, so the reflection decode's
+		// []string type error was the only rejection — after it had already materialized the
+		// element-count-sized slice. The declined key's own array value now pays the same
+		// authoritative element cap as the known-key setters (pre-materialization).
 		var b strings.Builder
 		b.WriteString(`{"user_id":"u","ſcopes":[`)
 		for i := range 1500 {
@@ -1116,8 +1119,50 @@ func TestUnicodeFoldAliasDecodeCap(t *testing.T) {
 		}
 		b.WriteString(`]}`)
 		var c Claims
-		if err := c.UnmarshalJSON([]byte(b.String())); err == nil {
-			t.Fatal("number-array fold alias decoded without error, want rejection")
+		if err := c.UnmarshalJSON([]byte(b.String())); !errors.Is(err, ErrClaimsArrayTooLarge) {
+			t.Fatalf("1500-number fold-alias array err = %v, want ErrClaimsArrayTooLarge", err)
+		}
+	})
+
+	t.Run("fold-alias at-cap number array declines to the type error", func(t *testing.T) {
+		// 1000 numbers under a fold-alias key: under the element cap, so no hard rejection —
+		// the fallback owns the shape and reports its []string type error.
+		var b strings.Builder
+		b.WriteString(`{"user_id":"u","ſcopes":[`)
+		for i := range 1000 {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			b.WriteString("1")
+		}
+		b.WriteString(`]}`)
+		var c Claims
+		if err := c.UnmarshalJSON([]byte(b.String())); err == nil || errors.Is(err, ErrClaimsArrayTooLarge) {
+			t.Fatalf("at-cap number-array fold alias err = %v, want the fallback's type error", err)
+		}
+	})
+
+	t.Run("later unknown key's over-cap array does not false-positive", func(t *testing.T) {
+		// The declined-key array check is scoped to the declined key's OWN value:
+		// an unknown plain key's array is skipped by the reflection fallback
+		// (no DisallowUnknownFields) and materializes nothing, so it must not trigger the cap.
+		var b strings.Builder
+		b.WriteString(`{"user_id":"u","ſcopes":["x"],"zzz":[`)
+		for i := range 1500 {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			b.WriteString("1")
+		}
+		b.WriteString(`]}`)
+		var c Claims
+		if err := c.UnmarshalJSON([]byte(b.String())); err != nil {
+			t.Fatalf("declined key + unknown-key array err = %v, want nil (unknown members are skipped)", err)
+		}
+		// The reflection fallback's Unicode fold matches 'ſcopes' to Scopes —
+		// the decode must succeed with that value and no more.
+		if len(c.Scopes) != 1 || c.Scopes[0] != "x" {
+			t.Fatalf("Scopes = %v, want [x] (fold-aliased field must still populate)", c.Scopes)
 		}
 	})
 
@@ -1126,6 +1171,78 @@ func TestUnicodeFoldAliasDecodeCap(t *testing.T) {
 		var c Claims
 		if err := c.UnmarshalJSON([]byte(payload)); !errors.Is(err, ErrClaimsArrayTooLarge) {
 			t.Fatalf("plain 1500-element scopes err = %v, want ErrClaimsArrayTooLarge", err)
+		}
+	})
+}
+
+// TestMergedExtraCapAcrossDeclinedSegments pins the merged-map entry cap over the
+// encoding/json fallback: a declined "extra" occurrence (escaped key, nested value)
+// applies ZERO entries during the fast scan, so setExtraMap's cumulative entry bound
+// never fires for it and nothing else counted the merged total — duplicate occurrences
+// then re-merged in the reflection fallback with no cap. The post-fallback cap check
+// (UnmarshalJSON, alongside the Scopes/Permissions field caps) makes the bound
+// authoritative for what the fallback materialized, closing the pre-verification
+// amplification hole (4 under-cap segments merged to a 4000-entry map).
+func TestMergedExtraCapAcrossDeclinedSegments(t *testing.T) {
+	flatMap := func(pairs, offset int) string {
+		var b strings.Builder
+		for i := range pairs {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			b.WriteString(`"k`)
+			b.WriteString(strconv.Itoa(i + offset))
+			b.WriteString(`":"v"`)
+		}
+		return b.String()
+	}
+
+	t.Run("declined segment pushing the merged total over cap is rejected", func(t *testing.T) {
+		// 1000 fast-applied pairs (the fast path's pre-insert bound allows exactly 1000)
+		// + 1 more entry behind an escaped key whose segment declines softly:
+		// the merged map must not exceed 1000.
+		payload := `{"user_id":"u","extra":{` + flatMap(1000, 0) + `},"extra":{"\u0041":1}}`
+		var c Claims
+		if err := c.UnmarshalJSON([]byte(payload)); !errors.Is(err, ErrClaimsArrayTooLarge) {
+			t.Fatalf("1000 + declined 1 err = %v, want ErrClaimsArrayTooLarge (merged 1001)", err)
+		}
+	})
+
+	t.Run("merged total at cap across a declined segment decodes", func(t *testing.T) {
+		// 999 pairs + the declined segment's single entry = exactly 1000 merged entries (at cap, kept).
+		payload := `{"user_id":"u","extra":{` + flatMap(999, 0) + `},"extra":{"\u0041":1}}`
+		var c Claims
+		if err := c.UnmarshalJSON([]byte(payload)); err != nil {
+			t.Fatalf("999 + declined 1 err = %v, want nil (exactly 1000 merged)", err)
+		}
+		if len(c.Extra) != 1000 {
+			t.Fatalf("merged Extra size = %d, want 1000", len(c.Extra))
+		}
+	})
+
+	t.Run("multiple under-cap declined segments cannot jointly exceed the cap", func(t *testing.T) {
+		// Four segments of 1000 escaped-KEY pairs each: every segment declines softly
+		// (keys not plain), each individually at its segment cap, merged total 4000 —
+		// the post-fallback check must reject what the segment caps cannot see.
+		var b strings.Builder
+		b.WriteString(`{"user_id":"u"`)
+		for seg := range 4 {
+			b.WriteString(`,"extra":{`)
+			for i := range 1000 {
+				if i > 0 {
+					b.WriteByte(',')
+				}
+				b.WriteString(`"\u0041`)
+				b.WriteString(strconv.Itoa(seg))
+				b.WriteString(strconv.Itoa(i))
+				b.WriteString(`":1`)
+			}
+			b.WriteByte('}')
+		}
+		b.WriteByte('}')
+		var c Claims
+		if err := c.UnmarshalJSON([]byte(b.String())); !errors.Is(err, ErrClaimsArrayTooLarge) {
+			t.Fatalf("4x1000 escaped-key segments err = %v, want ErrClaimsArrayTooLarge (merged 4000)", err)
 		}
 	})
 }

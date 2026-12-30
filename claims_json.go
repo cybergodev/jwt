@@ -399,8 +399,13 @@ func (c *Claims) UnmarshalJSON(data []byte) error {
 			return err
 		}
 		// The reflection path enforces no element cap of its own — encoding/json's
-		// Unicode field folding ('ſcopes' → Scopes) reaches the []string fields here; keep the cap authoritative.
-		if len(c.Scopes) > maxDecodedArrayItems || len(c.Permissions) > maxDecodedArrayItems {
+		// Unicode field folding ('ſcopes' → Scopes) reaches the []string fields here, and
+		// duplicate "extra" occurrences merge into one map with no bound: a declined
+		// occurrence applies zero entries during the scan, so setExtraMap's cumulative
+		// entry bound never fires and nothing else counted the merged total. Keep the cap
+		// authoritative over everything the fallback materialized (the fast path already
+		// enforces it for the shapes it accepts — see setExtraMap).
+		if len(c.Scopes) > maxDecodedArrayItems || len(c.Permissions) > maxDecodedArrayItems || len(c.Extra) > maxDecodedArrayItems {
 			return fmt.Errorf("%w: limit %d", ErrClaimsArrayTooLarge, maxDecodedArrayItems)
 		}
 		return nil
@@ -663,7 +668,8 @@ func (c *Claims) unmarshalFast(data []byte) error {
 				folded[j] = b
 			}
 		}
-		if !matchKey && !plainKey {
+		keyDeclined := !matchKey && !plainKey
+		if keyDeclined {
 			declined = true      // unverifiable or non-matching escaped key: fall back
 			declinedKeyed = true // its value never reaches a capped setter — the exit cap owns it
 		}
@@ -704,6 +710,14 @@ func (c *Claims) unmarshalFast(data []byte) error {
 				}
 				declined = true // field-level decline: keep scanning for array caps
 			}
+		} else if keyDeclined && data[valStart] == '[' && jsonArrayOverLimit(data[valStart:valEnd]) {
+			// A declined key's own array value (the Unicode-fold vector: 'ſcopes' → Scopes with
+			// a numeric array — the string-token exit cap is blind to arrays without string
+			// tokens, and the fallback would materialize the element-count-sized slice before
+			// its type error). Same authoritative element cap as the known-key setters
+			// (fastStringArray); checked per key so a LATER unknown key's skipped array
+			// (never materialized by the fallback) cannot trigger it via a stale flag.
+			return fmt.Errorf("%w: limit %d", ErrClaimsArrayTooLarge, maxDecodedArrayItems)
 		}
 
 		i = internal.SkipJSONSpace(data, valEnd)
@@ -718,6 +732,10 @@ func (c *Claims) unmarshalFast(data []byte) error {
 				// Only a KEY-level decline leaves a value that never reached a capped setter — the fallback
 				// would materialize it unbounded (fold aliases included), so apply the declined-segment cap as in setExtraMap;
 				// value-level declines sit under known keys whose setters already cap elements.
+				// The count spans the whole document (the fallback materializes sibling members
+				// alongside the declined value), so contrived inputs can be over-rejected —
+				// the conservative direction; a declined key's own ARRAY value above is already
+				// element-capped precisely, before this coarser document-wide bound.
 				if declinedKeyed {
 					return declinedSegmentCap(data)
 				}
